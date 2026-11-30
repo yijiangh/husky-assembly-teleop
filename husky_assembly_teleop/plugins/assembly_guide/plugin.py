@@ -966,7 +966,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         Not for a part by Done, but placing the bar: there Prepare zeroes the force sensors, meant before the bar is in
         the tools; once the sensors were zeroed for the action, a box is ticked or the part is done, it asks a second
         press. Auto and God never press it. Before a travel to load it asks whether both tools are empty, unless the
-        operator said so for the action since its bar was last placed; Auto and God stop there.
+        operator said so for the action since its bar was last placed; Auto stops there, God answers it.
         """
         button = "Rehearse" if rehearse else "Prepare"
         if why := self._cannot(ctx, "Prepare"):
@@ -977,16 +977,18 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return
         part = self.part
         if not rehearse and part.routine is Routine.FREE_TO_LOAD and part.action not in self._tools_empty:
-            # ! Never skipped unless the operator said so: no sensor tells that the tools are empty.
-            if self.mode != OFF:
+            # ! Never skipped unless the operator said so (God, in a full simulation, answers): no sensor tells that the
+            #   tools are empty.
+            if self.mode == AUTO:
                 self._end_auto(ctx, f"{part.label}: {TOOLS_EMPTY_ASK}; then Prepare twice")
                 return
-            if not self._again_press.press(ctx.now(), f"empty {self.index}"):
+            if self.mode == OFF and not self._again_press.press(ctx.now(), f"empty {self.index}"):
                 self._refuse(ctx, button, f"{TOOLS_EMPTY_ASK}; then press {button} again within "
                                           f"{SECOND_PRESS_SECONDS:g} s", ask=True)
                 return
             self._tools_empty.add(part.action)
-            ctx.log_warn(f"guide: {part.label}: the operator confirmed both tools empty")
+            ctx.log_warn(f"guide: {part.label}: {'God' if self.mode == GOD else 'the operator'} confirmed both tools "
+                         f"empty")
             self._record(ctx, "tools empty", part)
         if self._zeroes(part):
             if why := self._hand.zero_blocked(ctx):

@@ -2150,8 +2150,8 @@ def test_the_travel_to_load_asks_whether_the_tools_are_empty_until_the_operator_
     asyncio.run(walk())
 
 
-def test_auto_stops_at_a_travel_to_load_the_operator_did_not_confirm_empty(monkeypatch):
-    """Auto never answers the question itself: it ends there, saying what to do."""
+def test_auto_stops_at_a_travel_to_load_the_operator_did_not_confirm_empty_and_god_answers(monkeypatch):
+    """Auto never answers the question itself: it ends there, saying what to do. God, in a full simulation, does."""
     lab, _saved = carried(monkeypatch)
 
     async def walk():
@@ -2164,6 +2164,10 @@ def test_auto_stops_at_a_travel_to_load_the_operator_did_not_confirm_empty(monke
         await lab.ticks()
         assert ran == [] and lab.guide.mode == OFF
         assert "both tools empty" in lab.guide._auto_end.detail and "Prepare twice" in lab.guide._auto_end.detail
+        lab.guide.mode = GOD
+        lab.guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [lab.guide.part.label] and "B20_J" in lab.guide._tools_empty
 
     asyncio.run(walk())
 
