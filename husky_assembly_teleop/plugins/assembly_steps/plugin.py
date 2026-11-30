@@ -45,7 +45,7 @@ from ...shared.assembly_planning.movement import Routine, UnknownMovement, class
 from ...shared.assembly_planning.route_result import GoalCheck, RouteResult, goal_line
 from ...shared.assembly_planning.route_search import ATTEMPTS, FreeSearch
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
-from ...shared.assembly_planning.tamp_route import HELD, IK_GOALS
+from ...shared.assembly_planning.tamp_route import HELD, IK_GOALS, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
                                               fallback_warning, offers_choice)
 from ...shared.assembly_run_contract import is_live
@@ -420,9 +420,7 @@ class AssemblyStepsPlugin(PlannerPlugin):
 
     def free_search(self, ctx: PluginContext) -> FreeSearch:
         """The free searches' settings for a plan (`MotionPlanRequest.search`): the run's Advanced planning ones."""
-        settings = self._assembly_run(ctx).view.settings
-        return FreeSearch(settings.plan_max_time, settings.plan_max_iterations, settings.plan_joint_resolution,
-                          settings.plan_tries, settings.plan_swept_check)
+        return run_search(self._assembly_run(ctx).view.settings, ctx.config.drive_root)
 
     def set_ignore_built(self, ignore: bool) -> None:
         """Plan as if the built bars were not there (for tests in the air); a plan made otherwise goes stale."""
@@ -476,7 +474,8 @@ class AssemblyStepsPlugin(PlannerPlugin):
                                             transfer_as_free=self._transfer_as_free(ctx),
                                             ignore_built=self.ignore_built,
                                             obstacles_collide=self._obstacles_collide(ctx),
-                                            label=f"check goal {step.label}", ik_skip=key[-1])
+                                            search=self.free_search(ctx), label=f"check goal {step.label}",
+                                            ik_skip=key[-1])
                 check = await self._goal.solve(ctx, key, request)
         except SceneNotShown as shown:
             if self._message in (solving, ""):
@@ -616,6 +615,11 @@ class AssemblyStepsPlugin(PlannerPlugin):
                 return PlanResult(None, str(shown))
             if not route.ok:
                 self._offer_choice("plan", step.label, route.result.reason)
+                # * A plan that found nothing is in the run too: the analysis counts failures from there.
+                self._assembly_run(ctx).request_record("plan_failed", action=action, movement=step.movement.id, data={
+                    "planner": route.planner, "attempts": route.attempts, "seconds": route.seconds,
+                    "status": route.result.status, "reason": route.result.reason,
+                    "warnings": list(route.warnings)})
                 return PlanResult(None, f"{route.result.status}: {route.result.reason}", route.seconds)
             if made["request"].ik_skip and made["primary"].routine is Routine.SUPPORT_APPROACH:
                 # * Another configuration than the process's: slower, and the plan warns (`accepted`).
@@ -668,7 +672,9 @@ class AssemblyStepsPlugin(PlannerPlugin):
 
         label = current[3].label if current is not None else "nothing"
         # * Long enough for every try of the free search at the run's settings.
-        # * A held transfer (workaround off) runs HELD's own tries and time, whatever the settings say.
+        # * A held transfer (workaround off) runs HELD's own tries and time, whatever the settings say; that floor
+        #   also covers the roadmap planner's one try, which has no time limit and takes 60 to 130 s; one that overruns
+        #   it is reported timed out while the worker finishes it, and the next plan waits behind it.
         limit = max(search.tries * search.max_time, ATTEMPTS * HELD["max_time"]) + PLAN_TIME_MARGIN
         return Search(self.serial or "", f"plan {label}", f"planning {label}…", None, limit, accepted,
                       run=run)

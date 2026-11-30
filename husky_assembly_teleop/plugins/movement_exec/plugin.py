@@ -43,13 +43,13 @@ from ...shared.movement_exec_contract import (CANCELLED, DONE, DRY_RUN, FAILED, 
                                               INSERT_PART, MAX_TRAJ_TIME, MOTION_KINDS, MOTION_PART, REFUSED,
                                               REFUSED_PART, RETREAT_PART, SERVO_INDEX, SERVO_PART, WITH_MOTION_PART,
                                               Carried, ExecRequest, ExecResult, serial_of)
+from ...shared.assembly_tab.exec_plots import ExecPlots
 from ...shared.assembly_tab.layout import ASSEMBLY_TAB, EXEC_PLOTS_X, plots_window
 from ...ui.second_press import SecondPress
 from ...shared.runs.as_built import KIND as AS_BUILT_KIND, bar_lines
 from ...shared.runs.finished import EXEC_EVENT, FORGET_EVENT, ZERO_EVENT, finished_moves, zeroed_actions
 from .as_built import as_built_record
 from .panel import CLOSE_GRIP, ExecPanel, grip_key
-from .plots import ExecPlots
 from .sequences import InsertEnd, Job, PartRun, grasp_settings, run_part, unknown_serials
 from .servo_part import run_servo
 
