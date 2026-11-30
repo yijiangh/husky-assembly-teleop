@@ -669,7 +669,10 @@ class Route(RouteSearch):
                     verbose=True)
         try:
             with self.mirror.lend() as planner, world_frame_fk(planner):
-                path, info = plan_constrained_dual_arm(planner, self.mirror.state, active_bar_id=bar, goal_conf=goal,
+                # ! The goal as a list in tamp's joint order: with strict contacts, tamp explains a failed goal by
+                #   reading `goal_conf` as values in that order, and a dict there raises.
+                path, info = plan_constrained_dual_arm(planner, self.mirror.state, active_bar_id=bar,
+                                                       goal_conf=[float(goal[name]) for name in self.names],
                                                        random_seed=seed, **HELD, **roadmap)
         except ValueError as mismatch:
             # * The roadmap's RoadmapMismatch and "bar not attached to left tool0" are ValueErrors; the search's is a

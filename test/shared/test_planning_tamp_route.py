@@ -107,6 +107,8 @@ def test_the_rhino_obstacles_box_reaches_both_scenes(purged, monkeypatch, entry)
 #: Tolerances: a route solved by ssik reaches its pose within these (metres, radians); a joint goal within JOINT_TOL.
 POSE_TOL, JOINT_TOL = (1e-4, 1e-3), 1e-9
 CINDY_ID = robot_id(f"a200-{CINDY}")
+#: The order tamp takes a held transfer's 12 goal joints in (`goal_conf`): the left arm's six, then the right's.
+HELD_JOINTS = (*arm_joint_names("left_ur_arm"), *arm_joint_names("right_ur_arm"))
 
 
 @pytest.fixture(scope="module")
@@ -311,6 +313,25 @@ def _cindys(mirrors: dict) -> CompasFabMirror:
 
 
 @pytest.mark.slow
+def test_a_held_transfer_tamp_finds_nothing_for_says_why_each_try(purged, configs, mirrors, monkeypatch):
+    """The real tamp, its search made to find nothing: every try runs and gives tamp's reason, nothing raises.
+
+    tamp explains a failed goal from `goal_conf` (strict contacts); a goal handed over as a dict made that raise.
+    """
+    from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
+
+    def nothing(**kwargs):
+        kwargs["debug_tree_out"].update(outcome="timeout")
+        return None, None
+
+    monkeypatch.setattr(core, "plan_pose_birrt", nothing)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_J_transfer"),
+                          design_scene(purged, "B20_J_transfer"), configs, search=FreeSearch(), log=lambda _line: None)
+    assert not route.ok and route.routine is Routine.TRANSFER_HELD and route.attempts == tamp_route.ATTEMPTS
+    assert "raised" not in route.result.reason and route.result.reason.count("(tamp: timeout)") == tamp_route.ATTEMPTS
+
+
+@pytest.mark.slow
 def test_an_insert_out_of_reach_names_its_waypoint(purged, configs, mirrors):
     """B37's insert with Cindy 4.6/−4.7 mm and +1.99° off her base: the left target is out of reach, at a waypoint."""
     snapshot = design_scene(purged, "B37_J_insert")
@@ -420,7 +441,7 @@ def _held_transfer(purged, configs, mirrors, monkeypatch, search: FreeSearch, an
             raise answer
         if answer is not None:
             return answer
-        goal = options["goal_conf"]
+        goal = dict(zip(HELD_JOINTS, options["goal_conf"]))
         return [[float(state.robot_configuration[name]) for name in goal], [float(goal[name]) for name in goal]], {}
 
     monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
@@ -530,7 +551,7 @@ def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch,
         "seed_base_live": pytest.approx([*base.position, *base.orientation]),
         "workers": tamp_route.PRM_SEEDED_WORKERS, "scene_cache_dir": str(tmp_path / "scenes")}
     assert (tmp_path / "scenes").is_dir() and not list(folder.glob("scenes"))
-    assert [call["goal_conf"][name] for name in call["goal_conf"]] == pytest.approx(path[-1], abs=1e-3)
+    assert call["goal_conf"] == pytest.approx(path[-1], abs=1e-3)
     assert any("5.7° (largest joint) from the saved carry's loading posture" in each for each in route.warnings)
 
 
