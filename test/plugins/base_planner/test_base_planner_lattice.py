@@ -2,6 +2,8 @@
 
 import math
 import threading
+import time
+from collections import Counter
 
 import numpy as np
 import pytest
@@ -296,6 +298,35 @@ def test_drives_in_from_the_side_it_can_reach(world, robots, alice):  # noqa: F8
 
 
 @pytest.mark.slow
+def test_a_drive_in_refused_as_followed_is_searched_again_without_it(world, robots, alice, monkeypatch):  # noqa: F811
+    """B21 beside B20: the path to one drive in is refused as followed; the same direction searches again without it."""
+    calls, found = [], object()
+
+    def one(_world, _own, _start, _goal, _abort, _settings, _debug, _deadline, _backwards, stuck, skip=(),
+            followed_in=None):
+        calls.append(tuple(skip))
+        if skip:
+            return lattice.PlanResult(found, "found", 0.1)
+        followed_in.append("backwards")
+        stuck.append(lattice._Stuck(0.0, "the target", [], Counter(), None))
+        return lattice.PlanResult(None, "the path as followed hits joints/J20-21_mocap", 0.1)
+
+    monkeypatch.setattr(lattice, "_plan_one", one)
+    world.sync(_snapshot(robots))
+    result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, -2.0, 1.0), threading.Event())
+    assert result.path is found and calls == [(), ("backwards",)], "the first direction, again without its drive in"
+
+
+def test_with_both_drives_in_left_out_the_search_finishes_at_the_target_itself(world, robots, alice):  # noqa: F811
+    """No drive in left: the search ends on the target, as when neither drive in has room; the notes say why."""
+    world.sync(_snapshot(robots))
+    debug = Debug(on=True)
+    result = lattice._plan_one(world, alice, (0.0, 0.0, 0.0), (0.0, -2.0, 1.0), threading.Event(), Settings(), debug,
+                               time.time() + 30.0, False, [], skip=("forwards", "backwards"))
+    assert result.path is not None and np.allclose(result.path.points[-1][:2], (0.0, -2.0), atol=0.05)
+    assert any("forwards: left out" in note and "backwards: left out" in note for note in debug.notes)
+
+
 def test_a_path_refused_as_followed_is_the_reason_and_the_drawing(world, robots, alice, monkeypatch):  # noqa: F811
     """A follower that drives straight through Cindy: the search's way round her is refused, and that is what is said.
 
