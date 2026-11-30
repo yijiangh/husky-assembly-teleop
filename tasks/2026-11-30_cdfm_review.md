@@ -1,6 +1,7 @@
 # CDFM planner: merge onto core-port and review before it lands
 
-Status (2026-11-30): merged, tests pass, reviewed; fixes not started.
+Status (2026-11-30): merged, reviewed; the three must-fix items fixed (5a8e1839, 74e475b8, a5348968), default set
+2942 passed. Not yet run in the fake lab or on a robot.
 
 ## Where
 
@@ -56,17 +57,23 @@ Status (2026-11-30): merged, tests pass, reviewed; fixes not started.
 
 Must fix before landing:
 
-- [ ] **tamp bump breaks a failed held plan** (confirmed, reproduced): tamp 6cce02b `api.py:1148`, strict contacts on,
+- [x] **tamp bump breaks a failed held plan** (confirmed, reproduced): tamp 6cce02b `api.py:1148`, strict contacts on,
       calls `explain(known_goal)` with the monitor's `goal_conf`, a dict -> `ValueError` (joint name to float). A
       BiRRT held transfer stops after 1 of 3 tries, the servo fallback (`servo_route.py`) and `prm_goal_unholdable` show
       the ValueError instead of a reason. Affects core-port flows, not only CDFM. Fix: pass `goal_conf` as a list in
       `tamp_route.held_search`, or convert in tamp. A test that runs the real tamp on a failing held plan.
-- [ ] **Recovery hint moves the arms with the bar clamped** (confirmed): `assembly_guide/kinds.py` `carried_todo`,
+- [x] **Recovery hint moves the arms with the bar clamped** (confirmed): `assembly_guide/kinds.py` `carried_todo`,
       the Plan carry again hint and `_replan_end`'s detail send the operator from a failed drive with the bar to the
       travel to load (Redo, Prepare), a free move of both arms planned without the bar. Say to unclamp and remove the
       bar first, and refuse the travel to load while the action's hand parts are done or the grippers closed.
-- [ ] **Insertion demo zeroes by itself**: `insertion_demo/parts.py:498` (unscrew retreat, bar clamped) and `:432`
+      Fixed: the hints say to take the bar out first; Prepare on any travel to load asks "are both tools empty?" (a
+      second press) unless the operator said so for the action since its bar was last placed; Auto and God stop there.
+- [x] **Insertion demo zeroes by itself**: `insertion_demo/parts.py:498` (unscrew retreat, bar clamped) and `:432`
       (Compliant); Zero F/T skips `zero_refusal` and records nothing.
+      Fixed: no zero; under compliance the bar's measured weight comes off the arms (`bar_lift`); Zero F/T asks first
+      and uses `zero_refusal` (the demo has no run, so a zero is a log line only). Also fixed from "should fix": free
+      moves ask at Execute while the tools may hold the bar (a fresh monitor counts them as holding it), Stop ends a
+      Release, base.sh's comment, monitor.sh allows another monitor.
 
 Should fix:
 
