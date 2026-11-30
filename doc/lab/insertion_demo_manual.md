@@ -22,9 +22,9 @@ no router of its own: the lab's `crl-zenoh-router` service must be stopped (1.3)
 clients, so her router relays everything between them and her nodes.
 
 ! In the lab her router is still joined to the lab's over WiFi: the laptop then sees the whole lab's domain 80, Alice's
-and Belle's nodes too. So only one monitor may run in the lab at that time, this one (monitor.sh refuses a second),
-and nobody may run the mocap relay: base.sh refuses to start while anything else publishes her body's pose. In the
-hall there is only Cindy.
+and Belle's nodes too. Other monitors may run (the robot's lease lets one command her at a time), but nobody may run
+the mocap relay: base.sh refuses to start while anything else publishes her body's pose, and a relay started after
+base.sh does not check, so both would publish it. In the hall there is only Cindy.
 
 ## 1. Once per laptop
 
@@ -122,23 +122,27 @@ own.
 
 **3.2 Transit.** A free dual-arm move from where the arms are to the insert's start (the transfer workaround: the
 bar in the tools is hidden from the planner, as in the lab). Look at the preview, then **Execute**, and watch the
-bar clear the rack and the jig.
+bar clear the rack and the jig. ! A free move does not keep the bar's grasp: while the tools may hold the bar (since
+the monitor started, or a **Grasp**, until a **Release** ran to its end) **Execute** asks first, amber **Execute?**;
+press it again only when the move is short, or the tools are empty. Stow and the free Load ask the same.
 
 **3.3 Insert.** Refused unless both tool0s stand within 5 mm / 3° of the insert's start (then: Transit first). Plans
 the process's insert from the live joints; **Execute** runs it: rigid up to the last **Compliant mm** (10 of the
 15 mm by default), then compliant along the line while both joint screws tighten, until they stall (30 s at most);
 then STOP and back under joint control.
 
-**3.4 Retreat.** The preview shows the back-out; **Execute** runs it. The bar stays in the tools: the force sensors
-are zeroed, both arms go compliant, the joint screws run in reverse for **Loosen s** (6 by default), the motors stop,
-and the tools back out along the insert line to the insert's start; then back under joint control. Insert runs again
-right after.
+**3.4 Retreat.** The preview shows the back-out; **Execute** runs it. The bar stays in the tools: both arms go
+compliant with the bar's weight, measured by the last insert, taken off them (never a zero of the force sensors: the
+bar is clamped), the joint screws run in reverse for **Loosen s** (6 by default), the motors stop, and the tools back
+out along the insert line to the insert's start; then back under joint control. Insert runs again right after.
 
-**3.5 Compliant / Rigid.** **Compliant** zeroes the force sensors and puts both arms under the compliance controller:
-visitors may push them; they spring back, and the **Exec plots** show each push. **Rigid** holds and brings them back
-under joint control. The arms are then wherever the push left them: **Transit** before the next **Insert**.
-**Zero F/T** zeroes both force sensors where the arms stand. Do it with no bar in the tools (before 3.1, or after
-**Release**): a bar zeroed away reads as a push later, and the compliance sags under its weight.
+**3.5 Compliant / Rigid.** **Compliant** puts both arms under the compliance controller: visitors may push them; they
+spring back, and the **Exec plots** show each push. With the bar maybe in the tools, its weight is measured first (the
+arms still, the bar touching nothing) and taken off the arms; nothing zeroes the force sensors. **Rigid** holds and
+brings them back under joint control. The arms are then wherever the push left them: **Transit** before the next
+**Insert**. **Zero F/T** asks first (amber), then zeroes both force sensors where the arms stand; refused while an arm
+or the base moves or an arm is compliant. Do it with no bar in the tools (before 3.1, or after **Release**): a bar
+zeroed away reads as a push later, and the compliance sags under its weight.
 
 **3.6 Return.** The straight way back to the insert's start, planned by the insert's own planner (the bar held, a
 line in the world) from wherever the arms stand, and checked: the arms' relative pose keeps
@@ -162,12 +166,13 @@ reads `cycle preview` and **Execute** refuses it. Use it after changing a length
 **3.8 Stow.** With the bar unmounted and put away (**Release**, take it out), **Stow** plans a free dual-arm move from
 wherever the arms are to their park pose (crl-husky's park.yaml, where the simulator starts them), with the transit's
 planner; **Execute** runs it over **Stow s**. The held bar is hidden from the planner, as for Transit: never
-with the bar still in the tools.
+with the bar still in the tools (Execute asks first while the tools may hold it).
 
 **Cancel** stops the running step and holds the arms; **Stop all** (Esc) too. A compliant step cancelled leaves the
 arms compliant, said loudly: press **Rigid**; after **Stop all**, first **Resume** under Health, then **Rigid**. An
 insert cancelled part way in: **Rigid**, then **Retreat** brings the tools back to the insert's start. **Release**
-opens the gripper screws (end of the day).
+opens the gripper screws (end of the day). **Stop** also ends a Grasp or Release under way; a Release stopped leaves
+the tools counted as holding the bar.
 
 A cancelled cycle does not resume: the next **Cycle** starts over from the insert's start. Before it, by hand:
 **Rigid** when the arms were left compliant (cut during the insert or the retreat), **Retreat** when the bar is still
@@ -213,7 +218,7 @@ the retreat, the return, the transfer back. **Preview cycle** shows that loop as
   bar held. Anywhere else: a free move from where the arms are to the loading pose, the preview robot's tools empty.
   ! The free move is for empty tools only: the monitor cannot see whether they hold the bar. It refuses
   (`… they may hold the bar: after a Retreat press Return first`) once a gripper screw closed, by **Grasp** or a
-  button on the tool, until a **Release** ran to its end.
+  button on the tool, and after the monitor started, until a **Release** ran to its end.
 - The saved path ends at the process's own insert start. With **Insert mm** moved away from it, Transfer and Load say
   so: set it back, or **Save**, **Load** the process again and plan the path again.
 - `the saved carry is stale`: the process or the action changed since it was planned (also by **Save**). Plan it again.

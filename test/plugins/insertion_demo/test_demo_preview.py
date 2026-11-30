@@ -6,6 +6,7 @@ The plot windows open by themselves: the Plan plots for a planned move, the Exec
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import math
 from types import SimpleNamespace
 
@@ -18,6 +19,7 @@ from test_unscrew_retreat import BASE, INSERTED, NAMES, START, Lab
 from husky_assembly_teleop.plugins.insertion_demo import plugin as plugin_module
 from husky_assembly_teleop.plugins.insertion_demo.parts import back_out_rows, line_start, timed_preview
 from husky_assembly_teleop.plugins.insertion_demo.plugin import SECONDS_DEFAULT, InsertionDemoPlugin
+from husky_assembly_teleop.robot_interface.arm import CARTESIAN_COMPLIANCE_CONTROLLER as COMPLIANCE
 from husky_assembly_teleop.shared.execution.basis import STALE_ARM
 from husky_assembly_teleop.world.kinematics import stow_joints
 
@@ -90,6 +92,8 @@ class Panel:
             request_select=lambda _index: None))
         self.plugin = InsertionDemoPlugin()
         self.plugin.setup(ctx)
+        # * The tools known empty, as after a Release ran to its end; a fresh monitor takes them to hold the bar.
+        self.plugin._gripped = False
         self.draw()
 
     def widget(self, label: str):
@@ -208,15 +212,71 @@ def test_tighten_loosen_and_stop_run_the_joint_screws_by_hand_and_the_panel_says
     asyncio.run(scenario())
 
 
-def test_zero_ft_zeroes_both_force_sensors_and_nothing_moves(monkeypatch):
-    """Zero F/T: one zero per arm, the line says the force after; no trajectory, no switch."""
+def test_zero_ft_asks_first_then_zeroes_both_force_sensors_and_nothing_moves(monkeypatch):
+    """Zero F/T: the first press asks, the second zeroes once per arm, the line says the force after; nothing moves."""
     panel = Panel(monkeypatch, np.linspace(INSERTED, START, 5))
 
     async def scenario():
         text = await panel.click("Arms", "Zero F/T")
+        assert text.startswith("Zero F/T refused: zero only with no bar in the tools: press Zero F/T again")
+        assert panel.lab.steps() == [] and "background" in panel.plugin._zero_css.content, "amber while it waits"
+        panel.ctx.t += 0.5
+        text = await panel.click("Arms", "Zero F/T")
         assert text.startswith("force sensors zeroed: |F| now left_ur_arm 0.0 N, right_ur_arm 0.0 N")
         assert panel.lab.steps() == ["zero F/T"] and panel.lab.nothing_sent()
         assert "idle" in panel.widget("").content
+
+    asyncio.run(scenario())
+
+
+def test_zero_ft_says_the_tools_may_hold_the_bar_and_is_refused_on_a_compliant_arm(monkeypatch):
+    """Grasped since the last Release: the question says so. An arm under compliance: refused, nothing zeroed."""
+    panel = Panel(monkeypatch, np.linspace(INSERTED, START, 5))
+    panel.plugin._gripped = True
+
+    async def scenario():
+        text = await panel.click("Arms", "Zero F/T")
+        assert "they may hold the bar" in text
+        panel.lab.robot.arms["left_ur_arm"].state.controllers.active = COMPLIANCE
+        panel.ctx.t += 0.5
+        text = await panel.click("Arms", "Zero F/T")
+        assert text.startswith("Zero F/T refused:") and "joint controller" in text and panel.lab.steps() == []
+
+    asyncio.run(scenario())
+
+
+def test_execute_asks_before_a_free_move_while_the_tools_may_hold_the_bar(monkeypatch):
+    """Stow planned with empty tools, then a Grasp: Execute only asks; its second press runs the move."""
+    config = robot_config(CINDY)
+    parked = stow_joints(config, NAMES)
+    panel = Panel(monkeypatch, {"demo stow": np.linspace(INSERTED, np.array([parked[name] for name in NAMES]), 5)})
+
+    async def scenario():
+        await panel.click("Move", "Stow")
+        panel.plugin._gripped = True
+        text = await panel.click("Execute")
+        assert "does not keep a bar's grasp" in text and panel.plugin._planned is not None
+        assert panel.widget("Execute?").color is not None and panel.lab.nothing_sent()
+        panel.ctx.t += 0.5
+        assert (await panel.click("Execute?")).startswith("stow ARRIVED")
+
+    asyncio.run(scenario())
+
+
+def test_stop_ends_a_release_and_the_tools_still_count_as_holding_the_bar(monkeypatch):
+    """A Release stopped half way never opened the grippers: the tools may still hold the bar."""
+    panel = Panel(monkeypatch, np.linspace(INSERTED, START, 5))
+    panel.plugin._gripped = True
+
+    async def scenario():
+        # * The gripper screws stall a second after they start: Stop comes first.
+        panel.widget("Bar").callback("Release")
+        await panel.ctx.sleep(0.5)
+        panel.widget("Joint").callback("Stop")
+        with contextlib.suppress(asyncio.CancelledError):
+            await panel.plugin._task
+        panel.draw()
+        assert panel.plugin.outcome == "release cancelled" and panel.plugin._gripped
 
     asyncio.run(scenario())
 

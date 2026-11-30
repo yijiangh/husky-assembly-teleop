@@ -47,7 +47,7 @@ from ...shared.assembly_tab.held_preview import (  # noqa: F401  * the plugin im
 from ...shared.execution.basis import STALE_ARM
 from ...shared.execution.compliant_part import (check_part, enter_compliance, phase_keeper, started_part,
                                                 stop_then_leave)
-from ...shared.execution.force_sensors import zero_force_sensors
+from ...shared.execution.insert_forces import BarWeight, InsertForces, InsertForceSettings
 from ...shared.execution.retime import RetimeError, retime
 from ...shared.execution.stream import (ARRIVAL, FAILED, REFUSED, RETREATED, PartOutcome, Recorder, Segment,
                                         arm_base_in_world, measured_tool0, progress, stream)
@@ -366,6 +366,17 @@ def return_problem(robot: HuskyRobotInterface, names: Sequence[str], rows: Seque
 
 # --- --- --- --- --- THE PARTS --- --- --- --- ---
 
+def bar_lift(ctx: PluginContext, robot: HuskyRobotInterface, arms: Sequence[str], weight: BarWeight | None,
+             label: str) -> InsertForces | None:
+    """The target forces taking a held bar's measured weight off the arms, no push; None without a weight.
+
+    A weight that reads as a contact takes nothing off, as in the insert (`InsertForces`).
+    """
+    if weight is None:
+        return None
+    return InsertForces(ctx, robot, arms, {}, InsertForceSettings(push_n=0.0), weight, label)
+
+
 async def run_grip(ctx: PluginContext, tools: Mapping[str, ScaffoldingV3], close: bool, *,
                    timeout_s: float = GRIP_TIMEOUT) -> tuple[bool, str]:
     """Close (or open) every gripper screw and wait until each stalls; every motor is stopped at the end."""
@@ -419,20 +430,22 @@ async def run_screws(ctx: PluginContext, tools: Mapping[str, ScaffoldingV3], mot
 
 
 async def run_compliant_hold(ctx: PluginContext, arms: Collection[ArmInterface], released: Callable[[], bool], *,
-                             label: str, recorder: Recorder | None = None) -> str:
-    """Put the arms under the compliance controller, zero target wrench, until `released`; then bring them back.
+                             label: str, recorder: Recorder | None = None, lift: InsertForces | None = None) -> str:
+    """Put the arms under the compliance controller until `released`; then bring them back.
 
-    The force sensors are zeroed first, so the arms give way to a push only. A cancel (Cancel, Stop all) only holds:
-    the arms stay compliant, said loudly. `recorder` gets a sample each tick of the hold, for a live plot.
+    - ! Nothing zeroes the force sensors here: the target is zero force, or with `lift` the bar's measured weight taken
+      off the arms (`bar_lift`), against the operator's last zero.
+    - A cancel (Cancel, Stop all) only holds: the arms stay compliant, said loudly. `recorder` gets a sample each tick
+      of the hold, for a live plot.
 
     Returns:
         str: Why the arms are not under compliance, or not back under joint control; "" when all went well.
     """
     record: dict = {}
-    await zero_force_sensors(ctx, arms, label)
-    failed = await enter_compliance(ctx, arms, record)
+    failed = await enter_compliance(ctx, arms, record, zero=lift is None)
     cancelled = False
     try:
+        failed = failed or (lift.send() if lift is not None else "")
         if failed:
             return failed
         ctx.log_info(f"{label}: COMPLIANT: push the arms; Rigid brings them back under joint control")
@@ -453,11 +466,12 @@ async def run_compliant_hold(ctx: PluginContext, arms: Collection[ArmInterface],
 
 async def run_unscrew_retreat(ctx: PluginContext, robot: HuskyRobotInterface, tools: Mapping[str, ScaffoldingV3],
                               ends: Mapping[str, Pose], *, loosen_s: float, seconds: float,
-                              recorder: Recorder | None = None) -> PartOutcome:
+                              recorder: Recorder | None = None, lift: InsertForces | None = None) -> PartOutcome:
     """Loosen the joint screws for `loosen_s` under compliance, then back the tools out to `ends`, the bar still held.
 
-    Refused, nothing sent, unless every check of `part_problem` passes. The force sensors are zeroed while the bar
-    sits in its joints, so the back-out reacts only to the forces that appear as the tools leave.
+    Refused, nothing sent, unless every check of `part_problem` passes. ! Nothing zeroes the force sensors here: the
+    bar is clamped in both tools. The target is zero force, or with `lift` the bar's weight measured before the insert
+    taken off the arms (`bar_lift`).
 
     Args:
         ctx: The plugin's context.
@@ -467,10 +481,11 @@ async def run_unscrew_retreat(ctx: PluginContext, robot: HuskyRobotInterface, to
         loosen_s: Seconds the joint screws run in reverse; they do not stall.
         seconds: Seconds the back-out line takes.
         recorder: Gets the samples, made at the start; None: its own.
+        lift: The bar's weight to take off the arms under compliance; None: zero force.
 
     Returns:
-        PartOutcome: RETREATED, REFUSED (nothing sent) or FAILED; its record keeps the phases, the switches, the force
-            zero, the end errors and the samples.
+        PartOutcome: RETREATED, REFUSED (nothing sent) or FAILED; its record keeps the phases, the switches, the forces
+            sent, the end errors and the samples.
 
     Raises:
         asyncio.CancelledError: When cancelled; every tool was stopped and the arms held first (left compliant).
@@ -489,16 +504,16 @@ async def run_unscrew_retreat(ctx: PluginContext, robot: HuskyRobotInterface, to
     compliant = False
 
     async def steps() -> tuple[str, str]:
-        """Clear the screws, zero the sensors, go compliant, loosen, stop, back out; how it ended."""
+        """Clear the screws, go compliant, loosen, stop, back out; how it ended."""
         nonlocal compliant
         not_cleared = await stop_and_clear(ctx, tools, JOINT_MOTOR)
         if not_cleared is not None:
             return REFUSED, f"{not_cleared.reason}; nothing sent"
-        since = ctx.now()
-        record["ft_zero"] = await zero_force_sensors(ctx, arms, label)
-        phase("force zero", since, "done")
         since, compliant = ctx.now(), True
-        failed = await enter_compliance(ctx, arms, record, phase=phase)
+        failed = await enter_compliance(ctx, arms, record, phase=phase, zero=lift is None)
+        if lift is not None and not failed:
+            record["forces"] = lift.as_record()
+            failed = lift.send()
         if failed:
             return FAILED, f"{failed}; no target sent"
         try:

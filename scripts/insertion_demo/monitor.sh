@@ -4,7 +4,7 @@
 # Its terminal output is also saved to ~/husky_insertion_demo/logs/monitor_<date>.log. In the dry run (DEMO_SIM set,
 # sim_tmux.sh) the same against the simulated Cindy, logged to ~/husky_insertion_demo_sim/logs/.
 #
-# ! It refuses to start while another monitor runs in its domain: two monitors would both command the robot.
+# * Another monitor may run in the same domain, as in the lab: a robot's lease lets only one command it at a time.
 # ! Workaround for a bug (scripts/lab_common.sh, lab_monitor): the monitor starts with pytest imported, so compas_fab
 #   never redirects stdout. Side effect: PyBullet's own messages print in this terminal.
 #
@@ -30,14 +30,10 @@ lab_exec_clean --display DEMO_ "$here" '
     fi
     # ! Out of any checkout: python -c imports from the current folder first (an old husky_assembly_teleop).
     cd "$DEMO_HOME"
-    # ! Fails closed: without an answer from ROS, nobody knows whether another monitor runs.
-    if ! nodes=$(timeout -s KILL 15 ros2 node list --no-daemon --spin-time 4 2>/dev/null); then
+    # ! Fails closed: without an answer from ROS, Cindy is not reachable.
+    if ! timeout -s KILL 15 ros2 node list --no-daemon --spin-time 4 > /dev/null 2>&1; then
         echo "insertion demo: ROS did not say which nodes run in domain $ROS_DOMAIN_ID (ros2 node list failed):" \
             "is Cindy launched (manual 2.2)?" >&2
-        exit 1
-    fi
-    if grep -qx /husky_monitor <<< "$nodes"; then
-        echo "insertion demo: a monitor already runs in ROS domain $ROS_DOMAIN_ID: stop it first" >&2
         exit 1
     fi
     echo "insertion demo: monitor on ROS domain $ROS_DOMAIN_ID via $DEMO_ROUTER, Drive root $HUSKY_DRIVE_ROOT"

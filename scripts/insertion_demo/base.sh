@@ -3,9 +3,9 @@
 # a base only from the mocap topic; with no Motive in the hall, this is where the demo assumes her: the process is
 # authored with her at the origin, the jig on her base.
 #
-# ! Never drive her base while this runs: the pose never changes. Never with the mocap relay running: it refuses to
-#   start while anything else publishes her body's pose (in the lab her router is joined to the lab's over WiFi, so a
-#   relay on a lab PC counts).
+# ! Never drive her base while this runs: the pose never changes. Never with the mocap relay running: this script
+#   refuses to start while anything else publishes her body's pose, but a relay started after it does not check, and
+#   both would publish her pose (in the lab her router is joined to the lab's over WiFi, so a relay on a lab PC counts).
 #
 # Usage: base.sh
 

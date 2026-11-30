@@ -137,12 +137,12 @@ class Lab:
             or arm.controllers.switches for arm in arms) or any(tool._command.messages for tool in self.tools.values()))
 
 
-def test_the_removal_clears_zeroes_goes_compliant_loosens_stops_backs_out_and_comes_back():
-    """STOP, zero F/T, compliance, zero wrench, LOOSEN M2 for the slider's seconds, STOP, targets, hold, JTC."""
+def test_the_removal_clears_goes_compliant_loosens_stops_backs_out_and_comes_back():
+    """STOP, compliance, zero wrench, LOOSEN M2 for the slider's seconds, STOP, targets, hold, JTC; never a zero F/T."""
     lab = Lab()
     outcome = lab.run()
     assert outcome.status == RETREATED, outcome.reason
-    assert lab.steps() == ["STOP", "zero F/T", "switch to compliance", "zero wrench", "LOOSEN M2", "target", "hold",
+    assert lab.steps() == ["STOP", "switch to compliance", "zero wrench", "LOOSEN M2", "target", "hold",
                            "switch to JTC"]
     loosen = next(phase for phase in outcome.record["phases"] if phase["name"] == "loosen")
     assert LOOSEN_S - 0.05 <= loosen["t1"] - loosen["t0"] <= LOOSEN_S + 0.15

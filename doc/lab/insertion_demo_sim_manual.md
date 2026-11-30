@@ -203,7 +203,7 @@ No planner runs for this one, and `min — s`: the back-out is a straight line t
 time**. Click **Execute**.
 
 **Expect:** the **Exec plots** start over with the chip `compliant: B6_J retreat on a200-0806` and run for the 6 s of
-loosening and the back-out; `unscrew retreat: force sensors zeroed: |F| left_ur_arm 0.1 N -> 0.1 N, …`,
+loosening and the back-out; no force sensor zero (the bar is clamped),
 `cartesian_compliance_controller running (0.2 s)`, `the joint screws of left_ur_arm + right_ur_arm LOOSEN for 6 s`,
 each joint screw `idle -> loosening`; 6 s later the motors stop (`loosening -> idle`) and the tools back out:
 `back-out: left_ur_arm 3.4 of 3.5 mm, 0.1 mm short, right_ur_arm 3.5 of 3.5 mm, 0.1 mm short`; then `back under
@@ -226,7 +226,8 @@ start. Click **Retreat** and **Execute**: `back-out: left_ur_arm 14.7 of 14.9 mm
 
 **3.8 Compliant and Rigid.** Click **Compliant**.
 
-**Expect:** `compliant: force sensors zeroed: …`, `cartesian_compliance_controller running (0.2 s)`, `compliant:
+**Expect:** `compliant: weight … N off (… N per arm), no push` (the bar's weight, measured first; no zero),
+`cartesian_compliance_controller running (0.2 s)`, `compliant:
 COMPLIANT: push the arms; Rigid brings them back under joint control`; the chips `joint` and `idle` both read
 `compliant`. The **Exec plots** start over with `compliant: hold on a200-0806` and keep running until **Rigid**.
 Nobody pushes here: the arms stand still and the force stays around 0.
@@ -361,8 +362,9 @@ stopped`. Nothing else moves.
 **Expect:** `left_ur_arm + right_ur_arm gripper screws OPEN`, and 15 s later `not every gripper screw stalled within
 15 s of its open; motors stopped`: a simulated screw never stalls on a loosen.
 
-**4.6 Zero F/T and Stow** (the bar out of the tools). Click **Zero F/T**. **Expect:** `zero: force sensors zeroed:
-|F| …` in the console and `force sensors zeroed: |F| now left_ur_arm … N, right_ur_arm … N` under the buttons; nothing
+**4.6 Zero F/T and Stow** (the bar out of the tools). Click **Zero F/T**. **Expect:** under the buttons `Zero F/T
+refused: zero only with no bar in the tools: press Zero F/T again within 5 s`, the button amber; nothing zeroed. Click
+**Zero F/T** again. **Expect:** `zero: force sensors zeroed: |F| …` in the console and `force sensors zeroed: |F| now left_ur_arm … N, right_ur_arm … N` under the buttons; nothing
 moves. Click **Stow**. **Expect:** the chip `plan stow`, the console `demo stow` on `tamp.plan_free_dual_arm`, then
 `stow planned (…)`, the chip `stow ready`, the see-through arms folded in their park pose. Click **Execute**.
 **Expect:** `stow ARRIVED` after **Stow s**; both arms stand parked, as the simulator started them.

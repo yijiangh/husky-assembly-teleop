@@ -3,15 +3,19 @@ The Swiss Robotics Day demo: one bar into its joint and out again, on demand, th
 
 The tab **Insertion demo**: **Grasp** / **Release** close or open both gripper screws; **Tighten** / **Loosen**
 run both joint screws by hand, until they stall or for **Loosen s**, and **Stop** halts both tools' motors at once;
-**Zero F/T** zeroes both force sensors (with no bar in the tools); **Stow** plans a free move to the arms' park pose;
-**Transit** plans a free dual-arm move from wherever the arms are to the insert's start (the transfer workaround, the
-bar hidden); **Load** a free move to the loading pose, the tools empty; **Insert**
-plans the process's insert from there (rigid, then compliant while the joint screws tighten until they stall);
-**Retreat** loosens the joint screws for **Loosen s** and backs the tools out on the insert's line, the bar still held
-(`parts.run_unscrew_retreat`); **Return** plans the insert's own planner backwards, a straight line with the bar held
-to the insert's start, checked (`parts.return_problem`; a path that fails is shown, never run); **Compliant** puts
-both arms under the compliance controller until **Rigid**. Every motion is planned on `motion_planner` from the live
-joints.
+**Zero F/T** zeroes both force sensors on its second press (with no bar in the tools); **Stow** plans a free move to
+the arms' park pose; **Transit** plans a free dual-arm move from wherever the arms are to the insert's start (the
+transfer workaround, the bar hidden); **Load** a free move to the loading pose, the tools empty; **Insert** plans the
+process's insert from there (rigid, then compliant while the joint screws tighten until they stall); **Retreat**
+loosens the joint screws for **Loosen s** and backs the tools out on the insert's line, the bar still held
+(`parts.run_unscrew_retreat`, the bar's weight from the last insert taken off the arms); **Return** plans the insert's
+own planner backwards, a straight line with the bar held to the insert's start, checked (`parts.return_problem`; a
+path that fails is shown, never run); **Compliant** puts both arms under the compliance controller until **Rigid**.
+Every motion is planned on `motion_planner` from the live joints.
+
+! Nothing zeroes the force sensors by itself: only Zero F/T, asked twice. A free move asks a second press at Execute
+while the tools may hold the bar (`_gripped`: since the monitor started, or a gripper screw closed, until a Release
+ran to its end).
 
 **Insert mm** and **Retreat mm** set how far before its end the insert starts and how far the retreat backs out, on
 the insert's line (`parts.line_start`); they start at the process's own length. **Save** writes the insert's start
@@ -77,7 +81,8 @@ from ...shared.assembly_tab.exec_plots import ExecPlots
 from ...shared.assembly_tab.layout import EXEC_ICON, EXEC_PLOTS_X, FORCE_PLOTS_X, PLAN_PLOTS_X, plots_window
 from ...shared.assembly_tab.plan_plots import GraspDrift, PlanPlots
 from ...shared.execution.controllers import leave_compliance
-from ...shared.execution.force_sensors import zero_force_sensors
+from ...shared.execution.force_sensors import zero_force_sensors, zero_refusal
+from ...shared.execution.insert_forces import BarWeight, measure_weight
 from ...shared.execution.insert import plan_insert, run_insert
 from ...shared.execution.moving import arm_moving
 from ...shared.execution.send import ARRIVED, motion_command, send_motion
@@ -89,11 +94,12 @@ from ...shared.planner.planner_panel import SLIDER_STEP
 from ...shared.planner.timed_path import TimedPath
 from ...shared.process_contract import ProcessContract
 from ...ui.ghost import RobotGhost
-from ...ui.second_press import SecondPress, show_waiting
+from ...robot_interface.robot_lease import NotLeased
+from ...ui.second_press import SECOND_PRESS_SECONDS, SecondPress, show_waiting, waiting_group_css
 from ...ui.style import BUSY, FAIL, INFO, NONE, OK, SECTION_CTRL, block, chip, chip_line, note, section, values
 from ...world.kinematics import stow_joints
 from .force_plots import ForcePlots
-from .parts import (AT_START, GRIP_TIMEOUT, back_out_rows, demo_steps, grasp_drift, held_bodies, line_length,
+from .parts import (AT_START, GRIP_TIMEOUT, back_out_rows, bar_lift, demo_steps, grasp_drift, held_bodies, line_length,
                     line_start, live_rows, load_step, off_start, relative_tool0, return_problem, run_compliant_hold,
                     run_grip, run_screws, run_unscrew_retreat, save_action, saved_carry, timed_preview, tool0_at,
                     with_insert_start, with_midpoints)
@@ -109,6 +115,9 @@ NO_ACTION = "no process"
 SCAFFOLDING = "scaffolding_v3"
 #: The Move buttons, by the step each plans.
 MOVES = {"Insert": "insert", "Retreat": "retreat", "Return": "return", "Load": "load", "Stow": "stow"}
+#: The moves planned as a free move of both arms: a bar in both tools is not kept, so Execute asks first while the
+#: tools may hold one.
+FREE_MOVES = ("transit", "load", "stow")
 #: The key of the motion time slider the transit and the transfer share, and what each step's motion time sets.
 TRAVEL_TIME = "travel"
 TIME_HINTS = {
@@ -234,10 +243,16 @@ class InsertionDemoPlugin(HuskyPlugin):
         #: The saved carry last checked (its joint names, arms and rows), what `return_problem` said of it, and one
         #: tool0 seen from the other at its rows and between them (`with_midpoints`).
         self._carry_check: tuple[tuple, str, list[Pose]] | None = None
-        #: Whether the tools may hold the bar: a gripper screw was seen closing, and no Release ran to its end since.
-        self._gripped = False
-        #: Save's first press, waiting for its second.
+        #: Whether the tools may hold the bar: since the monitor started, or since a gripper screw was seen closing, no
+        #: Release ran to its end.
+        self._gripped = True
+        #: The bar's weight the last insert measured (the bar clear of its joint), for the retreat under compliance;
+        #: None before one, or after a Release.
+        self._weight: BarWeight | None = None
+        #: Save's first press, waiting for its second; Zero F/T's, and Execute's of a free move while the tools may
+        #: hold the bar.
         self._press = SecondPress()
+        self._ask = SecondPress()
         #: The move Execute runs, its path timed for the preview, and the shortest time the arms' limits allow (NaN
         #: without a joint motion).
         self._planned: Planned | None = None
@@ -346,16 +361,19 @@ class InsertionDemoPlugin(HuskyPlugin):
                                           hint="Scrub through the planned move: seconds from its start")
             # ! Always one line, so the buttons below never move.
             self._minimum: viser.GuiHtmlHandle = gui.add_html("")
-            execute = gui.add_button("Execute", icon=EXEC_ICON,
-                                     hint="Run the move the preview shows, once; a new Move button plans the next")
+            self._execute = gui.add_button("Execute", icon=EXEC_ICON,
+                                           hint="Run the move the preview shows, once; a new Move button plans the "
+                                                "next. A free move (Transit, Stow, Load for empty tools) asks first "
+                                                "while the tools may hold the bar.")
             path = gui.add_button_group("Path", ["Play", "Cancel"],
                                         hint="Play: run the preview. Cancel: stop the running step and hold; with "
                                              "nothing running, drop the planned move.")
-            arms = gui.add_button_group("Arms", ["Compliant", "Rigid", "Zero F/T"],
-                                        hint="Compliant: both arms give way to a push until Rigid. Rigid also "
-                                             "brings back arms a cancelled part left compliant. Zero F/T: zero both "
-                                             "force sensors where the arms stand, with no bar in the tools (a bar "
-                                             "zeroed away makes the compliance sag under its weight later).")
+            self._arms = arms = gui.add_button_group(
+                "Arms", ["Compliant", "Rigid", "Zero F/T"],
+                hint="Compliant: both arms give way to a push until Rigid; with the bar in the tools its weight, "
+                     "measured first, is taken off them. Rigid also brings back arms a cancelled part left compliant. "
+                     "Zero F/T: asks first, then zeroes both force sensors where the arms stand, only with no bar in "
+                     "the tools (a bar zeroed away makes the compliance sag under its weight later).")
             gui.add_html(section("autonomous", SECTION_CTRL))
             self._settle = gui.add_slider("Settle s", min=SETTLE_RANGE[0], max=SETTLE_RANGE[1], step=0.5,
                                           initial_value=SETTLE_DEFAULT,
@@ -370,8 +388,9 @@ class InsertionDemoPlugin(HuskyPlugin):
                                         "planned, checked and run. With the Transfer button (Transfer workaround "
                                         "unticked): from the loading pose, the transfer before and after. Cancel "
                                         "stops it; then Rigid, Retreat and Return by hand before the next.")
-            # * Refusals and outcomes come and go here, below the buttons.
+            # * Refusals and outcomes come and go here, below the buttons; then Zero F/T's amber while it waits.
             self._text: viser.GuiHtmlHandle = gui.add_html("")
+            self._zero_css: viser.GuiHtmlHandle = gui.add_html("")
         # * The Assembly tab's plot windows, minimized to their bars until a move is planned or a compliant part runs.
         with plots_window(ctx.view, "Plan plots", viser.Icon.CHART_LINE, PLAN_PLOTS_X) as self._plan_window:
             self._plan_plots = PlanPlots(ctx.view.gui, grasp=True)
@@ -382,7 +401,7 @@ class InsertionDemoPlugin(HuskyPlugin):
         for label, group in (("bar", bar), ("joint", joint), ("move", move), ("path", path), ("arms", arms)):
             group.on_click(ctx.defer_value(f"{label} button", lambda clicked: self._on_button(ctx, clicked)))
         self._travel.on_click(ctx.defer("travel", lambda: self._on_button(ctx, TRAVEL[self._held(ctx)])))
-        execute.on_click(ctx.defer("execute", lambda: self._on_button(ctx, "Execute")))
+        self._execute.on_click(ctx.defer("execute", lambda: self._on_button(ctx, "Execute")))
         cycle.on_click(ctx.defer("cycle", lambda: self._on_button(ctx, "Cycle")))
         preview.on_click(ctx.defer("preview cycle", lambda: self._on_button(ctx, "Preview cycle")))
         self._save.on_click(ctx.defer("save", lambda: self._on_save(ctx)))
@@ -429,7 +448,15 @@ class InsertionDemoPlugin(HuskyPlugin):
         elif clicked == "Compliant":
             self._start(ctx, "compliant", self._compliant(ctx, robot))
         elif clicked == "Zero F/T":
-            self._start(ctx, "zero", self._zero(ctx, robot))
+            if why := zero_refusal(self._serial, robot, ctx.now()):
+                self._refuse(ctx, clicked, why)
+            elif not self._ask.press(ctx.now(), "zero"):
+                held = ("the tools were closed since their last Release, so they may hold the bar: "
+                        if self._gripped else "")
+                self._refuse(ctx, clicked, f"{held}zero only with no bar in the tools: press Zero F/T again within "
+                                           f"{SECOND_PRESS_SECONDS:g} s")
+            else:
+                self._start(ctx, "zero", self._zero(ctx, robot))
         elif clicked in ("Grasp", "Release"):
             self._start(ctx, clicked.lower(), self._grip(ctx, robot, clicked == "Grasp"))
         elif clicked in ("Tighten", "Loosen"):
@@ -442,6 +469,14 @@ class InsertionDemoPlugin(HuskyPlugin):
             if planned.refused:
                 # * Shown only: the path stays in the preview.
                 self._refuse(ctx, clicked, f"the {planned.step} shown is not to run: {planned.refused}")
+                return
+            if planned.step in FREE_MOVES and not planned.held and self._gripped \
+                    and not self._ask.press(ctx.now(), f"execute {planned.step}"):
+                # * Asked at Execute, not when planned: a Grasp may come between.
+                self._refuse(ctx, clicked, f"the {planned.step} is a free move of both arms that does not keep a "
+                                           f"bar's grasp, and the tools were closed since their last "
+                                           f"Release: Release first, or press Execute again within "
+                                           f"{SECOND_PRESS_SECONDS:g} s if both tools are empty")
                 return
             # ! Used once: a move never runs twice from one plan.
             self._forget_plan()
@@ -466,13 +501,14 @@ class InsertionDemoPlugin(HuskyPlugin):
             self._start(ctx, f"plan {MOVES[clicked]}", plan(ctx, robot, demo))
 
     def _stop_tools(self, ctx: PluginContext) -> None:
-        """STOP both tools' motors now, whatever runs them; a Tighten or Loosen under way is cancelled too."""
+        """STOP both tools' motors now, whatever runs them; a Tighten, Loosen, Grasp or Release under way ends too."""
         robot = self._robot(ctx)
         if isinstance(robot, str):
             self._refuse(ctx, "Stop", robot)
             return
         stop_all(self._tools(robot))
-        if self.step in ("tighten", "loosen"):
+        if self.step in ("tighten", "loosen", "grasp", "release"):
+            # * A Release stopped leaves the tools as they were: they may still hold the bar (`_grip`).
             self._task.cancel()
         else:
             self.outcome = "both tools' motors stopped"
@@ -500,6 +536,8 @@ class InsertionDemoPlugin(HuskyPlugin):
             raise
         except WaitTimeout as timeout:
             self.outcome = f"{step} timed out: {timeout}"
+        except NotLeased as taken:
+            self.outcome = f"{step} refused: {taken}"
         finally:
             self.step = ""
             (ctx.log_warn if "cancel" in self.outcome or "timed out" in self.outcome else ctx.log_info)(
@@ -793,7 +831,7 @@ class InsertionDemoPlugin(HuskyPlugin):
         # * Empty after a Release that ran to its end: the screws stalled open, or opened for the whole timeout (a
         #   screw may not stall when open). One refused or cancelled leaves the tools as they were.
         if not close and (ok or ctx.now() - started >= GRIP_TIMEOUT):
-            self._gripped = False
+            self._gripped, self._weight = False, None
         return text
 
     async def _screws(self, ctx: PluginContext, robot: HuskyRobotInterface, tighten: bool) -> str:
@@ -1077,6 +1115,10 @@ class InsertionDemoPlugin(HuskyPlugin):
                                            recorder=self._record(ctx, robot, f"{planned.demo.action_id} insert"))
             finally:
                 self._recorder = None
+        # * The weight it measured at its start, the bar clear of its joint: the retreat takes it off the arms.
+        weight = (outcome.record.get("forces") or {}).get("weight")
+        self._weight = None if not weight else BarWeight(np.array(weight["total_N"], dtype=float), weight["samples"],
+                                                         weight["problem"])
         return f"insert {outcome.status}: {outcome.reason}"
 
     async def _retreat(self, ctx: PluginContext, robot: HuskyRobotInterface, demo: Demo) -> str:
@@ -1094,10 +1136,14 @@ class InsertionDemoPlugin(HuskyPlugin):
             return "retreat: no base pose from mocap"
         with ctx.lease_robots([self._serial], "retreat"):
             try:
+                if self._weight is None:
+                    ctx.log_warn("insertion demo: retreat: no bar weight measured by an insert since the monitor "
+                                 "started: the arms carry the bar on their stiffness alone, and sag a little")
                 outcome = await run_unscrew_retreat(
                     ctx, robot, {arm: tools[arm] for arm in arms}, ends, loosen_s=float(self._loosen.value),
                     seconds=self._seconds_for("retreat"),
-                    recorder=self._record(ctx, robot, f"{demo.action_id} retreat"))
+                    recorder=self._record(ctx, robot, f"{demo.action_id} retreat"),
+                    lift=bar_lift(ctx, robot, arms, self._weight, f"{self._serial}: unscrew retreat"))
             finally:
                 self._recorder = None
         return f"retreat {outcome.status}: {outcome.reason}"
@@ -1277,13 +1323,22 @@ class InsertionDemoPlugin(HuskyPlugin):
         return f"{shown}; stopped at: {problem}" if problem else shown
 
     async def _compliant(self, ctx: PluginContext, robot: HuskyRobotInterface) -> str:
-        """Both arms under the compliance controller until Rigid."""
+        """Both arms under the compliance controller until Rigid; with the bar maybe in the tools, its weight off them.
+
+        The weight is measured first, the arms standing still under joint control: the sum of both readings, where the
+        squeeze between the arms cancels. A sum that reads as a contact takes nothing off, said in the log.
+        """
         self._rigid_asked, self._holding = False, True
+        label = f"{self._serial}: compliant"
         try:
             with ctx.lease_robots([self._serial], "compliant"):
+                lift = None
+                if self._gripped:
+                    lift = bar_lift(ctx, robot, list(robot.arms), await measure_weight(ctx, robot, list(robot.arms)),
+                                    label)
+                    (ctx.log_warn if lift.weight.problem else ctx.log_info)(f"{label}: {lift.text()}")
                 failed = await run_compliant_hold(ctx, list(robot.arms.values()), lambda: self._rigid_asked,
-                                                  label=f"{self._serial}: compliant",
-                                                  recorder=self._record(ctx, robot, "hold"))
+                                                  label=label, recorder=self._record(ctx, robot, "hold"), lift=lift)
         finally:
             self._holding, self._recorder = False, None
         return failed or "both arms back under joint control"
@@ -1316,6 +1371,11 @@ class InsertionDemoPlugin(HuskyPlugin):
             self._action.value = options[-1]
         self._set_lengths(ctx)
         show_waiting(self._save, bool(self._press.waiting(ctx.now())), "Save", None)
+        asked = self._ask.waiting(ctx.now())
+        show_waiting(self._execute, asked.startswith("execute"), "Execute", None)
+        css = f"<style>{waiting_group_css(self._arms, 2)}</style>" if asked == "zero" else ""
+        if self._zero_css.content != css:
+            self._zero_css.content = css
         travel = TRAVEL[self._held(ctx)]
         if self._travel.label != travel:
             self._travel.label = travel

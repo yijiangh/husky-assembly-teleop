@@ -11,11 +11,12 @@ from pathlib import Path
 import numpy as np
 import pytest
 from planning_fixtures import CINDY, DATA, robot_config
+from scipy.spatial.transform import Rotation
 from robot_lab import LEFT, RIGHT
 from test_unscrew_retreat import ARMS, INSERTED, NAMES, START, Lab
 
 from husky_assembly_teleop.drive import drive_root
-from husky_assembly_teleop.plugins.insertion_demo.parts import (AT_START, demo_steps, line_length, line_start,
+from husky_assembly_teleop.plugins.insertion_demo.parts import (AT_START, bar_lift, demo_steps, line_length, line_start,
                                                                 live_rows, off_start, save_action, with_insert_start,
                                                                 run_compliant_hold, run_grip, run_screws, tool0_at)
 from husky_assembly_teleop.plugins.process.loading import load_process
@@ -25,6 +26,8 @@ from husky_assembly_teleop.robot_interface.end_effectors import ScaffoldingV3
 from husky_assembly_teleop.shared.assembly_planning.process_steps import loaded_process
 from husky_assembly_teleop.shared.assembly_planning.route_result import pose_error
 from husky_assembly_teleop.shared.execution.basis import STALE_ARM
+from husky_assembly_teleop.shared.execution.insert_forces import BarWeight
+from husky_assembly_teleop.shared.execution.stream import measured_tool0
 from husky_assembly_teleop.world.tcp import tool0_in_base_link
 from scaffolding_assembly_core.process import read
 from scaffolding_assembly_core.process.plan_check import unreached_targets
@@ -182,8 +185,8 @@ def test_a_grip_that_never_stalls_stops_the_motors_after_its_timeout():
 
 # --- --- --- --- --- the compliant hold --- --- --- --- ---
 
-def test_the_hold_zeroes_goes_compliant_and_comes_back_on_rigid():
-    """Zero F/T, compliance, zero wrench; Rigid: hold and back under joint control."""
+def test_the_hold_goes_compliant_without_a_zero_and_comes_back_on_rigid():
+    """Compliance and zero wrench, the force sensors never zeroed; Rigid: hold and back under joint control."""
     lab = Lab()
     arms = list(lab.robot.arms.values())
     released = []
@@ -196,8 +199,35 @@ def test_the_hold_zeroes_goes_compliant_and_comes_back_on_rigid():
         return await task
 
     assert asyncio.run(scenario()) == ""
-    assert lab.steps() == ["zero F/T", "switch to compliance", "zero wrench", "hold", "switch to JTC"]
+    assert lab.steps() == ["switch to compliance", "zero wrench", "hold", "switch to JTC"]
     assert lab.running() == [JOINT, JOINT]
+
+
+def test_the_hold_with_the_bar_takes_its_weight_off_each_arm():
+    """A measured weight of 10 N down: each arm's target lifts 5 N, straight up in the world."""
+    lab = Lab()
+    arms = list(lab.robot.arms.values())
+    sent = {arm.config.name: [] for arm in arms}
+    for arm in arms:
+        def spy(force, *args, real=arm.send_target_wrench, name=arm.config.name, **options):
+            sent[name].append(np.asarray(force, dtype=float))
+            return real(force, *args, **options)
+        arm.send_target_wrench = spy
+    lift = bar_lift(lab.ctx, lab.robot, ARMS, BarWeight(np.array([0.0, 0.0, -10.0]), 5, ""), "test")
+    released = []
+
+    async def scenario():
+        task = asyncio.ensure_future(run_compliant_hold(lab.ctx, arms, lambda: bool(released), label="test",
+                                                        lift=lift))
+        await lab.ctx.sleep(1.0)
+        released.append(True)
+        return await task
+
+    assert asyncio.run(scenario()) == ""
+    assert "zero F/T" not in lab.steps()
+    for name, wrenches in sent.items():
+        turn = Rotation.from_quat(measured_tool0(lab.robot, name).orientation)
+        np.testing.assert_allclose(turn.apply(wrenches[0]), (0.0, 0.0, 5.0), atol=1e-6)
 
 
 def test_a_cancelled_hold_only_holds_and_leaves_the_arms_compliant():
