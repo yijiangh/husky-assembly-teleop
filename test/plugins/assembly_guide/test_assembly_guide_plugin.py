@@ -2098,6 +2098,76 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
     asyncio.run(walk())
 
 
+def _travel_to_load(lab: Guide, monkeypatch) -> list:
+    """Show B20_J's travel to load, its move made to run nowhere; the parts it ran."""
+    ran = []
+
+    async def execute(_ctx, part, _rehearse):
+        ran.append(part.label)
+
+    monkeypatch.setattr(lab.guide, "_execute", execute)
+    monkeypatch.setattr(lab.guide, "at_end", lambda *_args: False)
+    index = next(index for index, part in enumerate(lab.guide.parts)
+                 if part.action == "B20_J" and part.routine is Routine.FREE_TO_LOAD)
+    lab.guide._show(lab.ctx, index, select=False)
+    return ran
+
+
+def test_the_travel_to_load_asks_whether_the_tools_are_empty_until_the_operator_says_so(monkeypatch):
+    """The first Prepare only asks; the second moves and is recorded. Asked again once the bar may be in the tools."""
+    lab, _saved = carried(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        ran = _travel_to_load(lab, monkeypatch)
+        guide, load = lab.guide, lab.guide.part
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [] and "both tools empty" in guide.refusal(lab.ctx.t).detail
+        assert guide._prepare.label == "Prepare?"
+        lab.ctx.t += 0.5
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [load.label]
+        assert ("guide", "tools empty") in [(event, fields["data"]["event"]) for event, fields in lab.run.records
+                                            if event == "guide"]
+        lab.ctx.t += 10.0
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [load.label] * 2, "said once for the action: no question"
+        # * A box of the part placing the bar ticked: the bar may be in the tools again.
+        place = next(index for index, part in enumerate(guide.parts) if part.action == "B20_J" and guide._zeroes(part))
+        guide._show(lab.ctx, place, select=False)
+        await lab.ticks()
+        guide._hand.boxes[0].value = True
+        await lab.ticks()
+        guide._show(lab.ctx, guide.parts.index(load), select=False)
+        lab.ctx.t += 10.0
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [load.label] * 2 and "both tools empty" in guide.refusal(lab.ctx.t).detail
+
+    asyncio.run(walk())
+
+
+def test_auto_stops_at_a_travel_to_load_the_operator_did_not_confirm_empty(monkeypatch):
+    """Auto never answers the question itself: it ends there, saying what to do."""
+    lab, _saved = carried(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        ran = _travel_to_load(lab, monkeypatch)
+        lab.guide.mode = AUTO
+        lab.guide.prepare(lab.ctx)
+        lab.ctx.t += 0.5
+        lab.guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert ran == [] and lab.guide.mode == OFF
+        assert "both tools empty" in lab.guide._auto_end.detail and "Prepare twice" in lab.guide._auto_end.detail
+
+    asyncio.run(walk())
+
+
 def test_a_carry_planned_again_that_finds_none_or_is_stopped_leaves_the_saved_carry(monkeypatch):
     """No carry found: a warning with tamp's reason, the saved carry's class as it was; Stop planning: the same."""
     lab, _saved = carried(monkeypatch)
