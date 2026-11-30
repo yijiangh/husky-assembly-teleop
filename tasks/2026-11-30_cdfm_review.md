@@ -11,17 +11,26 @@ Status (2026-11-30): merged, reviewed; the three must-fix items fixed (5a8e1839,
 - `d116954f` merges `origin/yh/cdfm-planner` `2b019b8c` (23 Nov): the held carry in the guide, the CDFM planner
   choice (`prm` by default), the insertion demo. tamp 2306271 -> 6cce02b; the core stays at core-port's a9fb0f2.
 - `3a2a83a1`: a CDFM lattice test takes core-port's wording of a path refused as followed.
-- tamp 6cce02b -> 4373351 (`hs/search-check` in `~/Code/ros2_ws_next/worktrees/tamp-search-check`, not pushed):
-  the roadmap's full and robot-side checks are the core's `SearchCheck`, 0.55 vs 9.6 ms per check. B21 (261008) built
-  again with the same settings: the same nodes and edge verdicts, 9.6 s instead of 48 s; the stored 261117 builds
-  (96 s median, 61 min for all 34) should drop about 9x. Push tamp before this branch, and the tamp owner should agree.
-
+- tamp 6cce02b -> aae3fd7 (`hs/search-check` in `~/Code/ros2_ws_next/worktrees/tamp-search-check`, not pushed;
+  reviewed by a subagent until graded GOOD):
+  - 4373351, e8b2cd5: the roadmap's checks are the core's `SearchCheck` (0.55 vs 9.6 ms per check), with each gripper
+    against every other shown tool (the monitor's CC.6); B21 (261008) built again: the same roadmap, 9.6 s for 48 s.
+  - 1758b64, e8b2cd5: each step of a path starts Newton from the step before (`arm_branches_near`), the full solve
+    near a straight elbow or wrist; tracking 3.6-4.0x faster, the same outcomes on 450 roadmap edges.
+  - B34's carry from the station: 45.5 s (6cce02b), 36.1 s (fast check), 30.0 s (both); 22 s of it is now the
+    post-processing (rounding the corners ~11 s). Plans differ from run to run with any version (parallel search).
+  - ! Push tamp before this branch, and the tamp owner should agree.
+- 30 Nov, the mock Drive's 261120_ rebuilt with 4373351 (`~/husky_fake_lab_cdfm/drive`, roadmaps under
+  `data_experiment/cdfm_planner_benchmark/prm/261120___<bar>/`): cells 19 s, 34 roadmaps of 1000 nodes 7.0 min (median
+  12 s), 34 carries 55 min (median 58 s); B37, B41, B43, B53, B55, B56 find no route within the tolerance (~62 mm
+  needed), B57's goal cannot be held: the same with 6cce02b (B37, B56, B57 checked).
 ## How to test in the worktree
 
 - `data/husky_urdf` is filled with `git archive` from the main tree's submodule (same commit): the tests need the URDFs.
 - The venv's tamp is the main tree's, at core-port's pin. The worktree's tests put the pinned tamp first on the path:
   `PYTHONPATH=$PWD:~/Code/ros2_ws_next/worktrees/tamp-search-check:$PYTHONPATH python3 -m pytest ...`; 30 Nov with
-  4373351: default set 2966 passed, the slow roadmap and carry tests 97 passed.
+  aae3fd7: default set 2966 passed, the slow roadmap, carry and tamp tests 148 passed. The fake lab's monitor imports
+  `external/husky_assembly_tamp`, a plain copy of the pinned tamp (refresh it when the pin moves).
 - 30 Nov: default set 2936 passed; `-m ""` 3155 passed, then the one failure above fixed.
 
 ## Merge decisions
