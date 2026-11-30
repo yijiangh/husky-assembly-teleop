@@ -481,7 +481,7 @@ def test_a_path_that_hits_as_followed_shows_the_robot_where_it_hits(world, robot
     straight = np.column_stack([np.linspace(0.0, 4.0, 81), np.zeros(81), np.zeros(81)])
     monkeypatch.setattr(lattice, "followed", lambda *args, **kwargs: (straight, ""))
     result = plan(world, alice, (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), threading.Event())
-    assert result.path is None and "the path as followed hits" in result.reason
+    assert result.path is None and result.reason.startswith("the path as followed") and " hits " in result.reason
     hit = result.hit
     assert hit is not None and hit.where == "the path as followed" and hit.robot == alice
     at = hit.scene.robots[alice].base.position
