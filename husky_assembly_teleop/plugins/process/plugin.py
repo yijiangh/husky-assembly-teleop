@@ -15,6 +15,10 @@ to the insert start, where the operator places the bar. While it is on, the pane
 in that order (`steps.as_run`); `process` stays the (placed) authored process, and `Selection.index` an authored
 index.
 
+Base offsets: Save base (in the guide or the steps) keeps where a robot stands as its action's offset from Rhino's
+base, and drives to the action's start go there (`drive_target`); the "base" box's Reset base removes the selected
+action's. The run keeps them (`request_base_offsets`), as it keeps the grasp offsets.
+
 The "build" box places the build: x, y, z and roll, pitch, yaw of the authored world frame in the world
 (`placement.py`), typed or dragged with the gizmo (the bar lines under it show where the build goes), then Apply.
 Bars, connector halves, obstacles and arm targets move; robot bases too, projected onto the floor plane; the floor
@@ -79,7 +83,9 @@ from scaffolding_assembly_core.legacy.timing import Stopwatch
 from scaffolding_assembly_core.geometry import Pose, compose
 from scaffolding_assembly_core.process import Action, Movement, Process, State, assumed_start_all, joints_at
 from scaffolding_assembly_core.process.scenes import process_model
-from ...shared.process_contract import DEFAULT_RHINO_FILE, MARK_ASSUMED, MARK_DONE, RHINO_FOLDER, Carry, Selection
+from ...shared.assembly_run_contract import live_problem
+from ...shared.process_contract import (DEFAULT_RHINO_FILE, MARK_ASSUMED, MARK_DONE, RHINO_FOLDER, BaseOffset, Carry,
+                                        Selection, offset_drive, offset_of, offset_text)
 from ...shared.assembly_planning.labels import Kind, MovementLabel, label_movement
 from ...shared.assembly_planning.movement import mating_drives
 from ...shared.assembly_planning.steps import as_run
@@ -90,7 +96,8 @@ from .drawing import ProcessDrawing, bar_lines, load_robot_models
 from .loading import load_process, process_folders, rhino_files
 from .grasp_offset import grasp_move, hold_of, offset_grasps
 from .placement import IDENTITY, is_identity, off_floor, placed, placement_text
-from ...shared.runs.runs import GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE
+from ...shared.runs.runs import BASE_SHIFT_RANGE, BASE_TURN_RANGE, GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE
+from ...ui.pose_input import yaw_from_xyzw
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.ids import IdMap
@@ -205,6 +212,11 @@ class ProcessPlugin(HuskyPlugin):
         self._pose: PoseInput | None = None
         #: Whether the transfer workaround is on (`ProcessContract.transfer_as_free`).
         self.transfer_as_free = TRANSFER_AS_FREE
+        #: Action -> its base offset from Rhino's (`ProcessContract.base_offsets`); Reset base's second press, and
+        #: why it or a save was refused last and when.
+        self.base_offsets: dict[str, BaseOffset] = {}
+        self._base_press = SecondPress()
+        self._base_said, self._base_said_at = "", 0.0
         #: The process as the panel shows it: with the workaround, jointing actions in run order (`as_run`).
         self._shown: Process | None = None
         #: Every (action, movement) of the shown schedule, in order (`Process.movements`); `index` points into it.
@@ -367,6 +379,13 @@ class ProcessPlugin(HuskyPlugin):
                      "run keeps it. Reset: as authored. Refused while a step runs. Replan after.")
             # ! Always one line, so nothing below it moves.
             self._grasp_status = gui.add_html("")
+            gui.add_html(section("base", SECTION_CTRL))
+            self._reset_base = gui.add_button(
+                "Reset base", hint="Drives to the selected action's start go to Rhino's base again, not to the base "
+                                   "kept for it with Save base (in the guide or the steps). On a second press; refused "
+                                   "while a step runs. The run keeps the change.")
+            # ! Always one line, so nothing below it moves.
+            self._base_status = gui.add_html("")
         # * assembly_run's RUN band sits between the process and its actions (`layout.py`).
         with ctx.view.ui(band=ACTIONS_BAND) as gui:
             self._actions_title = gui.add_html(section("actions", SECTION_CTRL))
@@ -411,6 +430,7 @@ class ProcessPlugin(HuskyPlugin):
         load.on_click(ctx.defer("load process", lambda: self.load(ctx, Path(self._folder.value.strip()))))
         place.on_click(ctx.defer("place the build", lambda: self.apply_placement(ctx, self._pose.pose)))
         grasp.on_click(ctx.defer_value("grasp offset", lambda label: self._on_grasp(ctx, str(label))))
+        self._reset_base.on_click(ctx.defer("reset base", lambda: self.reset_base(ctx)))
         self._ctx = ctx
         # ! Operator clicks only: draw writes the boxes back, and viser calls back for that too, which could undo a
         #   click queued in the same tick.
@@ -476,6 +496,66 @@ class ProcessPlugin(HuskyPlugin):
             self._ctx.log_warn(f"the run's build placement not applied: {refusal}")
             return
         self._place(self._ctx, placement)
+
+    def request_base_offsets(self, offsets: Mapping[str, BaseOffset]) -> None:
+        """Use the run's base offsets (`ProcessContract.request_base_offsets`): refused only while a step runs."""
+        if refusal := step_running(self._ctx.world.robots):
+            self._ctx.log_warn(f"the run's base offsets not applied: {refusal}")
+            return
+        if dict(offsets) != self.base_offsets:
+            self.base_offsets = dict(offsets)
+            self._changed()
+
+    def request_save_base(self, action_id: str, serial: str) -> tuple[str, dict]:
+        """Keep a robot's live base as an action's base offset (`ProcessContract.request_save_base`)."""
+        ctx = self._ctx
+        robot = ctx.scene.snapshot.robots.get(robot_id(serial))
+        rhino = _rhino_floor(self.process, action_id) if self.process is not None else None
+        problem = ("no process loaded" if self.process is None else
+                   f"{action_id} is not in the process" if action_id not in self.process.actions else
+                   f"{action_id} has no base at its start" if rhino is None else
+                   step_running(ctx.world.robots) or
+                   (f"{short_serial(serial)} is not in the scene" if robot is None else live_problem(robot, ctx.now())))
+        offset = None
+        if not problem:
+            live = ctx.kinematics.base_pose(serial)
+            offset = offset_of(rhino, (float(live.position[0]), float(live.position[1]),
+                                       yaw_from_xyzw(live.orientation)))
+            low, high = BASE_SHIFT_RANGE
+            if not (low <= offset[0] <= high and low <= offset[1] <= high
+                    and BASE_TURN_RANGE[0] <= offset[2] <= BASE_TURN_RANGE[1]):
+                problem = f"{offset_text(offset)}: further than {high:g} mm from Rhino's; drive closer first"
+        if problem:
+            ctx.log_warn(f"base not kept for {action_id}: {problem}")
+            return f"not saved: {problem}", {}
+        self.base_offsets = {**self.base_offsets, action_id: offset}
+        self._changed()
+        line = f"{short_serial(serial)}'s base kept for {action_id}: {offset_text(offset)}; the run keeps it"
+        ctx.log_info(line)
+        arms = {name: float(value) for name, value in robot.joints.items() if "ur_arm" in name}
+        return line, {"action": action_id, "serial": serial, "offset": list(offset),
+                      "base": [*map(float, live.position), *map(float, live.orientation)], "joints": arms}
+
+    def reset_base(self, ctx: PluginContext) -> None:
+        """Reset base, from the panel: on a second press, drives to the selected action's start go to Rhino's base."""
+        selected = self.selected
+        action_id = selected[0].id if selected is not None else None
+        refusal = ("no process loaded" if self.process is None else
+                   f"{action_id} has no base offset" if action_id not in self.base_offsets else
+                   step_running(ctx.world.robots))
+        if refusal:
+            self._base_said, self._base_said_at = f"not reset: {refusal}", ctx.now()
+            return
+        if not self._base_press.press(ctx.now(), action_id):
+            return
+        self.base_offsets = {each: offset for each, offset in self.base_offsets.items() if each != action_id}
+        self._base_said, self._base_said_at = f"{action_id}: Rhino's base again", ctx.now()
+        ctx.log_info(f"base offset of {action_id} reset: drives to its start go to Rhino's base")
+        self._changed()
+
+    def drive_target(self, action_id: str, rhino: tuple[float, float, float]) -> tuple[tuple[float, float, float], str]:
+        """Where a drive to an action's start goes (`ProcessContract.drive_target`)."""
+        return offset_drive(self.base_offsets, action_id, rhino)
 
     def request_grasp_offsets(self, offsets: Mapping[str, tuple[float, float]]) -> None:
         """Move the holds' grasps for the run (`ProcessContract.request_grasp_offsets`): refused only while a step runs.
@@ -813,6 +893,7 @@ class ProcessPlugin(HuskyPlugin):
         places it.
         """
         self.authored, self.placement, self.grasp_offsets, self._grasp_for = process, IDENTITY, {}, None
+        self.base_offsets = {}
         self._placed = process
         self._set_box(IDENTITY)
         self.process, self.index = process, 0
@@ -941,6 +1022,7 @@ class ProcessPlugin(HuskyPlugin):
             show_waiting(self._apply, self._apply_press.waiting(ctx.now()) == "apply", "Apply", None)
         selected = self.selected
         self._draw_grasp(ctx, selected)
+        self._draw_base(ctx, selected)
         # * One line, even empty: the full error on hover.
         error = " ".join(self._error.split())
         self._error_text.content = block(values(_one_line(escape(error) or "&nbsp;", error)))
@@ -1072,6 +1154,30 @@ class ProcessPlugin(HuskyPlugin):
                 chips += chip("room unchecked", FAIL, "no measured obstacles in the scene: add 'obstacles' to the "
                                                       "plugins, or nothing in the room is checked")
         return chip_line(chips)
+
+    def _draw_base(self, ctx: PluginContext, selected) -> None:
+        """Reset base's waiting look, and the base box's line of chips: the selected action's base, then the others."""
+        action_id = selected[0].id if selected is not None else None
+        waiting = action_id is not None and self._base_press.waiting(ctx.now()) == action_id
+        show_waiting(self._reset_base, waiting, "Reset base", None)
+        chips = ""
+        if waiting:
+            chips += chip("press again", BUSY, f"Press Reset base again within {SECOND_PRESS_SECONDS:g} s: drives to "
+                                               f"{action_id}'s start go to Rhino's base")
+        elif self._base_said and ctx.now() - self._base_said_at < REFUSAL_SHOWN:
+            failed = self._base_said.startswith("not reset")
+            chips += chip("not reset" if failed else "reset", FAIL if failed else OK, hover(self._base_said))
+        offset = self.base_offsets.get(action_id) if action_id is not None else None
+        if offset is not None:
+            chips += chip(f"{action_id} offset", OK, hover(f"Drives to {action_id}'s start go "
+                                                           f"{offset_text(offset)} (Save base)."))
+        elif action_id is not None:
+            chips += chip(f"{action_id}: Rhino's base", NONE, "Drives to this action's start go to Rhino's base.")
+        others = sorted(each for each in self.base_offsets if each != action_id)
+        if others:
+            chips += chip(f"{len(others)} other offset{'s' if len(others) != 1 else ''}", NONE,
+                          hover("\n".join(f"{each}: {offset_text(self.base_offsets[each])}" for each in others)))
+        self._base_status.content = chip_line(chips)
 
     def _draw_grasp(self, ctx: PluginContext, selected) -> None:
         """The grasp box live for the selected hold, its sliders set once per hold; its line of chips."""
@@ -1352,3 +1458,12 @@ def _empty_details() -> tuple[str, str]:
     loaded = chip("no process loaded", NONE, "Load a process above: its movement shows here.")
     return (block(_one_line(loaded + swatch)),
             block(_one_line(plain) + values(*[_one_line("&nbsp;")] * 4) + _description("")))
+
+
+def _rhino_floor(process: Process, action_id: str) -> tuple[float, float, float] | None:
+    """Rhino's base for an action's start, (x, y, yaw) on the floor: its robot's at its first movement; None if none."""
+    action = process.actions.get(action_id)
+    state = action.movements[0].start.robots.get(action.robot) if action and action.robot and action.movements else None
+    if state is None or state.base is None:
+        return None
+    return float(state.base.position[0]), float(state.base.position[1]), yaw_from_xyzw(state.base.orientation)

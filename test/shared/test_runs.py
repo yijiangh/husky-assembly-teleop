@@ -316,3 +316,40 @@ def test_a_new_run_that_fails_leaves_no_folder(process, robots):
     with pytest.raises(OSError):
         new_run(process, broken, RunSettings(), now=NOW, transfer_as_free=True)
     assert not (Path(process.folder) / "runs").exists() or not any((Path(process.folder) / "runs").iterdir())
+
+
+def test_offsets_of_actions_changed_since_are_dropped(process):
+    """A base offset goes with its action's change; a grasp offset with its hold's or its release's."""
+    hashes = file_hashes(process)[1]
+    source = {**hashes, "B1_HR_hold_release": "older", "B2_J_joint": "older"}
+    settings = RunSettings(grasp_offsets=(("B1_H_hold", 10.0, 0.0),),
+                           base_offsets=(("B1_J_joint", 1.0, 2.0, 3.0), ("B2_J_joint", 4.0, 5.0, 6.0)))
+    kept, dropped = runs.settings_for(settings, source, hashes, process)
+    assert kept.grasp_offsets == () and kept.base_offsets == (("B1_J_joint", 1.0, 2.0, 3.0),)
+    assert dropped == ["B1_H_hold's grasp offset", "B2_J_joint's base offset"]
+    assert runs.settings_for(settings, hashes, hashes, process) == (settings, [])
+
+
+def test_a_run_says_whether_it_was_simulated(process, robots):
+    """run.json says "sim" or "real"; one from before it said either reads as real."""
+    run = new_run(process, robots, RunSettings(), now=NOW, transfer_as_free=True, simulated=True)
+    data = json.loads((run.folder / "run.json").read_text())
+    assert data["environment"] == "sim" and "ros_domain" in data
+    assert read_run(run.folder).info.environment == "sim"
+    (run.folder / "run.json").write_text(json.dumps({key: value for key, value in data.items()
+                                                     if key not in ("environment", "ros_domain")}))
+    assert read_run(run.folder).info.environment == "real"
+
+
+def test_a_run_knows_which_settings_its_file_holds(process, robots):
+    """Base offsets read back; an older run.json without them lists only the settings it holds."""
+    offsets = (("B1_J_joint", 69.0, -6.0, -0.4),)
+    run = new_run(process, robots, RunSettings(base_offsets=offsets), now=NOW, transfer_as_free=True)
+    info = read_run(run.folder).info
+    assert info.settings.base_offsets == offsets and "base_offsets" in info.settings_given
+    path = run.folder / "run.json"
+    data = json.loads(path.read_text())
+    path.write_text(json.dumps({**data, "settings": {key: value for key, value in data["settings"].items()
+                                                     if key not in ("base_offsets", "plan_tries")}}))
+    info = read_run(run.folder).info
+    assert info.settings.base_offsets == () and {"base_offsets", "plan_tries"}.isdisjoint(info.settings_given)

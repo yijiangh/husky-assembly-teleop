@@ -6,7 +6,8 @@ A run is a folder `runs/<YYYYMMDD_HHMMSS>/` in the process folder (`_2`, `_3` on
 
   run.json        schema, kind "run", name, created_at, process (relative to the Drive root if inside it),
                   process_hash, action_hashes {action id: sha}, robots {live id: {serial, urdf_sha256,
-                  relay_calibration}}, commits {monitor, core, tamp}, settings, continued_from, changed_since
+                  relay_calibration}}, commits {monitor, core, tamp}, settings, continued_from, changed_since,
+                  environment ("sim" or "real"; without it: real), ros_domain
   progress.json   schema, kind "progress", updated_at, current {action, movement} or null,
                   actions {action id: {status, seq, marked_at, assumed, ends {live id: robot}}},
                   robots {live id: robot}: where each robot was left by the last action marked done with it
@@ -40,7 +41,8 @@ from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.process import Process, content_hash, writer_info
 
-from ..assembly_planning.steps import first_step
+from ...drive import REAL, SIM, environment, marked_sim
+from ..assembly_planning.steps import first_step, hold_of
 
 if TYPE_CHECKING:
     from ...config import RobotConfig
@@ -81,6 +83,9 @@ GRASP_CONTROLLERS = (GRASP_COMPLIANCE, GRASP_JOINT)
 #: A hold's grasp offset: slide along the bar, mm, and roll about it, degrees (`RunSettings.grasp_offsets`).
 GRASP_SLIDE_RANGE = (-150.0, 150.0)
 GRASP_ROLL_RANGE = (-180.0, 180.0)
+#: An action's base offset from Rhino's: forward and left, mm, and turn, degrees (`RunSettings.base_offsets`).
+BASE_SHIFT_RANGE = (-500.0, 500.0)
+BASE_TURN_RANGE = (-180.0, 180.0)
 #: The free searches' ranges (`route_search.FreeSearch`): seconds and iterations per try, the joint step of the
 #: checks (rad), tries.
 PLAN_TIME_RANGE = (5.0, 600.0)
@@ -128,6 +133,9 @@ class RunSettings:
             degrees), ...), for holds not as authored (`ProcessContract.grasp_offsets`).
         placement: Where the build stands, [x, y, z, qx, qy, qz, qw]: the process's authored world frame in the world
             (`ProcessContract.placement`); the identity: as authored. Fixed once an action is marked done.
+        base_offsets: Each action's start base moved from Rhino's, ((action, forward mm, left mm, turn degrees), ...),
+            in the frame of Rhino's base as placed: where a drive to the action's start goes
+            (`ProcessContract.base_offsets`).
     """
 
     insert_split_mm: float = 12.0
@@ -150,17 +158,25 @@ class RunSettings:
     plan_swept_check: bool = True
     placement: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     grasp_offsets: tuple = ()
+    base_offsets: tuple = ()
 
     def __post_init__(self):
-        """Hold the placement and grasp offsets as tuples, as run.json's lists read."""
+        """Hold the placement and the offsets as tuples, as run.json's lists read."""
         object.__setattr__(self, "placement", tuple(float(value) for value in self.placement))
         object.__setattr__(self, "grasp_offsets", tuple((str(hold), float(slide), float(roll))
                                                         for hold, slide, roll in self.grasp_offsets))
+        object.__setattr__(self, "base_offsets", tuple((str(action), float(forward), float(left), float(turn))
+                                                       for action, forward, left, turn in self.base_offsets))
 
     @property
     def grasp_offset_map(self) -> dict[str, tuple[float, float]]:
         """dict: `grasp_offsets` as hold action -> (slide mm, roll degrees)."""
         return {hold: (slide, roll) for hold, slide, roll in self.grasp_offsets}
+
+    @property
+    def base_offset_map(self) -> dict[str, tuple[float, float, float]]:
+        """dict: `base_offsets` as action -> (forward mm, left mm, turn degrees)."""
+        return {action: (forward, left, turn) for action, forward, left, turn in self.base_offsets}
 
     @property
     def placement_pose(self) -> Pose:
@@ -237,6 +253,10 @@ class RunInfo:
     settings: RunSettings
     continued_from: str | None = None
     changed_since: tuple[str, ...] = ()
+    #: SIM once a simulated robot or mocap wrote in it, else REAL.
+    environment: str = REAL
+    #: The settings run.json holds; an older run lacks the newer ones, which read their defaults.
+    settings_given: frozenset[str] = frozenset(each.name for each in fields(RunSettings))
 
 
 @dataclass(frozen=True)
@@ -293,10 +313,12 @@ def read_run(folder: Path) -> Run:
     data = _read(folder / RUN_FILE, "run")
     # * Only the settings there are now: an older run.json may hold more (e.g. "transfer_as_free").
     known = {each.name for each in fields(RunSettings)}
-    settings = RunSettings(**{name: value for name, value in data["settings"].items() if name in known})
+    given = frozenset(name for name in data["settings"] if name in known)
+    settings = RunSettings(**{name: data["settings"][name] for name in given})
     info = RunInfo(data["name"], data["created_at"], data["process"], data["process_hash"],
                    dict(data["action_hashes"]), dict(data["robots"]), dict(data["commits"]),
-                   settings, data.get("continued_from"), tuple(data.get("changed_since", ())))
+                   settings, data.get("continued_from"), tuple(data.get("changed_since", ())),
+                   SIM if marked_sim(data) else REAL, given)
     path = folder / PROGRESS_FILE
     if not path.is_file():
         pending = {action_id: ActionRecord() for action_id in info.action_hashes}
@@ -309,6 +331,30 @@ def read_run(folder: Path) -> Run:
     progress = Progress(actions, (current["action"], current["movement"]) if current else None,
                         {live: _record_of(robot) for live, robot in data["robots"].items()}, data["updated_at"])
     return Run(folder, info, progress)
+
+
+def settings_for(settings: RunSettings, source: Mapping[str, str], hashes: Mapping[str, str],
+                 process: Process) -> tuple[RunSettings, list[str]]:
+    """Settings made on another export, without the offsets of the actions changed since; and what was dropped.
+
+    A base offset goes when its action's file changed; a grasp offset when its hold's or its release's did.
+
+    Args:
+        settings: The settings, as the other run kept them.
+        source: The action hashes that run was made on (`RunInfo.action_hashes`).
+        hashes: The loaded export's (`file_hashes`).
+        process: The loaded process.
+
+    Returns:
+        tuple: The settings kept, and one line per offset dropped, e.g. "B40_J's base offset".
+    """
+    changed = {action for action, sha in hashes.items() if source.get(action) != sha}
+    holds = {hold_of(process, action) for action in changed} - {None}
+    grasps = tuple(entry for entry in settings.grasp_offsets if entry[0] not in holds)
+    bases = tuple(entry for entry in settings.base_offsets if entry[0] not in changed)
+    dropped = ([f"{entry[0]}'s grasp offset" for entry in settings.grasp_offsets if entry not in grasps]
+               + [f"{entry[0]}'s base offset" for entry in settings.base_offsets if entry not in bases])
+    return replace(settings, grasp_offsets=grasps, base_offsets=bases), dropped
 
 
 def continue_run(runs: list[Run], hashes: tuple[str, Mapping[str, str]]) -> Run | None:
@@ -395,7 +441,7 @@ def reopen(run: Run, action_id: str, *, now: datetime | None = None) -> Run:
 
 def new_run(process: Process, robots: tuple[RobotConfig, ...], settings: RunSettings, *,
             continued_from: Run | None = None, now: datetime | None = None, root: Path | None = None,
-            transfer_as_free: bool) -> Run:
+            transfer_as_free: bool, simulated: bool = False) -> Run:
     """Start a run in the process folder: its folder, run.json, progress.json and a first event.
 
     Continuing an earlier run carries its statuses, ends, robots and current action by action id; actions no longer
@@ -410,6 +456,7 @@ def new_run(process: Process, robots: tuple[RobotConfig, ...], settings: RunSett
         now: The run's time, which names it; now if None.
         root: The Drive root, to record the process folder relative to it.
         transfer_as_free: The transfer workaround (the process plugin's), for a carried action's first step.
+        simulated: A simulated robot or mocap writes it (`drive.simulating`).
 
     Returns:
         Run: The new run, as written.
@@ -444,7 +491,8 @@ def new_run(process: Process, robots: tuple[RobotConfig, ...], settings: RunSett
     process_path, made_by = _relative(Path(process.folder), root), commits()
     folder = _new_folder(Path(process.folder) / RUNS, now.strftime("%Y%m%d_%H%M%S"))
     info = RunInfo(folder.name, at, process_path, process_hash, action_hashes, entries, made_by, settings,
-                   continued_from.info.name if continued_from is not None else None, changed)
+                   continued_from.info.name if continued_from is not None else None, changed,
+                   SIM if simulated else REAL)
     run = Run(folder, info, Progress(actions, current, last_seen, stamp(now, precise=True)))
     save_info(run)
     save_progress(run)
@@ -464,7 +512,7 @@ def save_info(run: Run) -> None:
         "process_hash": info.process_hash, "action_hashes": dict(info.action_hashes),
         "robots": {live: dict(entry) for live, entry in info.robots.items()}, "commits": dict(info.commits),
         "settings": asdict(info.settings), "continued_from": info.continued_from,
-        "changed_since": list(info.changed_since)})
+        "changed_since": list(info.changed_since), **environment(info.environment == SIM)})
 
 
 def save_progress(run: Run) -> None:

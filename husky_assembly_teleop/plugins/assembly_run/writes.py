@@ -14,17 +14,19 @@ from dataclasses import fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable, Coroutine, Mapping
 
+from ...drive import SIM, simulating
 from ...plugin_api.context import PluginContext
 from ...shared.runs.as_built import KIND as AS_BUILT_KIND, append_record, as_built_path, day_of, with_saved_robots
 from ...shared.assembly_run_contract import exported_end, first_pending, is_live, live_record
 from ...shared.assembly_planning.steps import first_step
 from ...shared.movement_exec_contract import step_running
 from ...shared.process_scene.scene_bodies import live_ids
-from ...shared.runs.runs import (DONE, GRASP_CONTROLLERS, GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE,
-                                 PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE, PLAN_TIME_RANGE,
+from ...shared.runs.runs import (BASE_SHIFT_RANGE, BASE_TURN_RANGE, DONE, GRASP_CONTROLLERS, GRASP_ROLL_RANGE,
+                                 GRASP_SLIDE_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE, PLAN_TIME_RANGE,
                                  PLAN_TRIES_RANGE, PUSH_RANGE, SPIRAL_SECONDS_RANGE, SPIRAL_TURNS_RANGE, SPLIT_RANGE,
-                                 STIFFNESS_RANGE, Progress, RobotRecord, Run, RunError, RunSettings, mark_done,
-                                 new_run, record_event, record_movement, save_info, save_progress, stamp, with_current)
+                                 STIFFNESS_RANGE, Progress, RobotRecord, Run, RunError, RunSettings, file_hashes,
+                                 mark_done, new_run, read_run, record_event, record_movement, save_info, save_progress,
+                                 settings_for, stamp, with_current)
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.ids import IdMap
@@ -32,8 +34,9 @@ if TYPE_CHECKING:
     from ...shared.assembly_planning.process_steps import LoadedProcess
     from ...shared.process_contract import ProcessContract
 
-#: What waits for its second press (`AssemblyRunPlugin.again`): a new run, or marking an action ("mark <action id>").
-AGAIN_NEW_RUN, AGAIN_MARK = "new run", "mark"
+#: What waits for its second press (`AssemblyRunPlugin.again`): a new run, marking an action ("mark <action id>"), or
+#: taking a run's settings ("take <run name>").
+AGAIN_NEW_RUN, AGAIN_MARK, AGAIN_TAKE = "new run", "mark", "take"
 #: Each number setting: what a refusal calls it, its range and its unit.
 NUMBER_SETTINGS = {"insert_split_mm": ("the insert split", SPLIT_RANGE, "mm"),
                    "spiral_seconds": ("the spiral's duration", SPIRAL_SECONDS_RANGE, "s"),
@@ -65,6 +68,20 @@ def grasp_offsets_problem(value: Any) -> str:
                 GRASP_ROLL_RANGE[0] <= roll <= GRASP_ROLL_RANGE[1]:
             return (f"{hold}'s grasp offset must slide {GRASP_SLIDE_RANGE[0]:g} to {GRASP_SLIDE_RANGE[1]:g} mm and "
                     f"roll {GRASP_ROLL_RANGE[0]:g} to {GRASP_ROLL_RANGE[1]:g}°, not {slide:g} mm, {roll:g}°")
+    return ""
+
+
+def base_offsets_problem(value: Any) -> str:
+    """What is wrong with a base offsets setting ([[action, forward mm, left mm, turn degrees], ...]), or ""."""
+    try:
+        offsets = [(str(action), float(forward), float(left), float(turn)) for action, forward, left, turn in value]
+    except (TypeError, ValueError):
+        return f"the base offsets must be [action, forward mm, left mm, turn degrees] each, not {value!r}"
+    for action, forward, left, turn in offsets:
+        if not (BASE_SHIFT_RANGE[0] <= forward <= BASE_SHIFT_RANGE[1] and BASE_SHIFT_RANGE[0] <= left
+                <= BASE_SHIFT_RANGE[1] and BASE_TURN_RANGE[0] <= turn <= BASE_TURN_RANGE[1]):
+            return (f"{action}'s base offset must be within {BASE_SHIFT_RANGE[1]:g} mm and {BASE_TURN_RANGE[1]:g}° "
+                    f"of Rhino's, not {forward:g} mm, {left:g} mm, {turn:g}°")
     return ""
 
 
@@ -209,7 +226,8 @@ class RunWrites:
             loaded = self._loaded
             self._starting = asyncio.wrap_future(self._writer.submit(
                 new_run, loaded.process, ctx.config.robots, self._settings, continued_from=continued_from,
-                root=ctx.config.drive_root, transfer_as_free=ctx.require("process").transfer_as_free))
+                root=ctx.config.drive_root, transfer_as_free=ctx.require("process").transfer_as_free,
+                simulated=simulating(ctx.world.robots, getattr(ctx.world, "mocap_relay", None))))
             self._starting.add_done_callback(lambda done: self._started(ctx, loaded, done))
         try:
             await asyncio.shield(self._starting)
@@ -229,6 +247,7 @@ class RunWrites:
             ctx.log_error(f"could not start a run in {loaded.source}: {done.exception()!r}")
             return
         self._run, self._offer, self._match = done.result(), None, None
+        self._runs.append(self._run)
         self._changed()
         info = self._run.info
         since = f"; changed since {info.continued_from}: {', '.join(info.changed_since) or 'nothing'}" \
@@ -242,15 +261,20 @@ class RunWrites:
             return
         self._starting = None
         kept = self._settings
-        # ! What moves a robot differently for one run's bars never goes over: the holds' grasps are as the process
-        #   panel shows them without a run, else as authored; the retreat stiff.
+        # ! What moves a robot differently for one run's bars never goes over by itself (Take settings brings it):
+        #   the holds' grasps and the bases are as the process panel shows them without a run, else as authored; the
+        #   retreat stiff.
+        process = ctx.require("process")
         offsets = () if self._run is not None else tuple(
-            (hold, slide, roll) for hold, (slide, roll) in sorted(ctx.require("process").grasp_offsets.items()))
-        self._settings = replace(kept, grasp_offsets=offsets, retreat_compliant=False)
+            (hold, slide, roll) for hold, (slide, roll) in sorted(process.grasp_offsets.items()))
+        bases = () if self._run is not None else tuple(
+            (action, *offset) for action, offset in sorted(process.base_offsets.items()))
+        self._settings = replace(kept, grasp_offsets=offsets, base_offsets=bases, retreat_compliant=False)
         if await self._start(ctx, None) is None:
             self._settings = kept
             return
         dropped = [what for what, gone in (("grasp offsets", kept.grasp_offsets != offsets),
+                                           ("base offsets", kept.base_offsets != bases),
                                            ("Retreat compliant", kept.retreat_compliant)) if gone]
         if dropped:
             ctx.log_info(f"new run: {' and '.join(dropped)} not taken over from the last run")
@@ -261,9 +285,14 @@ class RunWrites:
         """Write on in an offered run made on these files, or carry another export's run into a new one; then go on."""
         if run is self._match:
             self._adopt(ctx, run)
-        elif await self._start(ctx, run) is None:
-            return
         else:
+            # * Made on another export: an offset of an action changed since no longer fits it.
+            self._settings, dropped = settings_for(self._settings, run.info.action_hashes, self._hashes,
+                                                   self._loaded.process)
+            if dropped:
+                ctx.log_warn(f"continuing run {run.info.name}: {', '.join(dropped)} dropped, their actions changed")
+            if await self._start(ctx, run) is None:
+                return
             self._say(f"run {self._run.info.name} continues {run.info.name}")
             was, now = run.progress.current, self._run.progress.current
             if was is not None and now is not None and was != now:
@@ -271,6 +300,55 @@ class RunWrites:
         point = self._resume_point()
         if point is not None:
             self._set_current(ctx, *point)
+
+    async def _take_settings(self, ctx: PluginContext, folder: Path) -> None:
+        """Take every setting a run holds into this one (the second press of Take settings), then say what was not.
+
+        Not taken: the offsets of actions changed since that run (`settings_for`), the placement once an action is
+        done here, and a value out of range; each is named, with why.
+        """
+        loaded = self._loaded
+        try:
+            source = await asyncio.wrap_future(self._writer.submit(read_run, folder))
+            hashes = (await asyncio.wrap_future(self._writer.submit(file_hashes, loaded.process)))[1]
+        except Exception as error:
+            self._say(f"Take settings: could not read run {folder.name} ({error})", failed=True)
+            return
+        if loaded is not self._loaded or self._refused("Take settings", self._step_running(ctx)):
+            return
+        info = source.info
+        settings, dropped = settings_for(info.settings, info.action_hashes, hashes, loaded.process)
+        not_taken = {line: "its action changed since that run" for line in dropped}
+        done = any(status == DONE for status in self.view.statuses.values())
+        changes, same = {}, []
+        for name in sorted(info.settings_given):
+            value = getattr(settings, name)
+            problem = ("actions are marked done at this placement" if name == "placement" and done
+                       else self._settings_problem({name: value}))
+            if problem:
+                not_taken[name] = problem
+            elif value != getattr(self._settings, name):
+                changes[name] = value
+            else:
+                same.append(name)
+        if changes:
+            self.request_settings(**changes)
+        self.request_record("take_settings", data={"from": info.name, "environment": info.environment,
+                                                   "taken": sorted(changes), "same": same, "not_taken": not_taken})
+        line = (f"took {len(changes)} settings from {info.name} ({info.environment}), {len(same)} were the same"
+                + (f"; not taken: {'; '.join(f'{what} ({why})' for what, why in not_taken.items())}" if not_taken
+                   else ""))
+        self._say(line)
+        ctx.log_info(f"Take settings: {line}")
+
+    def _environment_problem(self, run: Run | None) -> str:
+        """Why this monitor may not write on in `run`: it was simulated and nothing here simulates now; else ""."""
+        ctx = self._ctx
+        relay = getattr(ctx.world, "mocap_relay", None)
+        if run is None or run.info.environment != SIM or simulating(ctx.world.robots, relay):
+            return ""
+        return (f"run {run.info.name} was simulated: continue it in a simulation, or start a New run and take its "
+                f"settings (Take settings)")
 
     async def _save_settings(self, ctx: PluginContext, changes: Mapping[str, Any]) -> None:
         """Write the settings into the run, starting one if needed."""
@@ -427,8 +505,9 @@ class RunWrites:
         for name, value in changes.items():
             if name not in SETTING_TYPES:
                 return f"there is no setting {name!r}"
-            if name in ("placement", "grasp_offsets"):
-                problem = (placement_problem if name == "placement" else grasp_offsets_problem)(value)
+            if name in ("placement", "grasp_offsets", "base_offsets"):
+                problem = {"placement": placement_problem, "grasp_offsets": grasp_offsets_problem,
+                           "base_offsets": base_offsets_problem}[name](value)
                 if problem:
                     return problem
             elif name in NUMBER_SETTINGS:

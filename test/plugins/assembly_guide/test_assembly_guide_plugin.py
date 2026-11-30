@@ -21,7 +21,7 @@ from husky_assembly_teleop.plugins.assembly_guide.parts import DRIVE, HAND, INSE
     PARK, RETREAT
 from husky_assembly_teleop.world.checks import INFO, WARN
 from husky_assembly_teleop.plugins.assembly_guide.plugin import AUTO, AUTO_PLAN_TRIES, GOD, OFF, PREPARE_ZERO, REDO, \
-    AssemblyGuidePlugin, simulation_problem
+    SAVE_BASE, AssemblyGuidePlugin, simulation_problem
 from husky_assembly_teleop.shared.assembly_tab.ik_choice import FALLBACK_SLOWDOWN, NEXT_SOLUTION
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.steps import as_run
@@ -35,7 +35,7 @@ from husky_assembly_teleop.plugins.arm_planner.planner import ArmPath
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
-from husky_assembly_teleop.shared.process_contract import Selection
+from husky_assembly_teleop.shared.process_contract import Selection, offset_drive, offset_target
 from husky_assembly_teleop.shared.runs.runs import DONE
 from husky_assembly_teleop.world.checks import BAD, Check
 from scaffolding_assembly_core.geometry import Pose
@@ -62,12 +62,26 @@ class Process:
         """Select `movement`."""
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
+        self.base_offsets, self.saves = {}, []
         self.at_target = False
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 
     def request_show(self, at_target: bool) -> None:
         """Draw at the target or the start."""
         self.at_target = at_target
+
+    def drive_target(self, action_id, rhino):
+        """The contract's rule, on the base offsets (`ProcessContract.base_offsets`)."""
+        return offset_drive(self.base_offsets, action_id, rhino)
+
+    def request_base_offsets(self, offsets):
+        """Keep them."""
+        self.base_offsets = dict(offsets)
+
+    def request_save_base(self, action_id, serial):
+        """Keep the request; say it was kept."""
+        self.saves.append((action_id, serial))
+        return f"{serial}'s base kept for {action_id}", {"action": action_id, "serial": serial}
 
     def request_select(self, index: int) -> None:
         """Select the authored movement `index`, shown as the panel shows it."""
@@ -272,6 +286,50 @@ def test_a_drive_runs_through_the_base_planner_and_done_goes_on(monkeypatch):
         lab.guide.done(lab.ctx)
         await lab.ticks()
         assert lab.guide.part.kind == MOVE and lab.process.selection.movement.id == "B20_J_transfer"
+
+    asyncio.run(walk())
+
+
+def test_a_drive_goes_to_the_base_offset_where_the_action_has_one(monkeypatch):
+    """With a base offset the drive plans there and counts as done there; with it reset it goes to Rhino's."""
+    lab = Guide(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        part = lab.guide.part
+        assert part.kind == DRIVE
+        lab.process.base_offsets[part.action] = (69.0, -6.0, 0.0)
+        saved = offset_target(part.base, (69.0, -6.0, 0.0))
+        lab.guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert lab.base_planner.requests[-1].goal == saved
+        lab.guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.guide.procedure.outcome.label == "done" and lab.guide.at_end(lab.ctx, part)
+        lab.process.request_base_offsets({})
+        assert not lab.guide.at_end(lab.ctx, part), "7 cm from Rhino's base: over the follower's 6 cm"
+        assert lab.guide.drive_base(part) == part.base
+
+    asyncio.run(walk())
+
+
+def test_save_base_asks_first_then_saves_the_shown_actions_robot(monkeypatch):
+    """Save base: the first press asks, the second asks the process plugin to save the action's robot's base."""
+    lab = Guide(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        action = lab.guide.part.action
+        lab.guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert lab.process.saves == [] and lab.guide._save.label != SAVE_BASE, "waits for its second press"
+        lab.ctx.t += 1.0
+        lab.guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert lab.process.saves == [(action, CINDY)]
+        data = next(fields["data"] for event, fields in lab.run.records if event == "save_base")
+        assert data["from"] == "guide" and data["serial"] == CINDY
+        assert lab.guide._save.label == SAVE_BASE
 
     asyncio.run(walk())
 
@@ -1975,6 +2033,44 @@ def test_a_part_starts_with_ignore_built_bars_off_its_own_goal_line_and_clearanc
         assert not guide.procedure.clearance.value, "the same robot"
         guide._show(lab.ctx, parts.index(approach), select=False)
         assert guide.procedure.clearance.value, "Alice's part"
+
+    asyncio.run(walk())
+
+
+def test_a_base_target_changed_while_the_drive_waits_for_go_is_not_driven(monkeypatch):
+    """The drive planned to the base offset; it is reset while Go waits: Go drives nowhere and says to prepare again."""
+    lab = Guide(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        part = lab.guide.part
+        lab.process.base_offsets[part.action] = (200.0, 0.0, 0.0)
+        before = lab.bases[CINDY]
+        lab.guide.prepare(lab.ctx)
+        await lab.ticks()
+        lab.process.request_base_offsets({})
+        lab.guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.bases[CINDY] is before and "changed while" in lab.guide.procedure.outcome.detail
+
+    asyncio.run(walk())
+
+
+def test_a_park_never_goes_to_the_base_offset_of_the_action(monkeypatch):
+    """Alice's park before Cindy's action: to her parked pose, though that action has a base offset."""
+    lab = Guide(monkeypatch)
+    lab.guide.park_idle = True
+
+    async def walk():
+        await lab.ticks()
+        part = next(each for each in lab.guide.parts if each.kind == PARK)
+        lab.process.base_offsets[part.action] = (300.0, 0.0, 0.0)
+        monkeypatch.setattr(lab.guide, "at_end", lambda *_args: False)
+        lab.guide._owner = part
+        task = asyncio.ensure_future(lab.guide._drive(lab.ctx, part))
+        await lab.ticks()
+        task.cancel()
+        assert lab.base_planner.requests[-1].goal == part.base
 
     asyncio.run(walk())
 

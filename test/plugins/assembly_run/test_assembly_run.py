@@ -56,12 +56,18 @@ class FakeProcess:
         self.marks: dict[str, str] = {}
         self.authored, self.placement, self.placements = self.loaded.process, Pose(), []
         self.grasp_offsets, self.grasp_requests = {}, []
+        self.base_offsets, self.base_requests = {}, []
 
     def request_placement(self, placement) -> None:
         """Place the build: a new placed process, the same authored one."""
         self.placements.append(placement)
         self.placement = placement
         self.loaded = loaded_process(placed(self.authored, placement))
+
+    def request_base_offsets(self, offsets) -> None:
+        """Note the base offsets."""
+        self.base_requests.append(dict(offsets))
+        self.base_offsets = dict(offsets)
 
     def request_grasp_offsets(self, offsets) -> None:
         """Note the grasp offsets: a new process, the same authored one."""
@@ -117,9 +123,9 @@ class Lab:
         """Say whether a robot's arm runs a trajectory, as `world.robots[serial].arms[...].state.is_executing`."""
         state = SimpleNamespace(is_executing=executing, safety_mode=None)
         serial = live.split("/", 1)[1]
-        self.ctx.world.robots[serial] = SimpleNamespace(arms={"arm": SimpleNamespace(state=state, end_effector=None)},
-                                                        base=SimpleNamespace(state=BaseState()),
-                                                        lease_slot=LeaseSlot(serial))
+        self.ctx.world.robots[serial] = SimpleNamespace(
+            arms={"arm": SimpleNamespace(state=state, end_effector=None, simulation=None)},
+            base=SimpleNamespace(state=BaseState(), simulation=None), lease_slot=LeaseSlot(serial))
 
     def lease_to_exec(self, serial: str) -> Lease:
         """Lease a robot as movement_exec does while a step runs."""
@@ -513,7 +519,7 @@ def test_the_panel_and_the_process_rows_show_the_run_and_its_buttons_ask_the_plu
         plugin, process = await opened(lab)
         plugin._panel = RunPanel(lab.ctx, plugin)
         gui = lab.ctx.gui
-        mark, reopen = gui.of_kind("button")
+        mark, reopen, _take = gui.of_kind("button")
         run, = gui.of_kind("button_group")
         mark.callback()
         await settle(plugin)
@@ -543,7 +549,7 @@ def test_an_assumed_mark_shows_in_the_process_rows(tmp_path):
     async def scenario():
         plugin, process = await opened(lab)
         plugin._panel = RunPanel(lab.ctx, plugin)
-        mark, _reopen = lab.ctx.gui.of_kind("button")
+        mark, _reopen, _take = lab.ctx.gui.of_kind("button")
         mark.callback()
         plugin.draw(lab.ctx)
         assert mark.label == "B1_J_joint done?"
@@ -1491,3 +1497,125 @@ def test_a_new_run_takes_neither_the_grasp_offsets_nor_retreat_compliant_over(tm
     settings = plugin.view.settings
     assert not settings.grasp_offsets and not settings.retreat_compliant and settings.insert_push_n == 7.0
     assert process.grasp_offsets == {} and process.grasp_requests[-1] == {}
+
+
+SOURCE = RunSettings(spiral=True, insert_push_n=6.0, base_offsets=(("B1_J_joint", 69.0, -6.0, -0.4),
+                                                                   ("B2_J_joint", 10.0, 0.0, 0.0)),
+                     placement=(0.5, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0))
+
+
+def _sim_run(lab: Lab, settings: RunSettings = SOURCE, changed: str = "", drop: tuple[str, ...] = ()) -> str:
+    """A simulation's run of the process, written before the monitor starts.
+
+    `changed`: an action exported anew since; `drop`: settings its run.json lacks (an older run).
+    """
+    from husky_assembly_teleop.shared.runs.runs import new_run
+    from datetime import datetime
+    process = load_process(lab.folder / "p", DATA)
+    run = new_run(process, lab.ctx.config.robots, settings, now=datetime(2026, 11, 23, 11, 41, 37),
+                  transfer_as_free=True, simulated=True)
+    path = run.folder / "run.json"
+    data = json.loads(path.read_text())
+    if changed:
+        data["action_hashes"][changed] = "older"
+    data["settings"] = {key: value for key, value in data["settings"].items() if key not in drop}
+    path.write_text(json.dumps(data))
+    return run.info.name
+
+
+def test_take_settings_copies_a_simulations_settings_on_a_second_press(tmp_path):
+    """Every setting the sim run holds comes over, but no offset of an action changed since; each skip is named."""
+    lab = Lab(tmp_path)
+    source = _sim_run(lab, changed="B2_J_joint", drop=("plan_tries",))
+
+    async def scenario():
+        plugin, process = await opened(lab)
+        assert plugin.view.offer == source, "a simulated run is only offered to a monitor that does not simulate"
+        plugin.request_new_run()
+        lab.ctx.t += 1.0
+        plugin.request_new_run()
+        await settle(plugin)
+        # * New run already carried the offered run's settings but its offsets: start from others.
+        plugin.request_settings(plan_tries=5, spiral=False, insert_push_n=4.0)
+        assert plugin.source_labels() == (f"{source} · sim · 1 changed",)
+        plugin.request_take_settings(source)
+        assert plugin.again == f"take {source}" and plugin.view.settings.spiral is False
+        lab.ctx.t += 1.0
+        plugin.request_take_settings(source)
+        await settle(plugin)
+        plugin.update(lab.ctx)
+        await settle(plugin)
+        return plugin, process
+
+    plugin, process = asyncio.run(scenario())
+    settings = plugin.view.settings
+    assert (settings.spiral, settings.insert_push_n, settings.plan_tries) == (True, 6.0, 5)
+    assert settings.base_offsets == (("B1_J_joint", 69.0, -6.0, -0.4),) and settings.placement == SOURCE.placement
+    assert process.base_requests[-1] == {"B1_J_joint": (69.0, -6.0, -0.4)}
+    assert "not taken: B2_J_joint's base offset (its action changed since that run)" in plugin._message
+    taken = next(event for event in read_events(plugin.view.folder) if event["event"] == "take_settings")
+    assert taken["data"]["from"] == source and taken["data"]["environment"] == "sim"
+    assert json.loads((plugin.view.folder / "run.json").read_text())["environment"] == "real"
+
+
+def test_take_settings_keeps_the_placement_once_an_action_is_done(tmp_path):
+    """The build stands where its done actions were built: the placement is named as not taken."""
+    lab = Lab(tmp_path)
+    source = _sim_run(lab)
+
+    async def scenario():
+        plugin, _process = await opened(lab)
+        plugin.request_new_run()
+        lab.ctx.t += 1.0
+        plugin.request_new_run()
+        await settle(plugin)
+        plugin.request_settings(placement=list(RunSettings().placement), spiral=False)
+        plugin.request_mark_done()
+        lab.ctx.t += 1.0
+        plugin.request_mark_done()  # * Cindy's last reading is a second old: marked with the export's end
+        await settle(plugin)
+        assert plugin.view.statuses["B1_J_joint"] == DONE
+        plugin.request_take_settings(source)
+        lab.ctx.t += 1.0
+        plugin.request_take_settings(source)
+        await settle(plugin)
+        return plugin
+
+    plugin = asyncio.run(scenario())
+    assert plugin.view.settings.placement == RunSettings().placement and plugin.view.settings.spiral
+    assert "placement (actions are marked done at this placement)" in plugin._message
+
+
+def test_a_simulated_run_is_never_continued_without_a_simulation(tmp_path):
+    """Continue refuses it and says to take its settings instead; nothing is written into it."""
+    lab = Lab(tmp_path)
+    source = _sim_run(lab)
+
+    async def scenario():
+        plugin, _process = await opened(lab)
+        plugin.request_continue()
+        await settle(plugin)
+        return plugin
+
+    plugin = asyncio.run(scenario())
+    assert plugin.view.folder is None and f"run {source} was simulated" in plugin._message
+    assert "Take settings" in plugin._message
+
+
+def test_continuing_a_run_of_another_export_drops_the_offsets_of_changed_actions(tmp_path, monkeypatch):
+    """The carried run keeps every other setting; the changed action's base offset goes, said in the log."""
+    from husky_assembly_teleop.plugins.assembly_run import writes
+    monkeypatch.setattr(writes, "simulating", lambda *_args: True)
+    monkeypatch.setattr("husky_assembly_teleop.plugins.assembly_run.plugin.simulating", lambda *_args: True)
+    lab = Lab(tmp_path)
+    _sim_run(lab, changed="B2_J_joint")
+
+    async def scenario():
+        plugin, _process = await opened(lab)
+        plugin.request_continue()
+        await settle(plugin)
+        return plugin
+
+    plugin = asyncio.run(scenario())
+    assert plugin.view.settings.base_offsets == (("B1_J_joint", 69.0, -6.0, -0.4),) and plugin.view.settings.spiral
+    assert any("B2_J_joint's base offset dropped" in line for line in lab.ctx.lines("warn"))

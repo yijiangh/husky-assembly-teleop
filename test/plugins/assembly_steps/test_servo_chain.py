@@ -105,6 +105,14 @@ class FakeProcess:
     def request_grasp_offsets(self, offsets) -> None:
         """Never asked for: the run keeps no grasp offsets."""
 
+    @property
+    def base_offsets(self) -> dict:
+        """None: every drive goes to Rhino's base."""
+        return {}
+
+    def request_base_offsets(self, offsets) -> None:
+        """Never asked for: the run keeps no base offsets."""
+
     def request_select(self, index: int) -> None:
         """Select at once."""
         self.index = index
@@ -168,7 +176,8 @@ class Chain(RobotLab):
         """As the lab's, then the bar's markers into the servo's tracked object."""
         super().tick(t)
         if self.stream is not None:
-            self.ctx.world.mocap_relay = SimpleNamespace(state=SimpleNamespace(marker_cloud=self.stream(t)))
+            self.ctx.world.mocap_relay = SimpleNamespace(
+                state=SimpleNamespace(marker_cloud=self.stream(t), simulated=False))
 
     def shift(self, delta: tuple) -> None:
         """Measure Cindy's base `delta` metres off."""

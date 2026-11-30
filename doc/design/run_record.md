@@ -42,8 +42,9 @@ Written once at the start (`save_info`), schema `husky_run/1`:
 | `process`, `process_hash`, `action_hashes` | the process folder and the SHA-256 of `process.json` and of each action file: a run belongs to exactly these files |
 | `robots` | per robot `{serial, urdf_sha256, relay_calibration}`: which URDF and which base calibration were in use |
 | `commits` | the monitor's, the core's and tamp's git commits |
-| `settings` | the run's settings as they were at the start (`RunSettings`: insert split, spiral, servo by bar, the spiral's seconds and turns, and the free searches' max time, max iterations, joint resolution, tries and swept check) |
+| `settings` | the run's settings (`RunSettings`: insert split, spiral, servo by bar, the spiral's seconds and turns, the free searches' max time, max iterations, joint resolution, tries and swept check, the placement, and the grasp and base offsets) |
 | `continued_from`, `changed_since` | when the run continues an older one: which, and what changed in the files since |
+| `environment`, `ros_domain` | `sim` once a simulated robot or mocap wrote in it, else `real` (a run without it: real), and the ROS domain |
 
 The hashes are what make "Continue" safe: a run made on other files is never written on, it is continued in a new run
 (`continued_from`), and the operator chooses between **Continue newest**, **Continue match** and **New run** when the
@@ -82,7 +83,8 @@ One JSON object per line, appended and flushed at once (a line cut by a crash is
 ```
 
 The events: `session` (a monitor opened the run, new or continued), `settings` (a run setting changed, with the
-changes), `mark_done` / `reopen`, and per part
+changes), `take_settings` (another run's settings taken: from which, sim or real, what was taken, what not and why),
+`save_base` (a base offset kept: the action, robot, offset, live base and arm joints), `mark_done` / `reopen`, and per part
 `prompt`, `confirm`, `cancel`, `soft_stop`, `error`, `exec` (with the record file it wrote), `servo`, the planning
 events `plan`, `check_goal` and `check_tool0` with their numbers, and `manual_grip`: a gripper moved by hand at the run's
 current step, refused or not, `source` saying which buttons: `exec` (the Exec panel's Open and Close, on their second

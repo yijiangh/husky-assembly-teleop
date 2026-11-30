@@ -85,3 +85,13 @@ def environment(simulated: bool) -> dict:
 def marked_sim(content: object) -> bool:
     """Whether a file's content says it came from a simulation; files from before the mark count as real."""
     return isinstance(content, dict) and content.get("environment") == SIM
+
+
+def simulating(robots: dict, relay) -> bool:
+    """Whether a base or arm is simulated (`simulated_parts.py`) or the relay reads a simulation (`sim:=true`) now.
+
+    ! A part counts as real until its simulation announces itself (about once a second): "not yet" is no proof of
+    real.
+    """
+    return any(robot.base.simulation is not None or any(arm.simulation is not None for arm in robot.arms.values())
+               for robot in robots.values()) or bool(relay is not None and relay.state.simulated)

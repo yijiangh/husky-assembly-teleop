@@ -35,6 +35,7 @@ from scaffolding_assembly_core.ids import robot_id
 
 #: The button that zeroes the step's robot's force sensors while the bar is placed.
 ZERO_FORCE = "Zero force"
+SAVE_BASE = "Save base"
 
 if TYPE_CHECKING:
     from ...shared.assembly_planning.route_result import RouteResult
@@ -70,6 +71,10 @@ class StepsPanel:
             check_tool0 = gui.add_button("Check tool0", color="teal", icon=CHECK_ICON,
                                          hint="Draw each flange's live tool0 (mocap base + FK, red) against the "
                                               "step's authored target (blue) and say the gap; nothing moves")
+            self._save = gui.add_button(SAVE_BASE, color="teal", icon=viser.Icon.DEVICE_FLOPPY,
+                                        hint="Keep where the step's robot stands now as the action's base offset "
+                                             "from Rhino's: drives to its start go there, in this run and in runs "
+                                             "that take its settings. Press twice")
             plan = gui.add_button("Plan", color="teal", icon=PLAN_ICON,
                                   hint="Plan the step's motion from where the robot is now")
             path = gui.add_button_group("Path", ["Play", "Clear"],
@@ -132,6 +137,7 @@ class StepsPanel:
             self._plots = PlanPlots(ctx.view.gui)
         self._check.on_click(ctx.defer("live IK", lambda: plugin.check_goal(ctx)))
         check_tool0.on_click(ctx.defer("check tool0", lambda: plugin.check_tool0(ctx)))
+        self._save.on_click(ctx.defer("save base", lambda: plugin.save_base(ctx)))
         plan.on_click(ctx.defer("plan", lambda: plugin._on_path(ctx, "Plan")))
         path.on_click(ctx.defer_value("path button", lambda label: plugin._on_path(ctx, label)))
         # ! Operator drags only: draw writes the slider every tick, and viser calls back for that too, a tick or two
@@ -207,6 +213,8 @@ class StepsPanel:
             self._zero.disabled = not offered
         show_waiting(self._zero, offered and plugin.zero_press.waiting(ctx.now()) == plugin.zero_force_key(),
                      ZERO_FORCE, None)
+        key = plugin.save_base_key()
+        show_waiting(self._save, bool(key) and plugin.save_press.waiting(ctx.now()) == key, SAVE_BASE, "teal")
         if self._shown_time != plugin.traj_time:
             self._shown_time = self._time.value = plugin.traj_time
         minimum = "—" if math.isnan(plugin.minimum) else f"{plugin.minimum:.1f}"
