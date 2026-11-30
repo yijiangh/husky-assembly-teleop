@@ -5,6 +5,8 @@ It also says whether the process's obstacles from Rhino count in collision check
 the transfer workaround is on (`transfer_as_free`), and where the build stands (`placement`: one rigid move of the
 build, obstacles included; the floor stays, robot bases stay on it). Others may show each action's mark in its row
 (`request_marks`), and an action's later movements with joints found live (`request_carry`, a `Carry`).
+An action's base offset (Save base; the run keeps it, `RunSettings.base_offsets`) moves a drive to its start from
+Rhino's base (`drive_target`).
 
 Users type `ctx.require("process")` with it: `process: ProcessContract = ctx.require("process")`. The process, its
 actions and movements are the core's types (`scaffolding_assembly_core.process`).
@@ -12,6 +14,7 @@ actions and movements are the core's types (`scaffolding_assembly_core.process`)
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Mapping, Protocol
@@ -76,6 +79,42 @@ class Selection:
     movement: Movement
     ids: IdMap | None = None
     process_ids: IdMap | None = None
+
+
+#: An action's base offset from Rhino's: (forward mm, left mm, turn degrees), in the frame of Rhino's base as placed.
+BaseOffset = tuple[float, float, float]
+
+
+def offset_of(rhino: tuple[float, float, float], base: tuple[float, float, float]) -> BaseOffset:
+    """A base's offset from Rhino's, both (x, y, yaw) on the floor in metres and radians."""
+    x, y, yaw = rhino
+    dx, dy = base[0] - x, base[1] - y
+    turn = (base[2] - yaw + math.pi) % (2 * math.pi) - math.pi
+    return ((dx * math.cos(yaw) + dy * math.sin(yaw)) * 1e3, (-dx * math.sin(yaw) + dy * math.cos(yaw)) * 1e3,
+            math.degrees(turn))
+
+
+def offset_target(rhino: tuple[float, float, float], offset: BaseOffset) -> tuple[float, float, float]:
+    """Rhino's base moved by an offset (`offset_of`'s inverse): (x, y, yaw), metres and radians."""
+    x, y, yaw = rhino
+    forward, left = offset[0] / 1e3, offset[1] / 1e3
+    return (x + forward * math.cos(yaw) - left * math.sin(yaw), y + forward * math.sin(yaw) + left * math.cos(yaw),
+            yaw + math.radians(offset[2]))
+
+
+def offset_text(offset: BaseOffset) -> str:
+    """An offset for people, e.g. "69 mm forward, 6 mm right, -0.4° from Rhino's"."""
+    forward, left, turn = offset
+    return (f"{abs(forward):.0f} mm {'forward' if forward >= 0 else 'back'}, "
+            f"{abs(left):.0f} mm {'left' if left >= 0 else 'right'}, {turn:+.1f}° from Rhino's")
+
+
+def offset_drive(offsets: Mapping[str, BaseOffset], action_id: str,
+                 rhino: tuple[float, float, float]) -> tuple[tuple[float, float, float], str]:
+    """The rule of `ProcessContract.drive_target`: Rhino's base moved by the action's offset, else Rhino's."""
+    offset = offsets.get(action_id)
+    return (offset_target(rhino, offset), f"base offset ({offset_text(offset)})") if offset is not None \
+        else (rhino, "Rhino's base")
 
 
 #: The Drive folder of the Rhino files, and the one drawn as the room of the as-built page unless another is chosen.
@@ -178,4 +217,40 @@ class ProcessContract(Protocol):
         """Draw the selected movement, and every one selected later, at its target or at its start.
 
         The drawing only, as the panel's Show buttons do; the operator can change it again. ! Main thread only.
+        """
+
+    @property
+    def base_offsets(self) -> Mapping[str, BaseOffset]:
+        """dict: Action -> its base offset from Rhino's: where a drive to its start goes (`drive_target`).
+
+        The run keeps them (`RunSettings.base_offsets`); Save base sets one, the panel's Reset base removes it.
+        """
+
+    def request_base_offsets(self, offsets: Mapping[str, BaseOffset]) -> None:
+        """Use these base offsets, the run's: refused while a step runs. ! Main thread only."""
+
+    def request_save_base(self, action_id: str, serial: str) -> tuple[str, dict]:
+        """Keep a robot's live base as an action's base offset from Rhino's, replacing the one there was.
+
+        ! Main thread only. Refused while a step runs, for an action without a base at its start, and for a robot
+        not live. The process folder is not written: the run keeps the offset.
+
+        Args:
+            action_id: The action.
+            serial: The robot, which must be live.
+
+        Returns:
+            tuple: What was kept, or why nothing was ("not saved: ..."; logged too), and the record for the run (the
+            action, robot, offset, live base and arm joints; empty when nothing was kept).
+        """
+
+    def drive_target(self, action_id: str, rhino: tuple[float, float, float]) -> tuple[tuple[float, float, float], str]:
+        """Where a drive to an action's start goes: Rhino's base moved by the action's base offset, else Rhino's.
+
+        Args:
+            action_id: The action.
+            rhino: Rhino's (x, y, yaw) for its start, placed.
+
+        Returns:
+            tuple: (x, y, yaw), and a few words saying which, e.g. "Rhino's base".
         """

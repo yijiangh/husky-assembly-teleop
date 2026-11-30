@@ -75,6 +75,8 @@ Details: `core:doc/process_format.md`.
   (or a half and the ground). "Mount" means only this: a tool sits on a flange, the operator places a bar.
 - **keyframe**: the solved joints stored in a target. Planners may not move it.
 - **solution**: planner results tied to the content hash they were solved against; a mismatch makes them stale.
+- **base offset**: where an operator found an action's robot should stand, kept (Save base) as an offset from Rhino's
+  base; a run setting, never written into the process. `shared/process_contract.py`, `doc/lab/plugins.md` (`process`).
 - **file checks (A…) / plan checks (B…)**: file checks reject a file on every read and write; plan checks run on
   demand and block execution.
 

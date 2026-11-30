@@ -105,6 +105,14 @@ class FakeProcess:
     def request_grasp_offsets(self, offsets) -> None:
         """Never asked for: the run keeps no grasp offsets."""
 
+    @property
+    def base_offsets(self) -> dict:
+        """None: every drive goes to Rhino's base."""
+        return {}
+
+    def request_base_offsets(self, offsets) -> None:
+        """Never asked for: the run keeps no base offsets."""
+
     def request_select(self, index: int) -> None:
         """Select at once."""
         self.index = index

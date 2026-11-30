@@ -30,7 +30,7 @@ from husky_assembly_teleop.shared.movement_exec_contract import serial_of
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
-from husky_assembly_teleop.shared.process_contract import Selection
+from husky_assembly_teleop.shared.process_contract import Selection, offset_drive
 from husky_assembly_teleop.shared.runs.runs import DONE
 from husky_assembly_teleop.world.checks import BAD
 from scaffolding_assembly_core.geometry import Pose
@@ -85,6 +85,7 @@ class Process:
         from husky_assembly_teleop.shared.assembly_planning.steps import as_run
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
+        self.base_offsets, self.saves = {}, []
         self.carries = []
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 
@@ -94,6 +95,19 @@ class Process:
 
     def request_show(self, at_target):
         """Nothing to draw."""
+
+    def drive_target(self, action_id, rhino):
+        """The contract's rule, on the base offsets (`ProcessContract.base_offsets`)."""
+        return offset_drive(self.base_offsets, action_id, rhino)
+
+    def request_base_offsets(self, offsets):
+        """Keep them."""
+        self.base_offsets = dict(offsets)
+
+    def request_save_base(self, action_id, serial):
+        """Keep the request; say it was kept."""
+        self.saves.append((action_id, serial))
+        return f"{serial}'s base kept for {action_id}", {"action": action_id, "serial": serial}
 
     def request_select(self, index: int) -> None:
         """Select the authored movement `index`, shown as the panel shows it."""
