@@ -152,6 +152,7 @@ class AssemblyStepsPlugin(PlannerPlugin):
         self.minimum = math.nan
         #: Zero force's first press, waiting for its second.
         self.zero_press = SecondPress()
+        self.save_press = SecondPress()
 
     # --- --- --- --- --- SETUP AND TICK --- --- --- --- ---
 
@@ -784,6 +785,32 @@ class AssemblyStepsPlugin(PlannerPlugin):
         self._say(f"Zero force: zeroing {short_serial(serial)}'s arms")
         executor.request_zero_force(serial, "assembly tab", current[1], part.movement).add_done_callback(
             lambda done: self._zeroed(serial, done.result()))
+
+    def save_base_key(self) -> str:
+        """What a first press of Save base asks about: this step's action and robot; "" without a step."""
+        current = self.current()
+        return f"save {current[1]} {self.serial}" if current is not None and self.serial else ""
+
+    def save_base(self, ctx: PluginContext) -> None:
+        """Save base: the first press asks, the second keeps where the robot stands as the action's base offset.
+
+        Drives to the action's start then go there, in this run and in runs that take its settings.
+        """
+        self._used.touch()
+        current = self.current()
+        if current is None or not self.serial:
+            self._say("Save base: no step with a robot", failed=True)
+            return
+        action = current[1]
+        if not self.save_press.press(ctx.now(), self.save_base_key()):
+            self._say(f"Save base? Press again to keep where {self._robot_name} ({short_serial(self.serial)}) stands "
+                      f"now as {action}'s base offset from Rhino's, kept by the run", color=BUSY)
+            return
+        said, record = self._process(ctx).request_save_base(action, self.serial)
+        failed = said.startswith("not saved")
+        self._say(f"Save base: {said}", failed=failed, color=None if failed else OK, log=False)
+        self._assembly_run(ctx).request_record("save_base", action=action, movement=current[3].movement.id,
+                                               data={**record, "said": said, "from": "assembly"})
 
     def _zeroed(self, serial: str, why: str) -> None:
         """Say how a Zero force ended: why not, or zeroed and recorded."""

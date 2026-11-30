@@ -31,6 +31,7 @@ from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import register
 from ...shared.base_planner_contract import BasePlanRequest
 from ...shared.collisions_contract import CollisionsContract
+from ...shared.process_contract import ProcessContract
 from ...shared.planner.planner_panel import PLAN_TAB, PlannerPanel, unknown_robots_chip
 from ...shared.planner.plan import Plan
 from ...ui.base_markers import Markers
@@ -283,9 +284,12 @@ class BasePlannerPanel(PlannerPanel):
         if base is None:
             self._say(f"{label} leaves {robot_name}'s base to the planner: no target to load", FAIL)
             return
-        self._target.set(float(base.position[0]), float(base.position[1]), yaw_from_xyzw(base.orientation))
+        process: ProcessContract = ctx.require("process")
+        rhino = (float(base.position[0]), float(base.position[1]), yaw_from_xyzw(base.orientation))
+        goal, which = process.drive_target(selection.action.id, rhino)
+        self._target.set(*goal)
         self._has_target = True
-        self._say(f"target from {label} ({robot_name})")
+        self._say(f"target from {label} ({robot_name})" + ("" if goal == rhino else f": its {which}"))
 
     # --- --- --- --- --- PLANNER PANEL --- --- --- --- ---
 

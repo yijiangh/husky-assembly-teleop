@@ -8,8 +8,12 @@ one. Other plugins read and change it through `AssemblyRunContract`.
 
 Its part of the Assembly tab is Mark done and Reopen, the settings and the run. The run follows the process panel: a
 movement picked there becomes current, except while movement_exec has a robot's lease for a step; each action's mark
-shows in the panel's rows. New run, and Mark done with the action's robot not live, take a second press; it waits with
-no time limit, until any other request.
+shows in the panel's rows. New run, Take settings, and Mark done with the action's robot not live, take a second
+press; it waits with no time limit, until any other request.
+
+Take settings copies another run's settings into this one, a simulation's into a real run above all: every setting
+that run holds, but no offset of an action changed since (`settings_for`), and no placement once an action is done.
+A monitor that does not simulate never continues a simulated run (`RunInfo.environment`).
 
 - ! Nothing is written until the runs were read: an open that fails or is stopped is tried again.
 - ! Runs are written into the process folder (`runs/`), in order on a writer thread; the state here changes first.
@@ -32,6 +36,7 @@ import viser
 
 from scaffolding_assembly_core.geometry import Pose
 
+from ...drive import SIM, simulating
 from ...plugin_api.concurrency import WaitTimeout
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
@@ -42,12 +47,13 @@ from ...shared.movement_exec_contract import current_step
 from ...shared.process_contract import MARK_ASSUMED, MARK_DONE, MARK_PENDING
 from ...shared.runs.faults import FaultWatch
 from ...shared.runs.runs import (DONE, PENDING, ActionRecord, RobotRecord, Run, RunError, RunSettings, continue_run,
-                                 file_hashes, find_runs, made_after, record_event, reopen, save_progress, with_current)
+                                 file_hashes, find_runs, made_after, record_event, reopen, save_info, save_progress,
+                                 with_current)
 from ...shared.assembly_tab.layout import ASSEMBLY_TAB
 from ...ui.second_press import SecondPress
 from .panel import PanelStatus, RunPanel
-from .writes import (AGAIN_MARK, AGAIN_NEW_RUN, GRASP_SETTINGS, NO_PROCESS, NOT_OPENED, OPEN, OPENING, SETTING_TYPES,
-                     RunWrites)
+from .writes import (AGAIN_MARK, AGAIN_NEW_RUN, AGAIN_TAKE, GRASP_SETTINGS, NO_PROCESS, NOT_OPENED, OPEN, OPENING,
+                     SETTING_TYPES, RunWrites)
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.ids import IdMap
@@ -104,8 +110,12 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
         self._authored: Process | None = None
         #: The build's placement as last seen, so a change in the process panel is told from one the run made.
         self._placement_seen = Pose()
-        #: The holds' grasp offsets as last seen, likewise (`_follow_grasp_offsets`).
+        #: The holds' grasp offsets and the actions' base offsets as last seen, likewise (`_follow_offsets`).
         self._grasp_offsets_seen: dict[str, tuple[float, float]] = {}
+        self._base_offsets_seen: dict[str, tuple[float, float, float]] = {}
+        #: The process's runs as read at the open, and the runs started since; the loaded export's action hashes.
+        self._runs: list[Run] = []
+        self._hashes: dict[str, str] = {}
         self._ids: IdMap | None = None
         #: How far its runs were read (NO_PROCESS, OPENING, OPEN, NOT_OPENED), and when to read them again.
         self._state, self._retry_at = NO_PROCESS, 0.0
@@ -237,9 +247,36 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
         missing = "" if target is not None else (f"no offered run is named {run_name!r}" if run_name
                                                  else "no run made on these files is offered" if run_name == ""
                                                  else "no run is offered to continue")
-        if not self._refused("Continue", self._busy() or missing or self._step_running(self._ctx)):
+        if not self._refused("Continue", self._busy() or missing or self._environment_problem(target)
+                             or self._step_running(self._ctx)):
             self._stop_auto()
             self._continuing = self._spawn(self._ctx, "continue run", self._continue(self._ctx, target))
+
+    def request_take_settings(self, run_name: str) -> None:
+        """Take another run's settings into this one, on a second press (`_take_settings`)."""
+        source = next((run for run in self._runs if run.info.name == run_name), None)
+        refusal = (self._busy() or self._offered_first() or self._step_running(self._ctx)
+                   or ("" if source is not None else f"no run of this process is named {run_name!r}")
+                   or ("that is the run being written" if self._run is not None and self._run.info.name == run_name
+                       else ""))
+        if self._refused("Take settings", refusal):
+            self._press.forget()  # ! a refused press never waits for a second one
+            return
+        if not self._pressed_again(self._ctx, f"{AGAIN_TAKE} {run_name}",
+                                   f"Take settings: press again to take run {run_name}'s settings "
+                                   f"({source.info.environment}) into this run"):
+            return
+        self._spawn(self._ctx, "take settings", self._take_settings(self._ctx, source.folder))
+
+    def source_labels(self) -> tuple[str, ...]:
+        """The runs Take settings offers, newest first: "<name> · <sim|real> · <n> changed" (actions changed since)."""
+        labels = []
+        for run in sorted(self._runs, key=lambda each: each.info.name, reverse=True):
+            if self._run is not None and run.info.name == self._run.info.name:
+                continue
+            changed = sum(run.info.action_hashes.get(action) != sha for action, sha in self._hashes.items())
+            labels.append(f"{run.info.name} · {run.info.environment} · {changed} changed")
+        return tuple(labels)
 
     def request_settings(self, **changes: Any) -> None:
         """Change run settings (`RunSettings` fields); saved with the run, which this starts if there is none."""
@@ -304,6 +341,7 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
         if source is not self._source:
             self._source, self._authored, self._placement_seen = source, process.authored, process.placement
             self._grasp_offsets_seen = dict(process.grasp_offsets)
+            self._base_offsets_seen = dict(process.base_offsets)
             self._source = source
             loaded = loaded_process(source) if source is not None else None
             self._reset(loaded)
@@ -344,7 +382,8 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
             self._open_now(ctx)
         if self._state == OPEN:
             self._follow_placement(process)
-            self._follow_grasp_offsets(process)
+            self._follow_offsets(process)
+            self._follow_environment(ctx)
         view = self.view
         if view.revision != self._marks_revision:
             # * Here, not in draw: draw is skipped while the panels are frozen.
@@ -374,22 +413,35 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
             self._placement_seen = kept
             process.request_placement(kept)
 
-    def _follow_grasp_offsets(self, process: ProcessContract) -> None:
-        """Keep the holds' grasp offsets in the process panel and the run's the same, as `_follow_placement` does."""
-        shown, kept = dict(process.grasp_offsets), self._settings.grasp_offset_map
-        if shown != self._grasp_offsets_seen:
-            self._grasp_offsets_seen = shown
-            if shown == kept:
-                return
-            wanted = tuple((hold, slide, roll) for hold, (slide, roll) in sorted(shown.items()))
-            if self._run is None and self._offer is not None:
-                self._settings = replace(self._settings, grasp_offsets=wanted)
-                self._changed()
-            else:
-                self.request_settings(grasp_offsets=wanted)
-        elif self._run is not None and shown != kept and not self._step_running(self._ctx):
-            self._grasp_offsets_seen = kept
-            process.request_grasp_offsets(kept)
+    def _follow_offsets(self, process: ProcessContract) -> None:
+        """Keep the grasp and base offsets in the process panel and the run's the same, as `_follow_placement` does."""
+        for shown, kept, seen, setting, push in (
+                (dict(process.grasp_offsets), self._settings.grasp_offset_map, "_grasp_offsets_seen", "grasp_offsets",
+                 process.request_grasp_offsets),
+                (dict(process.base_offsets), self._settings.base_offset_map, "_base_offsets_seen", "base_offsets",
+                 process.request_base_offsets)):
+            if shown != getattr(self, seen):
+                setattr(self, seen, shown)
+                if shown == kept:
+                    continue
+                wanted = tuple((key, *value) for key, value in sorted(shown.items()))
+                if self._run is None and self._offer is not None:
+                    self._settings = replace(self._settings, **{setting: wanted})
+                    self._changed()
+                else:
+                    self.request_settings(**{setting: wanted})
+            elif self._run is not None and shown != kept and not self._step_running(self._ctx):
+                setattr(self, seen, kept)
+                push(kept)
+
+    def _follow_environment(self, ctx: PluginContext) -> None:
+        """Mark the run simulated, once and for good, when a simulated robot or mocap is first heard writing in it."""
+        run = self._run
+        if run is None or run.info.environment == SIM or not simulating(ctx.world.robots, _relay(ctx)):
+            return
+        self._run = replace(run, info=replace(run.info, environment=SIM))
+        self._write(ctx, "mark the run simulated", save_info, self._run)
+        ctx.log_warn(f"run {run.info.name} is marked simulated: a simulated robot or mocap writes in it")
 
     def _record_faults(self, ctx: PluginContext) -> None:
         """Record the stops and gripper failures since the last update, at the current step, once the run has begun."""
@@ -407,7 +459,8 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
         if self._panel is not None:
             status = PanelStatus(self._run.info.name if self._run is not None else "", self.again,
                                  (self._message, self._failed), self._save_error, tuple(self.robot_lines(ctx)),
-                                 self._settings_refused, self._spiral_fits(ctx), self._servo_fits(ctx))
+                                 self._settings_refused, self._spiral_fits(ctx), self._servo_fits(ctx),
+                                 self.source_labels())
             self._panel.draw(self.view, status)
 
     def teardown(self, ctx: PluginContext) -> None:
@@ -420,7 +473,7 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
 
     @property
     def again(self) -> str:
-        """str: The press waiting for its second one, AGAIN_NEW_RUN or "mark <action id>"; "" for none.
+        """str: The press waiting for its second one: AGAIN_NEW_RUN, "mark <action id>" or "take <run>"; "" for none.
 
         * No time limit: the operator may take as long as they need. Any other request forgets it.
         """
@@ -509,10 +562,12 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
             return
         for name, problem in problems:
             ctx.log_warn(f"skipped a run folder: {name}: {problem}")
+        self._runs, self._hashes = list(runs), dict(hashes[1])
         last, matching = (runs[0] if runs else None), continue_run(runs, hashes)
         # ? A run that can't be read may be the one used last (e.g. half synced): never write on past it unasked.
         unread = matching is not None and any(made_after(name, matching) for name, _problem in problems)
-        if matching is not None and matching is last and not unread:
+        # * A simulated run is only offered to a monitor not (yet) known to simulate: Continue checks again.
+        if matching is not None and matching is last and not unread and not self._environment_problem(matching):
             self._adopt(ctx, matching)
         elif last is not None:
             self._offer, self._match, self._settings = last, matching, last.info.settings
@@ -582,3 +637,8 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
 def _same_pose(first: Pose, second: Pose) -> bool:
     """Whether two poses are the same within 1e-9 (a placement read back from run.json included)."""
     return np.allclose(first.matrix(), second.matrix(), atol=1e-9)
+
+
+def _relay(ctx: PluginContext):
+    """The mocap relay's state holder, or None without one (`drive.simulating`)."""
+    return getattr(ctx.world, "mocap_relay", None)

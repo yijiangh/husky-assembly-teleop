@@ -22,6 +22,7 @@ from ...config import short_serial
 from ...shared.execution.force_sensors import zero_refusal
 from ...shared.guide.step import Step
 from ...shared.movement_exec_contract import HANDOFF_PART, MAX_TRAJ_TIME, MovementExecContract, places_bar
+from ...shared.process_contract import offset_text
 from ...shared.runs.runs import (GRASP_CONTROLLERS, GRASP_JOINT, PUSH_RANGE, SPIRAL_SECONDS_RANGE, SPIRAL_TURNS_RANGE,
                                  STIFFNESS_RANGE, RunSettings)
 from ...colors import DARK_GREY, INK, LIGHT_GREY
@@ -169,17 +170,19 @@ class DriveKind(Kind):
         self._where = gui.add_html("")
 
     def show(self, ctx: PluginContext, part: GuidePart) -> None:
-        """Where the base goes."""
-        x, y, yaw = part.base
+        """Where the base goes: Rhino's base, or moved by the action's base offset (Save base)."""
+        x, y, yaw = self.guide.drive_base(part)
+        offset = self.guide.process.base_offsets.get(part.action)
         self._where.content = block(values(escape(f"target  x {x:+.3f} m  y {y:+.3f} m  "
-                                                  f"yaw {math.degrees(yaw):+.1f}°")))
+                                                  f"yaw {math.degrees(yaw):+.1f}°"),
+                                           escape(offset_text(offset) if offset is not None else "Rhino's base")))
 
     def live(self, ctx: PluginContext, part: GuidePart) -> list[Check]:
         """How far the base still is from the target."""
         serial = self.guide.serial_for(part)
         if serial is None or serial not in ctx.world.robots:
             return []
-        x, y, yaw = part.base
+        x, y, yaw = self.guide.drive_base(part)
         nx, ny, nyaw = floor_pose(ctx.kinematics.base_pose(serial))
         away, turn = math.hypot(nx - x, ny - y), (nyaw - yaw + math.pi) % (2 * math.pi) - math.pi
         there = away <= DRIVE_ARRIVED and abs(turn) <= DRIVE_YAW_ARRIVED

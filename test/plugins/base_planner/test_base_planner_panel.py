@@ -16,6 +16,7 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.colors import CURRENT, rgb
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import FLOOR_KEEP, NO_TASK, BasePlannerPanel
 from husky_assembly_teleop.plugins.base_planner.planner_plugin import BasePlannerPlugin, Run
+from husky_assembly_teleop.shared.process_contract import offset_drive, offset_target
 from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
 from husky_assembly_teleop.ui.ghost import KIND_COLORS
 from husky_assembly_teleop.ui.style import FAIL, NONE
@@ -336,6 +337,11 @@ def test_the_robots_own_arms_not_measured_ask_commit_twice(tracked):
     assert panel.commit_unknown(ctx, plan) == ({robot.id} if tracked else set()), "the second press lets them be"
 
 
+def _no_base_offsets() -> SimpleNamespace:
+    """The process plugin without base offsets."""
+    return SimpleNamespace(drive_target=lambda action_id, rhino: (rhino, "Rhino's base"))
+
+
 @pytest.mark.parametrize("base, said", [
     (Pose(), ("target from M3 (Belle)", NONE)),
     (None, ("M3 leaves Belle's base to the planner: no target to load", FAIL)),
@@ -346,14 +352,32 @@ def test_loading_a_step_for_another_robot_says_so_past_the_next_tick(base, said)
     planner._plan = Plan(1, BasePlanRequest(SERIAL, GOAL), "ready", PATH)
     panel = panel_for(planner)
     panel._target = SimpleNamespace(pose=GOAL, set=lambda *pose: None)
-    ctx = SimpleNamespace(now=lambda: 0.0, log_warn=lambda _text: None, **WATCHES)
+    process = _no_base_offsets()
+    ctx = SimpleNamespace(now=lambda: 0.0, log_warn=lambda _text: None, require=lambda _name: process, **WATCHES)
     panel.update(ctx)
     movement = SimpleNamespace(id="M3", start=SimpleNamespace(robots={"belle": SimpleNamespace(base=base)}))
-    selection = SimpleNamespace(movement=movement, action=SimpleNamespace(robot="belle"))
+    selection = SimpleNamespace(movement=movement, action=SimpleNamespace(id="A3", robot="belle"))
     panel._process_step = lambda _ctx: (selection, "belle", "Belle")
     panel._load_target(ctx, "Step")
     panel.update(ctx)
     assert planner.plan is None and panel.serial == "belle" and (panel._message, panel._message_color) == said
+
+
+@pytest.mark.parametrize("offsets", [{"A3": (69.0, -6.0, 0.0)}, {}])
+def test_loading_a_step_takes_its_base_offset(offsets):
+    """Load › Step sets the target to Rhino's base moved by the action's base offset, and says so; else Rhino's."""
+    panel = panel_for(Planner())
+    targets = []
+    panel._target = SimpleNamespace(pose=GOAL, set=lambda *pose: targets.append(pose))
+    process = SimpleNamespace(drive_target=lambda action_id, rhino: offset_drive(offsets, action_id, rhino))
+    ctx = SimpleNamespace(now=lambda: 0.0, log_warn=lambda _text: None, require=lambda _name: process, **WATCHES)
+    movement = SimpleNamespace(id="M3", start=SimpleNamespace(robots={"belle": SimpleNamespace(base=Pose())}))
+    selection = SimpleNamespace(movement=movement, action=SimpleNamespace(id="A3", robot="belle"))
+    panel._process_step = lambda _ctx: (selection, "belle", "Belle")
+    panel._load_target(ctx, "Step")
+    assert targets == [offset_target((0.0, 0.0, 0.0), offsets["A3"]) if offsets else (0.0, 0.0, 0.0)]
+    assert panel._message == ("target from M3 (Belle): its base offset (69 mm forward, 6 mm right, +0.0° from "
+                              "Rhino's)" if offsets else "target from M3 (Belle)")
 
 
 def test_each_robot_keeps_its_own_run_chip():

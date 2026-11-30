@@ -1,5 +1,7 @@
 """
-The assembly_run part of the Assembly tab: Mark done and Reopen, the run's settings, the run, and where the robots are.
+The assembly_run part of the Assembly tab: Mark done and Reopen, the run's settings, the run, and where robots are.
+
+Under the run buttons, Take settings copies another run's settings into this one.
 
 The actions are listed, with their marks, in the process panel; selecting one there makes it current here.
 
@@ -19,7 +21,7 @@ from ...shared.assembly_tab.layout import (MARK_BAND, MARK_ICON, REOPEN_ICON, RU
 from ...ui.css import group_tooltips_css, side_by_side_css
 from ...ui.second_press import again_label, show_waiting, waiting_group_css
 from ...ui.style import BUSY, FAIL, NONE, OK, SECTION_CTRL, block, chip, chip_line, hover, section, values
-from .writes import AGAIN_MARK, AGAIN_NEW_RUN
+from .writes import AGAIN_MARK, AGAIN_NEW_RUN, AGAIN_TAKE
 
 if TYPE_CHECKING:
     from ...shared.assembly_run_contract import RunView
@@ -30,6 +32,8 @@ CONTINUE_NEWEST, CONTINUE_MATCH, NEW_RUN = "Continue newest", "Continue match", 
 NEW_RUN_AGAIN = again_label(NEW_RUN)
 #: Mark done's own colour, shown again once it stops waiting for its second press.
 MARK_COLOR = "yellow"
+#: The Settings from list without another run, and Take settings' label.
+NO_SOURCE, TAKE_SETTINGS = "—", "Take settings"
 
 
 class PanelStatus(NamedTuple):
@@ -44,6 +48,7 @@ class PanelStatus(NamedTuple):
         settings_refused: How many settings requests were refused; a change puts the widgets back.
         spiral_fits: Whether the current action tightens a joint screw: only then is the Spiral box live.
         servo_fits: Whether the current action inserts a ground bar: only then is the Servo by bar box live.
+        sources: The runs Take settings offers (`AssemblyRunPlugin.source_labels`).
     """
 
     run: str
@@ -54,6 +59,7 @@ class PanelStatus(NamedTuple):
     settings_refused: int
     spiral_fits: bool
     servo_fits: bool
+    sources: tuple[str, ...] = ()
 
 
 class RunPanel:
@@ -145,6 +151,13 @@ class RunPanel:
                     "Write on in an older run made on these very files",
                     "Start a new run, every action pending: press again to confirm. Old runs are kept")
             gui.add_html(f"<style>{group_tooltips_css(self._run._impl.uuid, tips)}</style>")
+            self._source = gui.add_dropdown("Settings from", options=[NO_SOURCE], initial_value=NO_SOURCE,
+                                            hint="Another run of this process, newest first: sim or real, and how "
+                                                 "many actions changed since it was made")
+            self._take = gui.add_button(TAKE_SETTINGS,
+                                        hint="Take every setting the run above holds into this run, a simulation's "
+                                             "into a real run above all: offsets included, but none of an action "
+                                             "changed since, and no placement once an action is done. Press twice")
             self._robots = gui.add_html("")
             # * Only a <style>: New run amber while it waits for its second press.
             self._waiting_css = gui.add_html("")
@@ -152,6 +165,8 @@ class RunPanel:
         self._mark.on_click(ctx.defer("mark done", plugin.request_mark_done))
         reopen.on_click(ctx.defer("reopen", plugin.request_reopen))
         self._run.on_click(ctx.defer_value("run button", lambda label: self._on_run(plugin, label)))
+        self._take.on_click(ctx.defer("take settings", lambda: plugin.request_take_settings(
+            str(self._source.value).split(" · ")[0])))
         # The turns go as a number: the plugin refuses one that is not whole, then makes it an int.
         settings = ((self._split, "insert_split_mm", float), (self._spiral, "spiral", bool),
                     (self._spiral_seconds, "spiral_seconds", float),
@@ -215,6 +230,14 @@ class RunPanel:
         new_run = status.again == AGAIN_NEW_RUN
         self._run.options = (CONTINUE_NEWEST, CONTINUE_MATCH, NEW_RUN_AGAIN if new_run else NEW_RUN)
         css = f"<style>{waiting_group_css(self._run, 2)}</style>" if new_run else ""
+        options = status.sources or (NO_SOURCE,)
+        if tuple(self._source.options) != options:
+            # * The value first stays where it was when that run is still listed.
+            kept = self._source.value if self._source.value in options else options[0]
+            self._source.options = options
+            self._source.value = kept
+        chosen = str(self._source.value).split(" · ")[0]
+        show_waiting(self._take, status.again == f"{AGAIN_TAKE} {chosen}", TAKE_SETTINGS, None)
         if self._waiting_css.content != css:
             self._waiting_css.content = css
         shown = (view.settings, status.settings_refused, status.spiral_fits, status.servo_fits)

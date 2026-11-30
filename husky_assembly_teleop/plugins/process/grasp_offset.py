@@ -21,22 +21,11 @@ from scaffolding_assembly_core.geometry import Pose, compose, invert
 from scaffolding_assembly_core.process import Process
 from scaffolding_assembly_core.process.types import Action, Holder, LineSpec, Movement, RobotTarget, State, Target
 
+from ...shared.assembly_planning.steps import hold_of  # noqa: F401  (the process plugin imports it here)
 from ...shared.bars.pose import bar_slide_roll
 
 #: Action -> (slide mm, roll degrees), by its `bar_holding` action's id.
 GraspOffsets = Mapping[str, tuple[float, float]]
-
-
-def hold_of(process: Process, action_id: str) -> str | None:
-    """The `bar_holding` action a hold's action belongs to: itself, or the one its release ends; None for others."""
-    action = process.actions.get(action_id)
-    if action is None or action.type not in ("bar_holding", "bar_holding_release"):
-        return None
-    if action.type == "bar_holding":
-        return action_id
-    before = process.schedule[:process.schedule.index(action_id)]
-    return next((each for each in reversed(before) if process.actions[each].type == "bar_holding"
-                 and (process.actions[each].robot, process.actions[each].bar) == (action.robot, action.bar)), None)
 
 
 def grasp_move(process: Process, hold_id: str, slide_mm: float, roll_deg: float) -> tuple[str, Pose] | None:

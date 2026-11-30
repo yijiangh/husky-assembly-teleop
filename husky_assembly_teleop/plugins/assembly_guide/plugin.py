@@ -1,7 +1,8 @@
 """
 The assembly guide: the process part by part, Prepare → Check → Go, each part run by the layer below it.
 
-- Drives go through `base_planner` (the robot's follower drives); every arm move, servo, insert, retreat, gripper
+- Drives go through `base_planner` (the robot's follower drives), to Rhino's base moved by the action's base
+  offset (`drive_base`; Save base keeps one, the run keeps it); every arm move, servo, insert, retreat, gripper
   step and step by hand through `movement_exec`, planned by `motion_planner`; Mark done through `assembly_run`.
 - Before each action of a robot, every other robot holding no bar parks (Settings › Park idle robots, on): its arms
   stow on `arm_planner`, then it drives to its parked pose on `base_planner` (`parts.park_parts`). Parks are optional:
@@ -136,6 +137,7 @@ STILL_WAIT = 20.0
 GOD_PAUSE = 0.3
 #: Back, Next and Redo from here: Back and Next as narrow arrows (`step_buttons_css`).
 REDO = "Redo from here"
+SAVE_BASE = "Save base"
 NAV_STYLE = f"<style>{step_buttons_css(44)}</style>"
 #: The parts the process panel draws at their movement's target (where the arms go); every other at its start.
 SHOWN_AT_TARGET = frozenset((MOVE, SERVO, INSERT, RETREAT))
@@ -287,6 +289,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         #: What the preview shows: ("base", serial) or ("joints", serial, joint names, base pose).
         self._previewing: tuple | None = None
         self._done_press, self._redo_press, self._auto_press = SecondPress(), SecondPress(), SecondPress()
+        # Save base's second press, and what the last save said and when (ROS time).
+        self._save_press, self._saved_said = SecondPress(), ("", 0.0)
         self._order_press, self._again_press = SecondPress(), SecondPress()
         #: The part Prepare twice does again, and the Mark done that marks with its robot not live.
         self._forced: GuidePart | None = None
@@ -323,6 +327,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                             hint="Make the part shown, done, and every later part to do again: the run "
                                                  "reopens their actions, the executor forgets what it finished. "
                                                  "Nothing moves. Press twice")
+                self._save = gui.add_button(SAVE_BASE, icon=viser.Icon.DEVICE_FLOPPY,
+                                            hint="Keep where the shown action's robot stands now as the "
+                                                 "action's base offset from Rhino's: drives to its start go there "
+                                                 "in this run, and in runs that take its settings. Press twice")
             # * The shown part's chips, a line each: what it needs, how it stands now, its result; then what runs.
             self._chips = gui.add_html("")
             self._guide_line = gui.add_html("")
@@ -414,6 +422,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._back.on_click(ctx.defer("back", lambda: self.look(ctx, -1)))
         self._next.on_click(ctx.defer("next", lambda: self.look(ctx, 1)))
         self._redo.on_click(ctx.defer("redo", lambda: self.redo(ctx)))
+        self._save.on_click(ctx.defer("save base", lambda: self.save_base(ctx)))
         self._prepare.on_click(ctx.defer("prepare", lambda: self.prepare(ctx)))
         self._go.on_click(ctx.defer("go", lambda: self.press_go(ctx)))
         self._done_button.on_click(ctx.defer("done", lambda: self.done(ctx)))
@@ -585,7 +594,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if robot is None or not is_live(robot, ctx.now()):
             return False
         if part.kind == DRIVE:
-            return base_arrived(ctx.kinematics.base_pose(serial), part.base)
+            return base_arrived(ctx.kinematics.base_pose(serial), self.drive_base(part))
         if part.kind == PARK:
             return self.stowed(ctx, part, tolerance) and base_arrived(ctx.kinematics.base_pose(serial), part.base)
         if part.kind == MOVE:
@@ -1169,6 +1178,46 @@ class AssemblyGuidePlugin(HuskyPlugin):
         robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
         return serial is None or robot is not None and is_live(robot, ctx.now())
 
+    @property
+    def process(self) -> ProcessContract:
+        """The process plugin, for the kinds."""
+        return self._process(self._ctx)
+
+    def drive_base(self, part: GuidePart) -> tuple[float, float, float]:
+        """Where a drive part goes: Rhino's base (`part.base`) moved by its action's base offset, if it has one.
+
+        ! Use this, never `part.base`, for a DRIVE part; a PARK part's base is its parked pose, and the drive to a
+          loading station goes to the station.
+        """
+        if part.kind != DRIVE or self._at_station(part):
+            return part.base
+        return self.process.drive_target(part.action, part.base)[0]
+
+    def _at_station(self, part: GuidePart) -> bool:
+        """Whether a part is the drive to its robot's loading station: the carried action's drive without the bar."""
+        return part.kind == DRIVE and part.action in self._carrying and not part.carrying
+
+    def save_base(self, ctx: PluginContext) -> None:
+        """Save base: on a second press, keep where the shown action's robot stands as the action's base offset."""
+        part = self.part
+        serial = self.serials.get(part.action) if part is not None and part.kind != PARK else None
+        why = ("no process: Load one in the Assembly tab" if part is None else
+               "a park part: show a part of the action whose base to save" if part.kind == PARK else
+               "the drive to the loading station: save the base at the drive with the bar" if self._at_station(part)
+               else
+               f"{part.action} has no robot of its own" if serial is None else
+               f"{self.owner.label} is running: wait, or Cancel" if self.owner is not None and
+               not self.procedure.waiting else "")
+        if why:
+            self._refuse(ctx, SAVE_BASE, why)
+            return
+        if not self._save_press.press(ctx.now(), part.action):
+            return
+        said, record = self._process(ctx).request_save_base(part.action, serial)
+        self._saved_said = (said, ctx.now())
+        self._run(ctx).request_record("save_base", action=part.action, movement=part.movement,
+                                      data={**record, "said": said, "from": "guide"})
+
     def redo(self, ctx: PluginContext) -> None:
         """Make the part shown, done, and every later part to do again, on a second press; nothing moves.
 
@@ -1327,7 +1376,15 @@ class AssemblyGuidePlugin(HuskyPlugin):
         # * Go too waits inside: a plan made for a scene that changed before Go is refused, not driven.
         async with showing(ctx, self._process(ctx), part.action, part.movement):
             self.procedure.doing = "planning the drive"
-            plan = await planner.request_plan(BasePlanRequest(serial, part.base, arms_still=part.carrying))
+            # ! A park goes to its own pose, never to the base saved for the action it makes room for; the drive to a
+            #   loading station to the station, never moved by the action's base offset.
+            goal, which = ((part.base, "the loading station") if self._at_station(part) else
+                           self._process(ctx).drive_target(part.action, part.base) if part.kind == DRIVE else
+                           (part.base, "its parked pose"))
+            ctx.log_info(f"guide: {part.label}: to {which} x {goal[0]:+.3f} y {goal[1]:+.3f} "
+                         f"yaw {math.degrees(goal[2]):+.1f}°")
+            self._record(ctx, "drive target", part, target=which, base=list(goal))
+            plan = await planner.request_plan(BasePlanRequest(serial, goal, arms_still=part.carrying))
             if plan.state != "ready":
                 raise RuntimeError(plan.message if plan.message.startswith("no ") else f"no path: {plan.message}")
             self._previewing = ("base", serial)
@@ -1337,6 +1394,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                                       f"the path is clear of people and of what the scene does not "
                                                       f"know; e-stop in hand, then Go.", "drive", [robot_id(serial)],
                                       waits=real or plan.warning and self.mode != GOD)
+            if self.drive_base(part) != goal:
+                raise RuntimeError("the base target (a base offset kept or reset) changed while the drive waited for "
+                                   "Go: Prepare again")
         sent_here = await self._commit(ctx, planner, plan, unknown, serial, "the drive")
         if not sent_here and not self.at_end(ctx, part):
             # * The panel's drive of this plan ended elsewhere (stopped, or replanned there): plan again from here.
@@ -1354,8 +1414,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if problem := self._not_live(ctx, serial):
             return f"the drive ended, but {self._who(serial)} is not live: {problem}"
         x, y, yaw = floor_pose(ctx.kinematics.base_pose(serial))
-        turn = math.degrees((yaw - part.base[2] + math.pi) % (2 * math.pi) - math.pi)
-        return (f"the drive ended {100 * math.hypot(x - part.base[0], y - part.base[1]):.0f} cm and {abs(turn):.1f}° "
+        goal = self.drive_base(part)
+        turn = math.degrees((yaw - goal[2] + math.pi) % (2 * math.pi) - math.pi)
+        return (f"the drive ended {100 * math.hypot(x - goal[0], y - goal[1]):.0f} cm and {abs(turn):.1f}° "
                 f"from its goal")
 
     def _not_live(self, ctx: PluginContext, serial: str) -> str:
@@ -2153,6 +2214,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         redoing = self._redo_press.waiting(now) == str(self.index)
         set_changed(self._redo, disabled=part is None, label=again_label(REDO) if redoing else REDO,
                     color=rgb(BUSY if redoing else ACTION))
+        saving = part is not None and self._save_press.waiting(now) == part.action
+        set_changed(self._save, disabled=part is None, label=again_label(SAVE_BASE) if saving else SAVE_BASE,
+                    color=rgb(BUSY if saving else ACTION))
         finished = part is not None and self.is_done(ctx, part, self.index)
         manual = part is not None and self.kinds[part.kind].manual
         preparing = self._again_press.waiting(now) in (str(self.index), f"empty {self.index}")
@@ -2304,6 +2368,14 @@ class AssemblyGuidePlugin(HuskyPlugin):
             what = "waits for Go" if procedure.prompt else "runs"
             html += note(escape(f"{self._name(owner)} {what}: Back or Next to it to answer; Cancel stops it here."),
                          CURRENT)
+        said, said_at = self._saved_said
+        if self._save_press.waiting(now) == part.action:
+            serial = self.serials.get(part.action, "")
+            html += warning(escape(f"Press {SAVE_BASE} again within {SECOND_PRESS_SECONDS:g} s: "
+                                   f"where {self._who(serial)} stands becomes {part.action}'s base offset from "
+                                   f"Rhino's, kept by the run: drives to its start go there."))
+        elif said and now - said_at < REFUSAL_KEPT:
+            html += warning(escape(said)) if said.startswith("not saved") else note(escape(said), OK)
         if self._redo_press.waiting(now) == str(self.index):
             html += warning(escape(f"Press {REDO} again within {SECOND_PRESS_SECONDS:g} s: {part.label} and every "
                                    f"later part are to do again; their actions are reopened. Nothing moves."))

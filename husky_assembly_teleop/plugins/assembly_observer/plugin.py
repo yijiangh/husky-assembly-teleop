@@ -46,7 +46,7 @@ import viser
 from rclpy.logging import LoggingSeverity
 from rosidl_runtime_py.convert import message_to_ordereddict
 
-from ...drive import drive_folder, environment, folder_name
+from ...drive import drive_folder, environment, folder_name, simulating
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.recordings.runs import load_description, run_folder, write_description
@@ -543,12 +543,6 @@ class AssemblyObserverPlugin(HuskyPlugin):
 def _bar_bodies(ctx: PluginContext) -> tuple[str, ...]:
     """The mocap_bars plugin's scene bodies (BAR_BODY + "B20"), sorted; none while it is not loaded."""
     return tuple(sorted(body_id for body_id in ctx.scene.snapshot.bodies if body_id.startswith(BAR_BODY)))
-
-
-def simulating(robots: dict, relay) -> bool:
-    """Whether a base or arm is simulated (`simulated_parts.py`) or the relay reads a simulation (`sim:=true`) now."""
-    return any(robot.base.simulation is not None or any(arm.simulation is not None for arm in robot.arms.values())
-               for robot in robots.values()) or bool(relay is not None and relay.state.simulated)
 
 
 # --- --- --- --- --- FILES (writer thread) --- --- --- --- ---

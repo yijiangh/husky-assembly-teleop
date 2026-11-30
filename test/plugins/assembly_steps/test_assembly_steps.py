@@ -222,6 +222,23 @@ def test_zero_force_is_live_on_the_step_placing_the_bar_and_asks_first_then_has_
     assert zero.disabled
 
 
+def test_save_base_asks_first_then_has_the_process_plugin_save_the_steps_robot():
+    """Save base: the first press asks; the second saves the step's robot for its action, recorded in the run."""
+    lab = Steps(("B20_J", 3))
+    saves = []
+    lab.process.request_save_base = lambda *asked: saves.append(asked) or (f"kept {asked[1]}'s base for {asked[0]}",
+                                                                           {"action": asked[0]})
+    button = lab.plugin._panel._save
+    lab.plugin.save_base(lab.ctx)
+    lab.update()
+    assert saves == [] and button.label == "Save base?" and "Press again" in lab.html()
+    lab.ctx.t += 0.5
+    lab.plugin.save_base(lab.ctx)
+    lab.update()
+    assert saves == [("B20_J", "a200-0806")]
+    assert "base for B20_J" in lab.html() and button.label == "Save base"
+
+
 def test_live_ik_says_which_start_it_solves():
     """The transfer's goal is the insert start, the approach's the linear move's start; other moves have none."""
     labels = {current: Steps(current).ctx.gui.of_kind("button")[0].label
