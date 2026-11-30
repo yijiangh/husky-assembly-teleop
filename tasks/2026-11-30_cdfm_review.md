@@ -11,13 +11,17 @@ Status (2026-11-30): merged, reviewed; the three must-fix items fixed (5a8e1839,
 - `d116954f` merges `origin/yh/cdfm-planner` `2b019b8c` (23 Nov): the held carry in the guide, the CDFM planner
   choice (`prm` by default), the insertion demo. tamp 2306271 -> 6cce02b; the core stays at core-port's a9fb0f2.
 - `3a2a83a1`: a CDFM lattice test takes core-port's wording of a path refused as followed.
+- tamp 6cce02b -> 4373351 (`hs/search-check` in `~/Code/ros2_ws_next/worktrees/tamp-search-check`, not pushed):
+  the roadmap's full and robot-side checks are the core's `SearchCheck`, 0.55 vs 9.6 ms per check. B21 (261008) built
+  again with the same settings: the same nodes and edge verdicts, 9.6 s instead of 48 s; the stored 261117 builds
+  (96 s median, 61 min for all 34) should drop about 9x. Push tamp before this branch, and the tamp owner should agree.
 
 ## How to test in the worktree
 
 - `data/husky_urdf` is filled with `git archive` from the main tree's submodule (same commit): the tests need the URDFs.
-- The venv's tamp is the main tree's, at core-port's pin. The worktree's tests put tamp 6cce02b first on the path:
-  `PYTHONPATH=$PWD:<tamp 6cce02b checkout>:$PYTHONPATH python3 -m pytest ...` (a `git archive` of 6cce02b in the
-  session scratchpad; make a new one if it is gone).
+- The venv's tamp is the main tree's, at core-port's pin. The worktree's tests put the pinned tamp first on the path:
+  `PYTHONPATH=$PWD:~/Code/ros2_ws_next/worktrees/tamp-search-check:$PYTHONPATH python3 -m pytest ...`; 30 Nov with
+  4373351: default set 2966 passed, the slow roadmap and carry tests 97 passed.
 - 30 Nov: default set 2936 passed; `-m ""` 3155 passed, then the one failure above fixed.
 
 ## Merge decisions
