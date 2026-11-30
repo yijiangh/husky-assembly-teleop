@@ -176,7 +176,8 @@ class Chain(RobotLab):
         """As the lab's, then the bar's markers into the servo's tracked object."""
         super().tick(t)
         if self.stream is not None:
-            self.ctx.world.mocap_relay = SimpleNamespace(state=SimpleNamespace(marker_cloud=self.stream(t)))
+            self.ctx.world.mocap_relay = SimpleNamespace(
+                state=SimpleNamespace(marker_cloud=self.stream(t), simulated=False))
 
     def shift(self, delta: tuple) -> None:
         """Measure Cindy's base `delta` metres off."""
