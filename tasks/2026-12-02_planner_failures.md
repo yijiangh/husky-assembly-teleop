@@ -12,7 +12,7 @@ From the rebuild of 2026-11-30 (logs in the session scratchpad, `rebuild_261120/
 | B37 | 10 | 128 | 4 arrive free, 0 free all the way | no route (62 mm) |
 | B43 | 8 | 120 | 34 arrive free, 0 free all the way | no route (62 mm) |
 | B41 | 8 | 157 | 28 arrive, 4 free all the way, 0 starts added | no route (60 mm) |
-| B53 | 4 | 137 | 114 arrive, 54 free all the way, 0 starts added | no route (61 mm) |
+| B53 | 4 | 137 | 114 arrive, 54 free all the way, 0 starts added | no route (62 mm) |
 | B55 | 13 | 96 | 82 arrive, 8 free all the way | no route (62 mm) |
 | B56 | 1 | 80 | 22 arrive, 6 free all the way, 0 starts added | no route (62 mm) |
 | B57 | - | - | - | the goal cannot be held |
@@ -20,7 +20,7 @@ From the rebuild of 2026-11-30 (logs in the session scratchpad, `rebuild_261120/
 - B37, B43: the goal sits in clutter; no straight walk of the bar leaves it. A roadmap of 3,000 nodes still finds no
   route for B37 (60 mm). The BiRRT with a derived start fails too: from the home anchors it tracks straight and
   breaks continuity (3,664 of 3,684 steps); it ends with a "partial start" 36 mm from the goal, not a carry.
-- B41, B53, B55, B56: free walk-ins exist, but their loading postures are refused by the drive in: the base finds no
+- B41, B53, B56: free walk-ins exist, but their loading postures are refused by the drive in: the base finds no
   path from the station within 4 s (moves hit bars/B45 and belle for B53).
 - B57: no posture holds the bar at its goal in this scene.
 
@@ -51,7 +51,8 @@ From the rebuild of 2026-11-30 (logs in the session scratchpad, `rebuild_261120/
   reached in 8 rounds; B43 gets 0 waypoints at all: no slide in any of the 38 directions leaves its goal free. Its
   goal is enclosed nearly all round; that looks like the design and its neighbours, not the search.
 - M5 stops here (time-boxed). Next, if these goals matter: name the colliding pairs along the blocked slides (which
-  bars hem the goal in) and take them to the designers; a planner cannot carry a bar out of a closed pocket.
+  bars hem the goal in) and take them to the designers; only straight slides and turns were tried, so the pocket
+  looks closed, it is not shown to be.
 
 ## M6 Rows close enough to keep the grasp (done, tamp cb49da0)
 
@@ -65,9 +66,9 @@ inner steps were not bounded). Not yet: `round_process_carry.py` (offline roundi
 
 Corner rounding is now the slowest part of a carry (B35: 26-42 s of 51-64 s): every re-solve checks each row with
 compas_fab (~10 ms). With the core's SearchCheck there (`api._fast_collision_fn`, patch in the session scratchpad
-`goal_exp/fast_post_check.patch`) B35 plans in 20-23 s instead of 51 s (rounding 1.6-3.5 s), but the rounding
-comes out worse and not the same twice on the same route (1 corner at 15 mm, 4 corners at 1.9 mm; compas_fab: 7
-corners at 60 mm), although both checks agree on all 222 rows of the finished carry. Suspect state handling inside
+`goal_exp/fast_post_check.patch`) B35 plans in 20-23 s (the planner's own time; 49 s in M7) with rounding 1.6-3.5 s,
+but the rounding comes out worse and not the same twice on the same route (1 corner at 15 mm, 4 corners at 1.9 mm;
+compas_fab: 7 corners at 60 mm), although both checks agree on all 222 rows of the finished carry. Suspect state handling inside
 the re-solve loop (IK's PyBullet FK gate, WorldSaver) versus SearchCheck's placed world. Not committed.
 
 ## M7 Every carry of 261120_ planned again (2026-12-02)
@@ -76,7 +77,7 @@ tamp cb49da0 (fast collision checks, warm-started IK, densify), the live roundin
 poses moved aside), roadmaps of 1,000 nodes (B37: 3,000), 8 workers, nice 10, beside a fake-lab monitor. "Before"
 is the rebuild of 2026-11-30 (tamp 4373351, roadmaps then built too). "Timed" is `retime` of the carry at full speed.
 
-| Bar | Carry | Planned in | Before | Rows | Timed | Rests | Largest step | Grasp between rows |
+| Bar | Carry | Planned in | Before | Rows | Timed | Rests | Largest step | Grasp, position at step middles |
 |---|---|---|---|---|---|---|---|---|
 | B20 | yes | 37 s | 59 s | 122 | 7.3 s | 0 | 1.47° | 0.064 mm |
 | B21 | yes | 39 s | 47 s | 220 | 12.8 s | 0 | 1.51° | 0.023 mm |
@@ -115,14 +116,22 @@ is the rebuild of 2026-11-30 (tamp 4373351, roadmaps then built too). "Timed" is
 
 26 of 34 bars have a carry; planning 34.8 min in all; carries timed 177 s in all
 
-- 34.8 min for all carries (55 min before for the same carries). Every carry runs without a rest; every joint step
+- 34.8 min for all carries (55 min before, carry rows only; the roadmaps are the same files, B37's now 3,000 nodes).
+  Other 8-worker planner runs overlapped B172-B38 for 5 min. The slow bars are mostly the drive-in check (4 s
+  searches, unchanged: B38 131 of 162 s); the gains are in the walk-in and the search; densify and rounding made
+  B48 and B52 slower in post-processing (21 -> 45 s, 20 -> 36 s). Every carry runs without a rest; every joint step
   is at most ~1.5° but one (B35 3.87°: its split was refused, the step kept), the grasp between rows at most 0.095 mm.
-- B54 lost its carry (no route, best 61.8 mm); it had one before. Not the warm start being worse: the runs are the
-  same until waypoint round 3 (30 vs 31 waypoints, the warm IK's last digits); the old run then found a route of
-  58.6 mm, just inside the last tolerance (60 mm), the new one 61.8 mm, just outside. Widening the last tolerances
-  to 90 mm does not help (best then 90.9 mm: wider routes fail tracking); putting 45-75 mm in the first tolerance
-  list finds a 10 mm route (143 s). B54 is on a knife edge of the search order: the lazy search's fixed tolerance
-  ladder makes it brittle. A sound fix is a search that is not path-dependent this way, not tuning; open.
+- B54 lost its carry: tamp cb49da0 fails it every time (best left 61.8 mm), 4373351 finds it every time (a route
+  whose worst edge needs 58.6 mm). ("Best left" after the last tolerance fails is always a little over it, for every
+  failed bar, so 61.8 vs 58.6 says nothing by itself.) Checked: the old route's 12 edges track with the warm IK
+  exactly as with the full branch solve, as 4373351 did (joints within 3e-10 rad), and its 197 rows are free in the new full check, the new
+  scene-only check (e8b2cd5's gripper-against-standing-tool pairs) and compas_fab; so neither the warm start nor
+  e8b2cd5 refuses it. The new search never builds its waypoint nodes: the two runs part in waypoint round 3 (30 vs
+  31 waypoints), where differences this small likely tip a threshold, and explore different edges from then on (23
+  tracking refusals against 5). The search's path dependence (tolerance ladder, fallback rounds in between) is the
+  weak spot; open. (The run that put 45-75 mm in the first tolerance list and found a route was overwritten by a
+  later run's log; only its result file is left.) B54's old carry (4373351, 64 steps over 1.5°) was moved out of the
+  fake lab's mock Drive, so a monitor there finds none.
 
 ## Open
 
