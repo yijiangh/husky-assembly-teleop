@@ -39,6 +39,19 @@ From the rebuild of 2026-11-30 (logs in the session scratchpad, `rebuild_261120/
 - BiRRT from fixed loading postures for B37 (the roadmap's start anchors nearest a goal posture): 12 of 14 collide
   in the scene, 1 meets a goal posture in collision, the 2 free ones run out of 60 s. A bar-space tree from a
   loading posture is no quick fix for a cluttered goal either.
+- A goal round in the online search (draws around the goal postures, free in the scene, 800 draws, 15° spread,
+  before the tube rounds; patch kept in the session scratchpad `goal_exp/goal_round.patch`, not committed): B37 gets
+  166 new nodes, B43 only 65 of 800 draws free and 43 edges; both still have no route (60 mm). Their goals sit in
+  pockets the bar leaves one particular way, which joint-space sampling around the goal does not find.
+- B57: both arms reach the goal (8 branches each), but all 64 postures collide in the scene, and so do the authored
+  goal joints (`goal_in_collision`); which bodies is not reported yet. Likely a design question (or a contact
+  allowance), not the search.
+- The waypoint rounds (`walk_in.via_targets`: 26 world-axis slides of 30 cm and 6 turns from the goal) extended
+  with slides along the bar's own axes at 10 and 30 cm (scratch only, not committed): B37 still 0 loading poses
+  reached in 8 rounds; B43 gets 0 waypoints at all: no slide in any of the 38 directions leaves its goal free. Its
+  goal is enclosed nearly all round; that looks like the design and its neighbours, not the search.
+- M5 stops here (time-boxed). Next, if these goals matter: name the colliding pairs along the blocked slides (which
+  bars hem the goal in) and take them to the designers; a planner cannot carry a bar out of a closed pocket.
 
 ## M6 Rows close enough to keep the grasp (done, tamp cb49da0)
 
@@ -47,6 +60,69 @@ From the rebuild of 2026-11-30 (logs in the session scratchpad, `rebuild_261120/
 check); a split is kept only if each of its steps is smaller than the one it replaces. B35's carry: largest step
 6.83° -> 1.68°, grasp at step middles 0.178 -> 0.078 mm, 3 s of IK. Reviewed GOOD in round 2 (round 1: the split's
 inner steps were not bounded). Not yet: `round_process_carry.py` (offline rounding of saved carries) does not densify.
+
+## M8 Faster post-processing (shelved)
+
+Corner rounding is now the slowest part of a carry (B35: 26-42 s of 51-64 s): every re-solve checks each row with
+compas_fab (~10 ms). With the core's SearchCheck there (`api._fast_collision_fn`, patch in the session scratchpad
+`goal_exp/fast_post_check.patch`) B35 plans in 20-23 s instead of 51 s (rounding 1.6-3.5 s), but the rounding
+comes out worse and not the same twice on the same route (1 corner at 15 mm, 4 corners at 1.9 mm; compas_fab: 7
+corners at 60 mm), although both checks agree on all 222 rows of the finished carry. Suspect state handling inside
+the re-solve loop (IK's PyBullet FK gate, WorldSaver) versus SearchCheck's placed world. Not committed.
+
+## M7 Every carry of 261120_ planned again (2026-12-02)
+
+tamp cb49da0 (fast collision checks, warm-started IK, densify), the live rounding, cold (each bar's saved loading
+poses moved aside), roadmaps of 1,000 nodes (B37: 3,000), 8 workers, nice 10, beside a fake-lab monitor. "Before"
+is the rebuild of 2026-11-30 (tamp 4373351, roadmaps then built too). "Timed" is `retime` of the carry at full speed.
+
+| Bar | Carry | Planned in | Before | Rows | Timed | Rests | Largest step | Grasp between rows |
+|---|---|---|---|---|---|---|---|---|
+| B20 | yes | 37 s | 59 s | 122 | 7.3 s | 0 | 1.47° | 0.064 mm |
+| B21 | yes | 39 s | 47 s | 220 | 12.8 s | 0 | 1.51° | 0.023 mm |
+| B22 | yes | 35 s | 62 s | 106 | 6.7 s | 0 | 1.48° | 0.047 mm |
+| B34 | yes | 30 s | 41 s | 156 | 6.2 s | 0 | 1.11° | 0.023 mm |
+| B35 | yes | 51 s | 319 s | 222 | 12.8 s | 0 | 3.87° | 0.055 mm |
+| B36 | yes | 43 s | 66 s | 235 | 9.7 s | 0 | 1.50° | 0.048 mm |
+| B37 | none | 90 s | 79 s (none) | | | | | |
+| B172 | yes | 26 s | 30 s | 72 | 3.8 s | 0 | 1.50° | 0.048 mm |
+| B25 | yes | 27 s | 34 s | 105 | 4.8 s | 0 | 1.49° | 0.023 mm |
+| B169 | yes | 39 s | 63 s | 205 | 9.4 s | 0 | 1.49° | 0.037 mm |
+| B26 | yes | 49 s | 58 s | 120 | 6.3 s | 0 | 1.49° | 0.048 mm |
+| B165 | yes | 27 s | 33 s | 78 | 4.4 s | 0 | 1.49° | 0.035 mm |
+| B39 | yes | 24 s | 32 s | 62 | 3.5 s | 0 | 1.50° | 0.041 mm |
+| B40 | yes | 28 s | 32 s | 85 | 4.0 s | 0 | 1.52° | 0.062 mm |
+| B38 | yes | 180 s | 238 s | 72 | 5.0 s | 0 | 1.48° | 0.079 mm |
+| B41 | none | 175 s | 266 s (none) | | | | | |
+| B42 | yes | 89 s | 109 s | 157 | 8.7 s | 0 | 1.49° | 0.067 mm |
+| B43 | none | 46 s | 106 s (none) | | | | | |
+| B44 | yes | 95 s | 220 s | 221 | 11.0 s | 0 | 1.49° | 0.095 mm |
+| B45 | yes | 27 s | 47 s | 70 | 3.9 s | 0 | 1.42° | 0.015 mm |
+| B46 | yes | 41 s | 46 s | 173 | 8.2 s | 0 | 1.49° | 0.037 mm |
+| B47 | yes | 38 s | 46 s | 214 | 11.4 s | 0 | 1.49° | 0.069 mm |
+| B48 | yes | 60 s | 47 s | 141 | 7.0 s | 0 | 1.50° | 0.033 mm |
+| B49 | yes | 29 s | 38 s | 91 | 5.1 s | 0 | 1.47° | 0.030 mm |
+| B173 | yes | 30 s | 39 s | 86 | 4.5 s | 0 | 1.46° | 0.055 mm |
+| B50 | yes | 36 s | 37 s | 193 | 9.3 s | 0 | 1.50° | 0.023 mm |
+| B52 | yes | 170 s | 257 s | 94 | 4.0 s | 0 | 1.49° | 0.044 mm |
+| B168 | yes | 28 s | 41 s | 60 | 3.2 s | 0 | 1.30° | 0.036 mm |
+| B53 | none | 178 s | 262 s (none) | | | | | |
+| B54 | none | 113 s | 207 s | | | | | |
+| B56 | none | 43 s | 58 s (none) | | | | | |
+| B55 | none | 115 s | 218 s (none) | | | | | |
+| B57 | none | 6 s | 8 s (none) | | | | | |
+| B59 | yes | 42 s | 59 s | 86 | 4.5 s | 0 | 1.48° | 0.041 mm |
+
+26 of 34 bars have a carry; planning 34.8 min in all; carries timed 177 s in all
+
+- 34.8 min for all carries (55 min before for the same carries). Every carry runs without a rest; every joint step
+  is at most ~1.5° but one (B35 3.87°: its split was refused, the step kept), the grasp between rows at most 0.095 mm.
+- B54 lost its carry (no route, best 61.8 mm); it had one before. Not the warm start being worse: the runs are the
+  same until waypoint round 3 (30 vs 31 waypoints, the warm IK's last digits); the old run then found a route of
+  58.6 mm, just inside the last tolerance (60 mm), the new one 61.8 mm, just outside. Widening the last tolerances
+  to 90 mm does not help (best then 90.9 mm: wider routes fail tracking); putting 45-75 mm in the first tolerance
+  list finds a 10 mm route (143 s). B54 is on a knife edge of the search order: the lazy search's fixed tolerance
+  ladder makes it brittle. A sound fix is a search that is not path-dependent this way, not tuning; open.
 
 ## Open
 
