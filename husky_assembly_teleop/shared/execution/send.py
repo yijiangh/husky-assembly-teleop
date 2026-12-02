@@ -162,8 +162,8 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
         joint_names: The path's columns.
         rows: The path (N x len(joint_names)), radians; the first row is where the arms are.
         traj_time: Seconds asked for; the arms' limits may need longer (`retime`).
-        constant_speed: Run the whole path at one speed over `traj_time` (`retime.constant_speed`), not on the
-            cosine profile: a retreat's screw-out keeps the screws' rate.
+        constant_speed: Run the whole path at one speed over `traj_time` (`retime.constant_speed`), not as fast as
+            the limits allow: a retreat's screw-out keeps the screws' rate.
 
     Returns:
         MotionCommand: The command.
