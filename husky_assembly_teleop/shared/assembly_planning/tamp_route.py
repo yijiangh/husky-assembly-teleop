@@ -48,8 +48,13 @@ from .single_arm import plan_linear
 if TYPE_CHECKING:
     from ...config import RobotConfig
 
+#: The found bar path's corners rounded in pose space, as the saved carries' are (tamp's 300 mm radius, 60 mm
+#: straightness), so the arms run through them instead of stopping at each. Most paths take one re-solve (5-15 s); one
+#: that needs more than `max_rounds` comes back unrounded.
+ROUND_CORNERS = {"max_rounds": 6}
 #: tamp's search with the bar held: the bar's step (m, rad), seconds per try; try k is seeded SEED_STEP * k.
-HELD = {"stage": 3, "position_res": 0.01, "rotation_res": 0.025, "max_time": 120.0, "derive_start": False}
+HELD = {"stage": 3, "position_res": 0.01, "rotation_res": 0.025, "max_time": 120.0, "derive_start": False,
+        "round_corners": ROUND_CORNERS}
 SEED_STEP = 9973
 #: The Drive's benchmark folder, whose `prm/` holds the roadmaps the "prm" planner follows (`Route.roadmap_dir`).
 PRM_BENCH = Path("data_experiment/cdfm_planner_benchmark")
@@ -253,6 +258,23 @@ def _roadmap_note(info: Mapping) -> str:
     return f"; route edges: {edges}" + (f"; the best route left breaks the holding by {gap:.0f} mm" if gap else "")
 
 
+def _round_note(info: Mapping) -> str:
+    """What the corner rounding did to a found path, for its note; "" when it did not run."""
+    profile = info.get("round_profile")
+    if not profile:
+        return ""
+    seconds = f"{profile.get('wall_s', 0.0):.0f} s"
+    if not profile.get("rounded"):
+        return f"; corners not rounded in {seconds} ({profile.get('reason')}): the arms stop at them"
+    # * The roadmap's last check of the finished path falls back to the unrounded path when the rounded one collides.
+    used = ((info.get("prm") or {}).get("dense_check") or {}).get("used")
+    if used not in (None, "rounded"):
+        return f"; the rounded corners collide, the path is the {used} one: the arms stop at its corners"
+    radii = profile.get("radii", [])
+    return (f"; {sum(radius > 0.0 for radius in radii)} of {len(radii)} corner(s) rounded in {profile['rounds']} "
+            f"re-solve(s), {seconds}")
+
+
 def _sync_again(route: Route) -> str:
     """Sync a route's mirror after an error left it anywhere; why it failed, or "" if it synced."""
     try:
@@ -397,7 +419,8 @@ class Route(RouteSearch):
             path, info = self.held_search(goal, SEED_STEP * attempt, targets, backend=self.search.cdfm_planner,
                                           carry=carry)
             if path is not None:
-                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s", tries)
+                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s{_round_note(info)}",
+                          tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")

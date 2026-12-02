@@ -62,6 +62,15 @@ Status (2026-11-30): merged, reviewed; the three must-fix items fixed (5a8e1839,
 - [ ] Defaults: `prm` as the run's CDFM planner; tamp's strict contacts on held transfers (B41, B43, B53, B55 may fail
       at the goal).
 - [x] pyinstrument: only tamp's benchmark CLI needs it (checked by the reviewer); no change.
+- [x] Live held transfers ran stop-and-go (B35: 24 stops in 28 s): the live plan was never rounded, only the saved
+      carry is. `tamp_route.HELD` now asks tamp for `round_corners` (its defaults, at most 6 re-solves; the
+      rebuild's carries took 1 in 23 of 27 bars, 5-15 s); the note says what it did. B35's rounded carry: 7 stops,
+      20.8 s.
+- [ ] `retime` stops at every bend over its limits (0.05° off the polyline, 90°/s²): slow down there instead, one
+      speed for all 12 joints along the path; check the curve that is sent, or measure the grasp error, instead of
+      the 0.05° corner limit (it was tuned on a free move; B35's grasp error is ~0.4 mm with or without stops).
+- [ ] tamp: a wrist passing through wrist_2 = 0 zig-zags wrist_1/wrist_3 (B35 rows 123-124); keep the split
+      continuous.
 - [ ] Review findings: below.
 - [ ] Merge the local core-port / hs/experiment-debug work in once pushed (saved bases vs the carry's planned base;
       "Drive closer first" vs the two drives with the bar), then `pytest -m ""`, then land.

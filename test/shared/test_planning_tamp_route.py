@@ -391,6 +391,21 @@ def _retreat_goals(purged, snapshot: Scene, distance: float) -> dict[str, Pose]:
             for part in spec.arms}
 
 
+def test_held_transfers_round_their_corners_and_say_how():
+    """Every held path's corners are rounded; the note says how many, or that the arms stop at them and why."""
+    assert tamp_route.HELD["round_corners"] is tamp_route.ROUND_CORNERS
+    rounded = {"rounded": True, "radii": [0.3, 0.0, 0.15], "n_corners": 3, "rounds": 2, "wall_s": 9.4}
+    assert tamp_route._round_note({}) == ""
+    assert tamp_route._round_note({"round_profile": rounded}) == "; 2 of 3 corner(s) rounded in 2 re-solve(s), 9 s"
+    assert tamp_route._round_note({"round_profile": rounded, "prm": {"dense_check": {"used": "rounded"}}}).startswith(
+        "; 2 of 3")
+    assert "collide, the path is the route one" in tamp_route._round_note(
+        {"round_profile": rounded, "prm": {"dense_check": {"used": "route"}}})
+    failed = {"rounded": False, "reason": "no valid rounding in 6 re-solves", "wall_s": 41.0}
+    assert tamp_route._round_note({"round_profile": failed}) == (
+        "; corners not rounded in 41 s (no valid rounding in 6 re-solves): the arms stop at them")
+
+
 def test_free_search_gives_tamp_its_three_settings():
     """The time, the iterations and the joint step go to tamp; the tries and the swept check are the route's own."""
     asked = FreeSearch(7.0, 9, 0.05, tries=2, swept_check=False).tamp()
