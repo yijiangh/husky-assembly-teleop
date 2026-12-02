@@ -133,6 +133,22 @@ is the rebuild of 2026-11-30 (tamp 4373351, roadmaps then built too). "Timed" is
   later run's log; only its result file is left.) B54's old carry (4373351, 64 steps over 1.5°) was moved out of the
   fake lab's mock Drive, so a monitor there finds none.
 
+## M9 A search without the tolerance ladder (experiment, not committed)
+
+Scratch copy of tamp cb49da0 (`scratchpad/soft/`): one search over every edge, cost = joint length + 0.01 rad/mm x
+drift score, still lazily tracked (an edge counts only if it tracks and is free). On 9 bars:
+
+| Bar | No ladder | M7 (ladder) |
+|---|---|---|
+| B54 | carry, 295 s (worst edge 109.5 mm, tracked) | none, 113 s |
+| B35 | carry, 136 s | carry, 51 s |
+| B44 | carry, 132 s | carry, 95 s |
+| B37, B41, B43, B53, B55, B56 | none (89-552 s) | none |
+
+It recovers B54, as expected (the old route is valid; the ladder's cut-offs and fallbacks lose it), but is 1.4-2.7x
+slower on bars that worked and rescues none of the cluttered or blocked ones. The weight would need tuning, or the
+ladder kept and only its order made robust. Not pursued further tonight.
+
 ## Open
 
 - The guide times routes on the monitor's loop (`assembly_guide/plugin.py` `timed_route`); with the new timing that
