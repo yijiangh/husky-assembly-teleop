@@ -1630,7 +1630,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * Another configuration than the process's: the operator checks the preview, and it moves slower.
             self.traj_time = fallback_time(self.traj_time, DEFAULT_TRAJ_TIME[part.routine])
             warnings += (fallback_warning(skip + 1, self.traj_time),)
-        # * The path's shape, not its 0.2 s samples: timed again, those would stop the arm at every sample on a curve.
+        # * The path's shape, as planned and checked, not one timing's 0.2 s samples of it.
         rows = plan.path.waypoints
         route = arm_path_route(action.robot, part.routine, names, rows, ARM_PLANNER, goal_joints=dict(zip(names, goal)),
                                warnings=warnings)

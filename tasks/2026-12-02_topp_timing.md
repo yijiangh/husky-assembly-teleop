@@ -45,6 +45,11 @@ Not in scope: tamp, the shape of held paths (live rounding is `ce9d74aa`), `cons
   maths, a duplicated formula. Now: `MotionCommand.acceleration` is recorded, grasp only for `transfer_held` and
   `insert`, the cubic checked against scipy. Over all 305 records of the mock Drive: 95 reported, 210 say why, 0
   crash. The 24 recorded motions of run 20261130_171015: 496 s and 25 rests as sent, 397 s and none timed now.
+- M3: B36_J ran live on the fake lab (8094): transfer 10.0 s asked and sent, 0 rests (16.0 s before), grasp within
+  0.08 mm; load, servo, insert, retreat, home all fine. Exec's retime blocked the loop 73 ms, so `_corner_cut` now
+  measures intervals in batches bounded by their running maxima, points CORNER_CUT/5 apart: B36 56 -> 39 ms, B35 46 ms,
+  B20_R_home 17 ms. Reviewed GOOD in round 2 (round 1: a batch could grow to gigabytes). Open: B35 and one more held
+  transfer live with this code; the guide's `timed_route` off the loop (see `2026-12-02_planner_failures.md`).
 
 ## Numbers
 

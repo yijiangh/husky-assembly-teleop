@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import tracemalloc
 from functools import lru_cache
 
 import numpy as np
@@ -305,6 +306,21 @@ def test_coarser_samples_keep_the_cubic_on_the_path_or_are_refused(spacing):
             continue
         _acceleration, _speed, points = executed(timed, points=101)
         assert max_norm_off(points, path) <= CORNER_CUT, seed
+
+
+def test_a_long_dense_run_after_a_slow_zigzag_keeps_the_checks_memory_small():
+    """A slow tight zigzag, then 5,000 rows 0.2 mrad apart: the corner check stays under 100 MB (bounded batches)."""
+    path = np.zeros((400, 12))
+    path[:, 0] = np.arange(400) * 1e-3
+    path[1::2, 1] = 1e-3
+    path = np.vstack([path, path[-1] + np.outer(np.arange(1, 5001) * 2e-4, np.r_[1.0, np.zeros(11)])])
+    tracemalloc.start()
+    try:
+        timed = retime(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 100e6 and np.array_equal(timed.positions[-1], path[-1])
 
 
 def test_the_hard_check_measures_the_cubic_not_only_the_samples():

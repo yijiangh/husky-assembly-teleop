@@ -50,8 +50,10 @@ ARC_GRID = 4
 #: The share of the acceleration limit each try times with, until the cubic keeps SPLIT_ACCELERATION and CORNER_CUT.
 SLOWER = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
 #: The cubic is measured at points at most this far apart, radians, and at least _CUT_POINTS per sample interval.
-_CUT_STEP = CORNER_CUT / 10.0
+_CUT_STEP = CORNER_CUT / 5.0
 _CUT_POINTS = 9
+#: The most points times segments one batch of intervals measures at once, per joint (one interval may need more).
+_CUT_BATCH = 60_000
 #: Turns below this, radians, are straight (collinear waypoints).
 _STRAIGHT = 1e-9
 #: Rows within this of the last row kept, radians on every joint, repeat it: IK noise, not a corner to stop at. The
@@ -524,30 +526,45 @@ def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: l
     Each interval between samples is measured at points at most about _CUT_STEP apart, against the polyline's
     segments beside its stretch of curve, with a margin. Fewer segments can only overstate the distance. Between two
     points the cubic is at most half their gap plus its bend (dt^2 * SPLIT_ACCELERATION / 8, checked first) from
-    either, which is added; so is _SAME, for the repeated rows `_distinct` left out.
+    either, which is added; so is _SAME, for the repeated rows `_distinct` left out. Intervals are measured a batch at
+    a time (Exec times the path on the monitor's loop).
     """
     p, v = timed.positions, timed.velocities
     worst, sample = 0.0, 0
     for curve, s in zip(curves, where):
         beside, polyline, last = curve.polyline_at(s), curve.polyline, len(curve.polyline) - 1
-        for k in range(len(s) - 1):
-            a, b = sample + k, sample + k + 1
-            count = max(_CUT_POINTS, int(math.ceil(float(np.max(np.abs(p[b] - p[a]))) / _CUT_STEP)))
-            t = np.linspace(0.0, 1.0, count + 2)[:, None]
-            points = (p[a] * (2 * t ** 3 - 3 * t ** 2 + 1) + spacing * v[a] * (t ** 3 - 2 * t ** 2 + t)
-                      + p[b] * (3 * t ** 2 - 2 * t ** 3) + spacing * v[b] * (t ** 3 - t ** 2))
-            dt = spacing / (count + 1)
-            gap = float(np.max(np.abs(np.diff(points, axis=0)))) + dt ** 2 * SPLIT_ACCELERATION / 4.0
-            margin = float(np.linalg.norm(p[b] - p[a])) + 2.0 * CORNER_CUT
-            low = max(int(np.searchsorted(polyline, beside[k] - margin, side="right")) - 1, 0)
-            high = min(max(int(np.searchsorted(polyline, beside[k + 1] + margin)), low + 1), last)
-            starts = rows[curve.first + low:curve.first + high][None]
-            ends = rows[curve.first + low + 1:curve.first + high + 1][None]
-            q = points[:, None]
-            along = np.clip(np.sum((q - starts) * (ends - starts), axis=2) / np.sum((ends - starts) ** 2, axis=2),
+        a = sample + np.arange(len(s) - 1)
+        chord = np.max(np.abs(p[a + 1] - p[a]), axis=1)
+        margin = np.linalg.norm(p[a + 1] - p[a], axis=1) + 2.0 * CORNER_CUT
+        low = np.maximum(np.searchsorted(polyline, beside[:-1] - margin, side="right") - 1, 0)
+        high = np.minimum(np.maximum(np.searchsorted(polyline, beside[1:] + margin), low + 1), last)
+        counts = np.maximum(_CUT_POINTS, np.ceil(chord / _CUT_STEP)).astype(int)
+        first = 0
+        while first < len(a):
+            # * A batch of intervals, as many as keep its arrays within _CUT_BATCH values per joint: every interval is
+            #   padded to the batch's most points and widest window, so the running maxima bound its size.
+            most = np.maximum.accumulate(counts[first:] + 2)
+            windows = np.maximum.accumulate(high[first:] - low[first:])
+            size = max(1, int(np.searchsorted(np.arange(1, len(most) + 1) * most * windows, _CUT_BATCH,
+                                              side="right")))
+            batch = slice(first, first + size)
+            count, width = int(most[size - 1]) - 2, int(windows[size - 1])
+            t = np.linspace(0.0, 1.0, count + 2)[None, :, None]
+            pa, pb = p[a[batch]][:, None], p[a[batch] + 1][:, None]
+            va, vb = spacing * v[a[batch]][:, None], spacing * v[a[batch] + 1][:, None]
+            points = (pa * (2 * t ** 3 - 3 * t ** 2 + 1) + va * (t ** 3 - 2 * t ** 2 + t)
+                      + pb * (3 * t ** 2 - 2 * t ** 3) + vb * (t ** 3 - t ** 2))
+            gap = np.max(np.abs(np.diff(points, axis=1)), axis=(1, 2)) + (spacing / (count + 1)) ** 2 \
+                * SPLIT_ACCELERATION / 4.0
+            # * Each interval's segments, its last repeated to the batch's widest window (a repeat changes no minimum).
+            segment = curve.first + np.minimum(low[batch, None] + np.arange(width), high[batch, None] - 1)
+            starts, ends = rows[segment][:, None], rows[segment + 1][:, None]
+            q = points[:, :, None]
+            along = np.clip(np.sum((q - starts) * (ends - starts), axis=3) / np.sum((ends - starts) ** 2, axis=3),
                             0.0, 1.0)
-            off = np.max(np.abs(q - (starts + along[..., None] * (ends - starts))), axis=2)
-            worst = max(worst, float(np.max(np.min(off, axis=1))) + gap / 2.0)
+            off = np.max(np.abs(q - (starts + along[..., None] * (ends - starts))), axis=3)
+            worst = max(worst, float(np.max(np.max(np.min(off, axis=2), axis=1) + gap / 2.0)))
+            first += size
         sample += len(s) - 1
     return worst + _SAME
 
