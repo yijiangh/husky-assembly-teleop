@@ -40,6 +40,11 @@ Not in scope: tamp, the shape of held paths (live rounding is `ce9d74aa`), `cons
   comments. Now: the cut is an upper bound (points by travel, half-gap + bend, + `_SAME`), the share is settled at
   full speed, rows within `_SAME` = 1e-5 rad are one row (IK noise made stops), `Retimed.acceleration` says the limit
   kept.
+- M2 done, reviewed GOOD in round 3. Round 1 (NEEDS WORK): the script crashed on retreat records, reported a
+  grasp for free two-arm moves, judged recorded commands against the wrong acceleration, tests that missed wrong
+  maths, a duplicated formula. Now: `MotionCommand.acceleration` is recorded, grasp only for `transfer_held` and
+  `insert`, the cubic checked against scipy. Over all 305 records of the mock Drive: 95 reported, 210 say why, 0
+  crash. The 24 recorded motions of run 20261130_171015: 496 s and 25 rests as sent, 397 s and none timed now.
 
 ## Numbers
 

@@ -346,6 +346,18 @@ def sampled_limits(positions: np.ndarray, duration: float, velocities: np.ndarra
     return speed, acceleration
 
 
+def cubic_accelerations(positions: np.ndarray, velocities: np.ndarray, step: float) -> np.ndarray:
+    """Each joint's largest acceleration on the controller's cubic between samples (M - 1 x D), rad/s^2.
+
+    The cubic through (p0, v0) and (p1, v1) over `step` seconds accelerates linearly, so its ends bound it.
+    """
+    p, v, h = positions, velocities, step
+    dp = p[1:] - p[:-1]
+    start = (6 * dp - h * (4 * v[:-1] + 2 * v[1:])) / h ** 2
+    end = (-6 * dp + h * (2 * v[:-1] + 4 * v[1:])) / h ** 2
+    return np.maximum(np.abs(start), np.abs(end))
+
+
 def executed_limits(positions: np.ndarray, velocities: np.ndarray, step: float) -> tuple[np.ndarray, float]:
     """What the controller's cubic between samples needs: each segment's largest acceleration, and the largest speed.
 
@@ -362,9 +374,7 @@ def executed_limits(positions: np.ndarray, velocities: np.ndarray, step: float) 
     """
     p, v, h = positions, velocities, step
     dp = p[1:] - p[:-1]
-    start = (6 * dp - h * (4 * v[:-1] + 2 * v[1:])) / h ** 2
-    end = (-6 * dp + h * (2 * v[:-1] + 4 * v[1:])) / h ** 2
-    acceleration = np.maximum(np.max(np.abs(start), axis=1), np.max(np.abs(end), axis=1))
+    acceleration = np.max(cubic_accelerations(positions, velocities, step), axis=1)
     t = np.linspace(0.0, 1.0, 9)[:, None, None]
     speed = v[:-1] * (1 - 4 * t + 3 * t ** 2) + v[1:] * (3 * t ** 2 - 2 * t) + dp / h * (6 * t - 6 * t ** 2)
     return acceleration, float(np.max(np.abs(speed)))
