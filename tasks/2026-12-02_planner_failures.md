@@ -71,6 +71,13 @@ but the rounding comes out worse and not the same twice on the same route (1 cor
 compas_fab: 7 corners at 60 mm), although both checks agree on all 222 rows of the finished carry. Suspect state handling inside
 the re-solve loop (IK's PyBullet FK gate, WorldSaver) versus SearchCheck's placed world. Not committed.
 
+Probes (scratchpad `m8/`): (1) both checks on every post-processing query of a B35 plan: no disagreement at all,
+and that run rounded normally (5 corners at 60 mm) with the fast check deciding; (2) the fast check alone, logging
+any body pose or non-arm robot joint that changed between its calls: nothing changed, yet the rounding was weak
+again (2 corners at 30 mm). So no stale world was found. Rounding with compas_fab: 9, 7, 6, 5 corners at 30-60 mm
+over four runs; with the fast check alone: 1, 4, 2 corners at 15, 1.9, 30 mm over three. The shortcut smoothing
+before the rounding is random, so this may be variance; it needs more runs per side (or a fixed seed) to tell.
+
 ## M7 Every carry of 261120_ planned again (2026-12-02)
 
 tamp cb49da0 (fast collision checks, warm-started IK, densify), the live rounding, cold (each bar's saved loading
