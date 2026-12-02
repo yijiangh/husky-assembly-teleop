@@ -210,7 +210,9 @@ def test_a_mating_insert_runs_rigid_then_streams_the_line_until_the_left_screw_s
         streamed = lab.streamed(arm)
         first = streamed[0]
         start = world_target(lab, arm, first, BASE)
-        assert_same_pose(start, world_tool0(lab, arm, split), 1e-9)
+        # * Measured at the handover: the fake arm takes a trajectory a 0.1 s tick late, so it may be a few
+        #   micrometres short of the split, braking to rest.
+        assert_same_pose(start, world_tool0(lab, arm, split), 1e-5)
         end = world_tool0(lab, arm, ROWS[-1])
         for target in streamed:
             expected = line_target(start, end, plan.compliant_seconds, target.update_time - first.update_time)

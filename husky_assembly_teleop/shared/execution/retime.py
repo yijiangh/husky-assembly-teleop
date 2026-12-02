@@ -1,45 +1,67 @@
-"""
-Time a planned joint path for the arm's trajectory controller: a cosine profile per run, sampled evenly in time.
+"""Time a planned joint path for the arm's trajectory controller: as fast as every joint's limits allow.
 
-A run is the stretch of the path between two stops. The arm glides through gentle bends at speed and stops only at a
-bend it can't glide through: tamp's free paths are dense, so stopping at every waypoint (as `joint_path_move` does
-with `stops=None`) would be stop-and-go.
+Each corner of the planned polyline is rounded by a circular arc at most BLEND from it, TOPP-RA picks the fastest
+speed along that curve that keeps every joint within its speed and acceleration limits, and the samples (even in
+time, every SPACING seconds) are taken on the curve itself. The arm stops only at a corner too sharp for an arc of
+MIN_RADIUS: where the path turns back on itself, or turns sharply between rows a few 1e-5 rad apart.
 
-What the controller runs is the cubic through each sample's position and velocity (the velocities are the samples'
-own finite differences, zero at the stops). A bend gets a stop when that cubic, next to it, needs more than
-SPLIT_ACCELERATION or leaves the planned polyline by more than CORNER_CUT (the swept check checked the polyline).
-A run still over SPLIT_ACCELERATION with no bend left to stop at (a short move: a few samples) gets one step
-longer at a time until it isn't.
+What the controller runs is the cubic through each sample's position and velocity. If that cubic needs more than
+SPLIT_ACCELERATION or may leave the planned polyline by more than CORNER_CUT (the swept check checked the polyline),
+the acceleration limit is lowered and the path is timed again.
 
 - Columns are UR arms' joints in UR_JOINT_NAMES order, arm after arm (6 or 12 columns).
-- Every sample lies on the planned polyline, and the first and last rows are exactly the path's ends.
+- The first and last samples are exactly the path's ends; every point the controller runs is within CORNER_CUT of
+  the planned polyline.
 - Pure: any thread.
 """
 
 from __future__ import annotations
 
+import logging
 import math
-
 from dataclasses import dataclass
 from typing import Sequence
 
 import numpy as np
+from toppra.algorithm import TOPPRA
+from toppra.constraint import JointAccelerationConstraint, JointVelocityConstraint
+from toppra.interpolator import AbstractGeometricPath
 
 from ...robot_interface.arm import (JOINT_MOVE_MAX_SPEED, JOINT_MOVE_WAYPOINT_SPACING, JOINT_PATH_MAX_ACCELERATION,
                                     TRAJECTORY_MAX_DURATION, TRAJECTORY_MAX_JOINT_ACCELERATION,
                                     TRAJECTORY_MAX_JOINT_SPEED, TRAJECTORY_MAX_WAYPOINTS, UR_JOINT_LIMITS)
 
 #: The most the controller's cubic may accelerate a joint, rad/s^2: 1.5 times the design acceleration, still below the
-#: arm's own limit (TRAJECTORY_MAX_JOINT_ACCELERATION). A bend whose cubic needs more gets a stop.
+#: arm's own limit (TRAJECTORY_MAX_JOINT_ACCELERATION). Over it, the path is timed again with a lower limit.
 SPLIT_ACCELERATION = 1.5 * JOINT_PATH_MAX_ACCELERATION
 #: The furthest any joint of the controller's cubic may be from the planned polyline, radians (max over joints).
 CORNER_CUT = np.radians(0.05)
-#: A bend is split at this share of CORNER_CUT (the check samples the cubic; the margin covers between samples).
-_CUT_SPLIT = 0.8
-#: Points per segment the cubic is measured at, inside the segment.
-_CUT_POINTS = 15
-#: Direction changes below this, max-norm, are straight (collinear waypoints).
+#: How far a corner's arc may be from the corner, radians (distance in joint space, so no joint is further).
+BLEND = 0.5 * CORNER_CUT
+#: A corner whose arc would be tighter than this, radians, is a stop: the path turns back on itself there.
+MIN_RADIUS = 1e-5
+#: Seconds between samples. Fine enough that the cubic follows a tight arc taken slowly (0.2 s would cut it by ~0.2°).
+SPACING = 0.05
+#: Largest length of curve, radians, between two of TOPP-RA's grid points; every line gets at least LINE_GRID
+#: intervals (one would have only its two ends, both at rest) and every arc ARC_GRID.
+GRID_STEP = 0.01
+LINE_GRID = 2
+ARC_GRID = 4
+#: The share of the acceleration limit each try times with, until the cubic keeps SPLIT_ACCELERATION and CORNER_CUT.
+SLOWER = (1.0, 0.9, 0.8, 0.7, 0.6, 0.5)
+#: The cubic is measured at points at most this far apart, radians, and at least _CUT_POINTS per sample interval.
+_CUT_STEP = CORNER_CUT / 10.0
+_CUT_POINTS = 9
+#: Turns below this, radians, are straight (collinear waypoints).
 _STRAIGHT = 1e-9
+#: Rows within this of the last row kept, radians on every joint, repeat it: IK noise, not a corner to stop at. The
+#: path without them is within _SAME of the planned one, so the corner cut is held to CORNER_CUT - _SAME.
+_SAME = 1e-5
+#: Lines and grid intervals shorter than this, radians, are rounding errors and left out.
+_TINY = 1e-9
+
+# * TOPP-RA says every solve at INFO; the monitor's log needs none of it.
+logging.getLogger("toppra").setLevel(logging.WARNING)
 
 
 class RetimeError(ValueError):
@@ -52,10 +74,11 @@ class Retimed:
 
     Attributes:
         positions: Joint values per sample (M x D), radians.
-        velocities: Joint velocities per sample (M x D), rad/s: finite differences, zero at stops; the last row 0.
+        velocities: Joint velocities per sample (M x D), rad/s: zero at stops; the last row 0.
         duration: Seconds from the first sample to the last.
         minimum: The shortest duration the arm's limits allow for this path, seconds.
         stops: The path's rows (repeated rows dropped) the arm stops at, its ends included.
+        acceleration: The acceleration limit the timing kept, rad/s^2 (lowered when the cubic needed it).
     """
 
     positions: np.ndarray
@@ -63,6 +86,7 @@ class Retimed:
     duration: float
     minimum: float
     stops: tuple[int, ...]
+    acceleration: float = JOINT_PATH_MAX_ACCELERATION
 
     @property
     def times(self) -> np.ndarray:
@@ -72,74 +96,198 @@ class Retimed:
 
 @dataclass(frozen=True)
 class _Polyline:
-    """The planned path without repeated rows: its segments' directions, arc lengths and bends.
+    """The planned path without repeated rows: its segments' directions and arc lengths.
 
     Attributes:
         rows: Waypoints (N x D).
         directions: Each segment's direction, largest joint change 1 ((N - 1) x D).
         arc: Arc length (sum of each segment's largest joint change) at each waypoint (N,).
-        bends: Each waypoint's change of direction, max-norm; 0 at the ends (N,).
     """
 
     rows: np.ndarray
     directions: np.ndarray
     arc: np.ndarray
-    bends: np.ndarray
 
 
 @dataclass(frozen=True)
-class _Samples:
-    """A path sampled for the controller.
+class _Timing:
+    """TOPP-RA's answer for one stretch: path speed at each grid point, constant path acceleration between them.
 
     Attributes:
-        counts: Samples per run (after its first).
-        positions: Joint values per sample (M x D).
-        velocities: Their velocities (M x D).
-        where: Arc length of each sample (M,).
-        boundaries: Sample index of each stop.
+        grid: Curve lengths of the grid points (G,).
+        speed: Path speed at each, 1/s (G,).
+        acceleration: Path acceleration between neighbours, 1/s^2 (G - 1,).
+        times: Seconds at each grid point (G,); the last is the stretch's duration.
     """
 
-    counts: np.ndarray
-    positions: np.ndarray
-    velocities: np.ndarray
-    where: np.ndarray
-    boundaries: np.ndarray
+    grid: np.ndarray
+    speed: np.ndarray
+    acceleration: np.ndarray
+    times: np.ndarray
+
+    def at(self, t: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Curve length and path speed at times `t` (seconds from the stretch's start)."""
+        i = np.clip(np.searchsorted(self.times, t, side="right") - 1, 0, len(self.acceleration) - 1)
+        tau = t - self.times[i]
+        s = np.clip(self.grid[i] + self.speed[i] * tau + 0.5 * self.acceleration[i] * tau ** 2, self.grid[i],
+                    self.grid[i + 1])
+        return s, np.maximum(self.speed[i] + self.acceleration[i] * tau, 0.0)
+
+
+class _Curve(AbstractGeometricPath):
+    """One stretch of the path between two stops: its segments, each inner corner rounded by an arc.
+
+    Pieces alternate between lines and arcs. Each knows where along the planned polyline it runs (`along`, as long
+    as `covers`), so a point of the curve can be compared with the few segments near it (`polyline_at`).
+    """
+
+    def __init__(self, rows: np.ndarray, first: int):
+        """Build the curve through `rows`, the path's rows `first` to `first + len(rows) - 1`."""
+        self.first, self.start_row, self.end_row = first, rows[0], rows[-1]
+        steps = np.diff(rows, axis=0)
+        lengths = np.linalg.norm(steps, axis=1)
+        units = steps / lengths[:, None]
+        #: Length of the polyline from the stretch's first row to each of its rows.
+        self.polyline = np.concatenate([[0.0], np.cumsum(lengths)])
+        kinds, starts, sizes, origins, axes, ups, radii, alongs, covers = [], [], [], [], [], [], [], [], []
+
+        def add(arc: bool, size: float, origin: np.ndarray, axis: np.ndarray, up: np.ndarray, radius: float,
+                along: float, cover: float) -> None:
+            kinds.append(arc)
+            starts.append(starts[-1] + sizes[-1] if sizes else 0.0)
+            sizes.append(size)
+            origins.append(origin)
+            axes.append(axis)
+            ups.append(up)
+            radii.append(radius)
+            alongs.append(along)
+            covers.append(cover)
+
+        # * A line runs from where the last arc left (on segment `on`) along every straight segment to the next arc.
+        start, on = rows[0], 0
+        for k in range(1, len(rows) - 1):
+            corner = _corner(units[k - 1], units[k], lengths[k - 1], lengths[k])
+            if corner is None:
+                continue
+            reach, radius, turn = corner
+            enter, leave = rows[k] - reach * units[k - 1], rows[k] + reach * units[k]
+            straight = float(np.linalg.norm(enter - start))
+            # * Two arcs that meet leave a rounding error between them: no line, its direction would be noise.
+            if straight > _TINY:
+                add(False, straight, start, (enter - start) / straight, 0.0 * start, 0.0,
+                    self.polyline[on] + float(np.linalg.norm(start - rows[on])), straight)
+            inward = units[k] - units[k - 1]
+            centre = rows[k] + inward / np.linalg.norm(inward) * radius / math.cos(turn / 2.0)
+            add(True, radius * turn, centre, (enter - centre) / radius, units[k - 1], radius,
+                self.polyline[k] - reach, 2.0 * reach)
+            start, on = leave, k
+        straight = float(np.linalg.norm(rows[-1] - start))
+        if straight > _TINY or not sizes:
+            add(False, straight, start, (rows[-1] - start) / max(straight, 1e-300), 0.0 * start, 0.0,
+                self.polyline[on] + float(np.linalg.norm(start - rows[on])), straight)
+        self.arcs = np.array(kinds)
+        self.starts, self.sizes = np.array(starts), np.array(sizes)
+        self.origins, self.axes, self.ups = np.array(origins), np.array(axes), np.array(ups)
+        self.radii = np.array(radii)
+        self.alongs, self.covers = np.array(alongs), np.array(covers)
+        self.length = float(self.starts[-1] + self.sizes[-1])
+
+    @property
+    def dof(self) -> int:
+        """int: Columns of the path."""
+        return self.origins.shape[1]
+
+    @property
+    def path_interval(self) -> np.ndarray:
+        """np.ndarray: The curve's first and last length, [0, length]."""
+        return np.array([0.0, self.length])
+
+    def piece(self, s: np.ndarray) -> np.ndarray:
+        """The index of the piece each curve length `s` lies on."""
+        return np.clip(np.searchsorted(self.starts, s, side="right") - 1, 0, len(self.starts) - 1)
+
+    def polyline_at(self, s: np.ndarray) -> np.ndarray:
+        """How far along the planned polyline (from the stretch's first row) each curve length `s` runs beside."""
+        i = self.piece(s)
+        share = np.clip((s - self.starts[i]) / np.maximum(self.sizes[i], _TINY), 0.0, 1.0)
+        return self.alongs[i] + share * self.covers[i]
+
+    def __call__(self, path_positions, order: int = 0) -> np.ndarray:
+        """Position (order 0), or its first or second derivative by curve length, at each curve length."""
+        scalar = np.ndim(path_positions) == 0
+        s = np.atleast_1d(np.asarray(path_positions, dtype=float))
+        i = self.piece(s)
+        t = np.clip(s - self.starts[i], 0.0, self.sizes[i])[:, None]
+        arc, axis, up = self.arcs[i][:, None], self.axes[i], self.ups[i]
+        radius = np.where(self.arcs[i], self.radii[i], 1.0)[:, None]
+        phi = t / radius
+        cos, sin = np.cos(phi), np.sin(phi)
+        if order == 0:
+            line = self.origins[i] + t * axis
+            bent = self.origins[i] + radius * (axis * cos + up * sin)
+        elif order == 1:
+            line, bent = axis, -axis * sin + up * cos
+        elif order == 2:
+            line, bent = np.zeros_like(axis), -(axis * cos + up * sin) / radius
+        else:
+            raise ValueError(f"order {order} is not 0, 1 or 2")
+        out = np.where(arc, bent, line)
+        return out[0] if scalar else out
+
+    def grid(self) -> np.ndarray:
+        """TOPP-RA's grid: every piece's ends, at most GRID_STEP apart, at least LINE_GRID or ARC_GRID per piece."""
+        points = [np.zeros(1)]
+        for arc, start, size in zip(self.arcs, self.starts, self.sizes):
+            count = max(int(math.ceil(size / GRID_STEP)), ARC_GRID if arc else LINE_GRID)
+            points.append(start + size * np.arange(1, count + 1) / count)
+        grid = np.concatenate(points)
+        kept = [grid[0]]
+        for point in grid[1:]:
+            if point - kept[-1] > _TINY:
+                kept.append(point)
+        kept[-1] = self.length
+        return np.array(kept)
 
 
 def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed: float = JOINT_MOVE_MAX_SPEED,
-           max_acceleration: float = JOINT_PATH_MAX_ACCELERATION,
-           spacing: float = JOINT_MOVE_WAYPOINT_SPACING) -> Retimed:
+           max_acceleration: float = JOINT_PATH_MAX_ACCELERATION, spacing: float = SPACING) -> Retimed:
     """Time a joint path: as fast as the limits allow, or slower to last `duration`.
-
-    Each run follows s(t) = L (1 - cos(pi t / T)) / 2 along its arc length L (the largest joint change of each
-    segment, so no joint is faster than s'), T a whole number of `spacing` steps. A bend whose cubic breaks
-    SPLIT_ACCELERATION or CORNER_CUT gets a stop, until none does; a run over SPLIT_ACCELERATION without a bend to
-    stop at gets longer.
 
     Args:
         path: Joint rows (N x D), radians; the first is where the arm is.
         duration: Seconds the operator asks for; only longer than the minimum slows the move.
-        max_speed: Peak speed of any joint, rad/s.
-        max_acceleration: Peak acceleration along a run, rad/s^2.
+        max_speed: Fastest any joint moves, rad/s.
+        max_acceleration: Largest acceleration of any joint, rad/s^2.
         spacing: Seconds between samples.
 
     Returns:
         Retimed: The timed path.
 
     Raises:
-        RetimeError: If the path has fewer than two distinct rows, is not finite, leaves the UR joint limits, or the
-            result would break the arm's limits, its trajectory checks or CORNER_CUT (e.g. over 300 s).
+        RetimeError: If the path has fewer than two distinct rows, is not finite, leaves the UR joint limits, can't be
+            timed, or the result would break the arm's limits, its trajectory checks or CORNER_CUT (e.g. over 300 s).
     """
-    line = _polyline(_distinct(path))
-    stops = [0, len(line.rows) - 1]
-    samples, stops = _fit(line, stops, 1.0, max_speed, max_acceleration, spacing)
-    minimum = float(samples.counts.sum() * spacing)
-    if duration > minimum:
-        # * Only slower: every run's step count grows by the same factor, rounded up.
-        samples, stops = _fit(line, stops, duration / minimum, max_speed, max_acceleration, spacing)
-    timed = Retimed(samples.positions, samples.velocities, float(samples.counts.sum() * spacing), minimum,
-                    tuple(stops))
-    _check(timed, line, samples, spacing)
+    rows = _distinct(path)
+    stops = _stops(rows)
+    curves = [_Curve(rows[a:b + 1], a) for a, b in zip(stops[:-1], stops[1:])]
+    problem = ""
+    for share in SLOWER:
+        acceleration = share * max_acceleration
+        timings = [_topp(curve, max_speed, acceleration) for curve in curves]
+        # * The share is settled at full speed, so `minimum` is the same whatever duration is asked.
+        timed, where = _sample(curves, timings, stops, 0.0, spacing, acceleration)
+        _check_size(timed)
+        problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
+        if not problem and duration > timed.minimum:
+            # * Checked again at the duration sent: slower samples fall elsewhere on the curve, and so does the cubic.
+            timed, where = _sample(curves, timings, stops, duration, spacing, acceleration)
+            _check_size(timed)
+            problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
+        if not problem:
+            break
+    else:
+        raise RetimeError(f"{problem} even at {SLOWER[-1]:.0%} of the acceleration limit")
+    _check(timed, rows, cut, spacing)
     return timed
 
 
@@ -147,9 +295,9 @@ def constant_speed(path: Sequence[Sequence[float]], duration: float,
                    spacing: float = JOINT_MOVE_WAYPOINT_SPACING) -> Retimed:
     """Time a short path at one speed: samples evenly along its arc over `duration` (a retreat's screw-out).
 
-    The cosine profile would run a 5 s, 12 mm line at up to 1.6 times the screws' rate and lag them in between; this
-    keeps the tools at the rate the whole way. Even along the joint arc is even along the tool's travel on a straight
-    line. The first and last rows are exact; the end velocities are zero.
+    A rest-to-rest profile would run a 5 s, 12 mm line faster than the screws in its middle and lag them at its ends;
+    this keeps the tools at the rate the whole way. Even along the joint arc is even along the tool's travel on a
+    straight line. The first and last rows are exact; the end velocities are zero.
 
     Args:
         path: Joint rows (N x D), radians; the first is where the arm is.
@@ -225,7 +373,9 @@ def executed_limits(positions: np.ndarray, velocities: np.ndarray, step: float) 
 # --- --- --- --- --- STEPS --- --- --- --- ---
 
 def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
-    """The path without repeated rows, checked: at least two rows, finite, within the UR joint limits.
+    """The path without repeated rows (within _SAME), checked: at least two rows, finite, within the UR joint limits.
+
+    The last row stays exactly the path's end. Rows a hair apart would make a corner too tight to round: a stop.
 
     Raises:
         RetimeError: Naming what is wrong.
@@ -242,161 +392,186 @@ def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
     if len(outside):
         row, column = outside[0]
         raise RetimeError(f"row {row} puts joint {column} at {rows[row, column]:.3f} rad, past the UR limits")
-    keep = np.concatenate([[True], np.any(np.diff(rows, axis=0) != 0.0, axis=1)])
-    rows = rows[keep]
-    if len(rows) < 2:
+    kept = [rows[0]]
+    for row in rows[1:]:
+        if np.max(np.abs(row - kept[-1])) > _SAME:
+            kept.append(row)
+    if len(kept) < 2 and np.max(np.abs(rows[-1] - rows[0])) > _TINY:
+        # * A move under _SAME on every joint (a servo's last correction) is still a move: its two ends.
+        kept.append(rows[-1])
+    if len(kept) < 2:
         raise RetimeError("the path does not move")
-    return rows
+    kept[-1] = rows[-1]
+    return np.array(kept)
 
 
 def _polyline(rows: np.ndarray) -> _Polyline:
-    """The path's directions, arc lengths and bends."""
+    """The path's directions and arc lengths."""
     steps = np.diff(rows, axis=0)
     lengths = np.max(np.abs(steps), axis=1)
-    directions = steps / lengths[:, None]
-    bends = np.zeros(len(rows))
-    bends[1:-1] = np.max(np.abs(np.diff(directions, axis=0)), axis=1)
-    return _Polyline(rows, directions, np.concatenate([[0.0], np.cumsum(lengths)]), bends)
+    return _Polyline(rows, steps / lengths[:, None], np.concatenate([[0.0], np.cumsum(lengths)]))
 
 
-def _fit(line: _Polyline, stops: list[int], scale: float, max_speed: float, max_acceleration: float,
-         spacing: float) -> tuple[_Samples, list[int]]:
-    """Sample the runs, `scale` times slower than the fastest, adding stops and steps until the cubic keeps the limits.
+def _corner(before: np.ndarray, after: np.ndarray, length_before: float,
+            length_after: float) -> tuple[float, float, float] | None:
+    """The arc that rounds a corner: how far from it the arc starts on each segment, its radius and its turn.
+
+    The arc is at most BLEND from the corner and takes at most half of each segment. None for a straight corner.
+    """
+    turn = 2.0 * math.asin(min(float(np.linalg.norm(after - before)) / 2.0, 1.0))
+    if turn < _STRAIGHT:
+        return None
+    # * An arc reaching `reach` along both segments is reach * tan(turn / 4) from the corner.
+    reach = min(length_before / 2.0, length_after / 2.0, BLEND / math.tan(turn / 4.0))
+    return reach, reach / math.tan(turn / 2.0), turn
+
+
+def _stops(rows: np.ndarray) -> list[int]:
+    """The rows the arm stops at: the ends, and every corner whose arc would be tighter than MIN_RADIUS."""
+    steps = np.diff(rows, axis=0)
+    lengths = np.linalg.norm(steps, axis=1)
+    units = steps / lengths[:, None]
+    stops = [0]
+    for k in range(1, len(rows) - 1):
+        corner = _corner(units[k - 1], units[k], lengths[k - 1], lengths[k])
+        if corner is not None and corner[1] < MIN_RADIUS:
+            stops.append(k)
+    return stops + [len(rows) - 1]
+
+
+def _topp(curve: _Curve, speed: float, acceleration: float) -> _Timing:
+    """The fastest timing of one stretch from rest to rest, every joint within `speed` and `acceleration`.
+
+    Raises:
+        RetimeError: If TOPP-RA finds none.
+    """
+    grid = curve.grid()
+    limits = [JointVelocityConstraint(np.tile([-speed, speed], (curve.dof, 1))),
+              JointAccelerationConstraint(np.tile([-acceleration, acceleration], (curve.dof, 1)))]
+    solver = TOPPRA(limits, curve, gridpoints=grid, solver_wrapper="seidel")
+    solver.compute_parameterization(0.0, 0.0)
+    path_speed = solver.problem_data.sd_vec
+    if path_speed is None or not np.all(np.isfinite(path_speed)):
+        raise RetimeError(f"TOPP-RA found no timing: {solver.problem_data.return_code}")
+    path_speed = np.maximum(path_speed, 0.0)
+    path_speed[0] = path_speed[-1] = 0.0
+    steps = np.diff(grid)
+    sums = path_speed[:-1] + path_speed[1:]
+    if np.any(sums <= 0.0):
+        raise RetimeError("TOPP-RA's timing stands still inside the path")
+    seconds = 2.0 * steps / sums
+    return _Timing(grid, path_speed, (path_speed[1:] ** 2 - path_speed[:-1] ** 2) / (2.0 * steps),
+                   np.concatenate([[0.0], np.cumsum(seconds)]))
+
+
+def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], duration: float, spacing: float,
+            acceleration: float) -> tuple[Retimed, list[np.ndarray]]:
+    """Sample every stretch every `spacing` seconds, each a whole number of steps, slower to last `duration`.
 
     Returns:
-        tuple[_Samples, list[int]]: The samples, and the stops (sorted).
+        tuple[Retimed, list[np.ndarray]]: The timed path, and each stretch's samples' curve lengths (its first sample,
+            the stop shared with the stretch before, included).
     """
-    #: Steps added to a run, by its (first, last) stop.
-    extra: dict[tuple[int, int], int] = {}
-    while True:
-        counts = np.ceil(_step_counts(line.arc, stops, max_speed, max_acceleration, spacing) * scale - 1e-9)
-        counts = counts.astype(int) + [extra.get(run, 0) for run in zip(stops[:-1], stops[1:])]
-        samples = _sample(line, stops, counts, spacing)
-        added, stretched = _stops_to_add(line, samples, stops, spacing)
-        if not added and not stretched:
-            return samples, stops
-        stops = sorted(set(stops) | added)
-        for run in stretched:
-            extra[run] = extra.get(run, 0) + 1
+    fastest = np.array([timing.times[-1] for timing in timings])
+    slower = max(1.0, duration / float(np.sum(fastest)))
+    counts = [max(int(math.ceil(slower * seconds / spacing - 1e-9)), 1) for seconds in fastest]
+    positions, velocities, where = [curves[0].start_row[None]], [np.zeros((1, curves[0].dof))], []
+    for curve, timing, seconds, count in zip(curves, timings, fastest, counts):
+        scale = seconds / (count * spacing)
+        s, path_speed = timing.at(np.arange(count + 1) * spacing * scale)
+        stretch, speed = curve(s), curve(s, 1) * (path_speed * scale)[:, None]
+        stretch[0], stretch[-1] = curve.start_row, curve.end_row
+        speed[0] = speed[-1] = 0.0
+        positions.append(stretch[1:])
+        velocities.append(speed[1:])
+        where.append(s)
+    minimum = sum(max(int(math.ceil(seconds / spacing - 1e-9)), 1) for seconds in fastest) * spacing
+    timed = Retimed(np.concatenate(positions), np.concatenate(velocities), sum(counts) * spacing, minimum,
+                    tuple(stops), acceleration)
+    return timed, where
 
 
-def _step_counts(arc: np.ndarray, stops: list[int], max_speed: float, max_acceleration: float,
-                 spacing: float) -> np.ndarray:
-    """Samples per run: the cosine profile's time over its arc length, rounded up to whole steps (arm.py:210-211)."""
-    lengths = np.diff(arc[stops])
-    seconds = np.maximum(np.pi / 2 * lengths / max_speed, np.pi * np.sqrt(lengths / (2 * max_acceleration)))
-    return np.maximum(np.ceil(seconds / spacing - 1e-9).astype(int), 1)
+def _cubic_problem(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: list[np.ndarray],
+                   spacing: float) -> tuple[str, float]:
+    """Why the controller's cubic breaks SPLIT_ACCELERATION or CORNER_CUT ("" if neither), and how far it may cut.
 
-
-def _sample(line: _Polyline, stops: list[int], counts: np.ndarray, spacing: float) -> _Samples:
-    """Sample every run on its cosine profile; runs share their boundary sample, which is the stop row exactly.
-
-    Velocities are the samples' central differences, zero at each stop: the cubic between samples then follows them.
+    The cut is `_corner_cut`'s, or infinity when the acceleration already fails.
     """
-    rows, directions, arc = line.rows, line.directions, line.arc
-    run = np.repeat(np.arange(len(counts)), counts)                  # the run of every sample after the first
-    index = np.concatenate([np.arange(1, count + 1) for count in counts])
-    starts, ends = np.asarray(stops[:-1]), np.asarray(stops[1:])
-    length = arc[ends] - arc[starts]
-    phase = np.pi * index / counts[run]
-    where = np.concatenate([[0.0], arc[starts][run] + length[run] * (1.0 - np.cos(phase)) / 2.0])
-    run_of = np.concatenate([[0], run])
-    first, last = np.asarray(stops)[run_of], np.asarray(stops)[run_of + 1] - 1
-    segment = np.clip(np.searchsorted(arc, where, side="right") - 1, first, last)
-    positions = rows[segment] + (where - arc[segment])[:, None] * directions[segment]
-    boundaries = np.concatenate([[0], np.cumsum(counts)])
-    positions[boundaries] = rows[stops]
-    velocities = np.zeros_like(positions)
-    velocities[1:-1] = (positions[2:] - positions[:-2]) / (2.0 * spacing)
-    velocities[boundaries] = 0.0
-    return _Samples(counts, positions, velocities, where, boundaries)
+    acceleration = float(np.max(executed_limits(timed.positions, timed.velocities, spacing)[0]))
+    if acceleration > SPLIT_ACCELERATION:
+        # * The corner cut is the slow check: not measured on a timing that is tried again anyway.
+        return f"the controller's cubic needs {np.degrees(acceleration):.0f} deg/s^2", math.inf
+    cut = _corner_cut(rows, curves, timed, where, spacing)
+    if cut <= CORNER_CUT:
+        return "", cut
+    return f"the controller's cubic may leave the path by {np.degrees(cut):.3f}°", cut
 
 
-def _stops_to_add(line: _Polyline, samples: _Samples, stops: list[int],
-                  spacing: float) -> tuple[set[int], set[tuple[int, int]]]:
-    """The bends to stop at next: for each segment over SPLIT_ACCELERATION or cutting a corner, its sharpest bend.
+def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: list[np.ndarray],
+                spacing: float) -> float:
+    """How far the controller's cubic may get from the planned path, radians, the largest joint: an upper bound.
 
-    A segment's cubic depends on the samples one before and one after it: its bend is looked for in that window.
-    A segment over SPLIT_ACCELERATION with no bend there (or only stops) can't be helped by a stop: its run is to
-    get one step longer, which lowers the cubic's acceleration (e.g. 97°/s^2 on 3 samples for a 1.9° move).
-
-    Returns:
-        tuple[set[int], set[tuple[int, int]]]: Row indices to stop at, and the runs to lengthen by their
-            (first, last) stop; both empty when every segment keeps the limits.
+    Each interval between samples is measured at points at most about _CUT_STEP apart, against the polyline's
+    segments beside its stretch of curve, with a margin. Fewer segments can only overstate the distance. Between two
+    points the cubic is at most half their gap plus its bend (dt^2 * SPLIT_ACCELERATION / 8, checked first) from
+    either, which is added; so is _SAME, for the repeated rows `_distinct` left out.
     """
-    acceleration, _speed = executed_limits(samples.positions, samples.velocities, spacing)
-    over = set(np.flatnonzero(acceleration > SPLIT_ACCELERATION).tolist())
-    over |= {k for k in _segments_near_bends(line, samples) if _corner_cut(line, samples, k, spacing)
-             > _CUT_SPLIT * CORNER_CUT}
-    bends = line.bends.copy()
-    bends[stops] = -1.0                                             # already stops: never chosen again
-    added, stretched = set(), set()
-    for k in over:
-        low, high = _window(samples, k)
-        inside = np.arange(np.searchsorted(line.arc, low, side="left"), np.searchsorted(line.arc, high, side="right"))
-        if len(inside) and np.max(bends[inside]) > _STRAIGHT:
-            added.add(int(inside[np.argmax(bends[inside])]))
-        elif acceleration[k] > SPLIT_ACCELERATION:
-            run = int(np.searchsorted(samples.boundaries, k, side="right")) - 1
-            stretched.add((stops[run], stops[run + 1]))
-    return added, stretched
+    p, v = timed.positions, timed.velocities
+    worst, sample = 0.0, 0
+    for curve, s in zip(curves, where):
+        beside, polyline, last = curve.polyline_at(s), curve.polyline, len(curve.polyline) - 1
+        for k in range(len(s) - 1):
+            a, b = sample + k, sample + k + 1
+            count = max(_CUT_POINTS, int(math.ceil(float(np.max(np.abs(p[b] - p[a]))) / _CUT_STEP)))
+            t = np.linspace(0.0, 1.0, count + 2)[:, None]
+            points = (p[a] * (2 * t ** 3 - 3 * t ** 2 + 1) + spacing * v[a] * (t ** 3 - 2 * t ** 2 + t)
+                      + p[b] * (3 * t ** 2 - 2 * t ** 3) + spacing * v[b] * (t ** 3 - t ** 2))
+            dt = spacing / (count + 1)
+            gap = float(np.max(np.abs(np.diff(points, axis=0)))) + dt ** 2 * SPLIT_ACCELERATION / 4.0
+            margin = float(np.linalg.norm(p[b] - p[a])) + 2.0 * CORNER_CUT
+            low = max(int(np.searchsorted(polyline, beside[k] - margin, side="right")) - 1, 0)
+            high = min(max(int(np.searchsorted(polyline, beside[k + 1] + margin)), low + 1), last)
+            starts = rows[curve.first + low:curve.first + high][None]
+            ends = rows[curve.first + low + 1:curve.first + high + 1][None]
+            q = points[:, None]
+            along = np.clip(np.sum((q - starts) * (ends - starts), axis=2) / np.sum((ends - starts) ** 2, axis=2),
+                            0.0, 1.0)
+            off = np.max(np.abs(q - (starts + along[..., None] * (ends - starts))), axis=2)
+            worst = max(worst, float(np.max(np.min(off, axis=1))) + gap / 2.0)
+        sample += len(s) - 1
+    return worst + _SAME
 
 
-def _window(samples: _Samples, k: int) -> tuple[float, float]:
-    """The arc lengths segment k's cubic depends on: from the sample before it to the one after it."""
-    where = samples.where
-    return where[max(k - 1, 0)], where[min(k + 2, len(where) - 1)]
+def _check_size(timed: Retimed) -> None:
+    """Refuse a timed path over 300 s or 10,000 samples, before the slower checks.
+
+    Raises:
+        RetimeError: Naming the limit.
+    """
+    if not 0.0 < timed.duration <= TRAJECTORY_MAX_DURATION:
+        raise RetimeError(f"the move would take {timed.duration:.0f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s "
+                          f"a trajectory may last")
+    if len(timed.positions) > TRAJECTORY_MAX_WAYPOINTS:
+        raise RetimeError(f"{len(timed.positions)} samples, over the {TRAJECTORY_MAX_WAYPOINTS} a trajectory may have")
 
 
-def _segments_near_bends(line: _Polyline, samples: _Samples) -> list[int]:
-    """The segments whose window holds a bend; elsewhere the samples are collinear and the cubic stays on the path."""
-    bent = line.arc[line.bends > _STRAIGHT]
-    where = samples.where
-    segments = np.arange(len(where) - 1)
-    low, high = where[np.maximum(segments - 1, 0)], where[np.minimum(segments + 2, len(where) - 1)]
-    near = np.searchsorted(bent, high, side="right") > np.searchsorted(bent, low, side="left")
-    return segments[near].tolist()
-
-
-def _corner_cut(line: _Polyline, samples: _Samples, k: int, spacing: float) -> float:
-    """How far segment k's cubic gets from the planned polyline, radians, the largest joint (an upper bound)."""
-    p, v = samples.positions, samples.velocities
-    t = np.linspace(0.0, 1.0, _CUT_POINTS + 2)[1:-1, None]
-    points = (p[k] * (2 * t ** 3 - 3 * t ** 2 + 1) + spacing * v[k] * (t ** 3 - 2 * t ** 2 + t)
-              + p[k + 1] * (3 * t ** 2 - 2 * t ** 3) + spacing * v[k + 1] * (t ** 3 - t ** 2))
-    low, high = _window(samples, k)
-    first = max(int(np.searchsorted(line.arc, low, side="right")) - 2, 0)
-    last = min(int(np.searchsorted(line.arc, high, side="left")) + 1, len(line.rows) - 2)
-    a, b = line.rows[first:last + 1][None], line.rows[first + 1:last + 2][None]
-    q = points[:, None]
-    along = np.clip(np.sum((q - a) * (b - a), axis=2) / np.sum((b - a) ** 2, axis=2), 0.0, 1.0)
-    off = np.max(np.abs(q - (a + along[..., None] * (b - a))), axis=2)
-    return float(np.max(np.min(off, axis=1)))
-
-
-def _check(timed: Retimed, line: _Polyline, samples: _Samples, spacing: float) -> None:
+def _check(timed: Retimed, rows: np.ndarray, cut: float, spacing: float) -> None:
     """The backstop: the arm's limits at the samples and on the cubic, the corner cut, rest at the end, exact ends.
 
     Raises:
         RetimeError: Naming the broken limit.
     """
-    count = len(timed.positions)
-    if not 0.0 < timed.duration <= TRAJECTORY_MAX_DURATION:
-        raise RetimeError(f"the move would take {timed.duration:.0f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s "
-                          f"a trajectory may last")
-    if count > TRAJECTORY_MAX_WAYPOINTS:
-        raise RetimeError(f"{count} samples, over the {TRAJECTORY_MAX_WAYPOINTS} a trajectory may have")
+    _check_size(timed)
     speed, acceleration = sampled_limits(timed.positions, timed.duration, timed.velocities)
     cubic, cubic_speed = executed_limits(timed.positions, timed.velocities, spacing)
     speed, acceleration = max(speed, cubic_speed), max(acceleration, float(np.max(cubic)))
     if speed > TRAJECTORY_MAX_JOINT_SPEED or acceleration > TRAJECTORY_MAX_JOINT_ACCELERATION:
         raise RetimeError(f"the timed path needs {np.degrees(speed):.0f} deg/s and {np.degrees(acceleration):.0f} "
                           f"deg/s^2, over the arm's limits")
-    cut = max((_corner_cut(line, samples, k, spacing) for k in _segments_near_bends(line, samples)), default=0.0)
     if cut > CORNER_CUT:
         raise RetimeError(f"the timed path leaves the planned one by {np.degrees(cut):.3f}°, over "
                           f"{np.degrees(CORNER_CUT):.2f}°")
     if np.any(timed.velocities[-1] != 0.0):
         raise RetimeError("the timed path does not end at rest")
-    if not (np.array_equal(timed.positions[0], line.rows[0]) and np.array_equal(timed.positions[-1], line.rows[-1])):
+    if not (np.array_equal(timed.positions[0], rows[0]) and np.array_equal(timed.positions[-1], rows[-1])):
         raise RetimeError("the timed path does not start and end exactly at the path's ends")

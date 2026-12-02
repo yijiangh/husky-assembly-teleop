@@ -65,8 +65,8 @@ class ArmPath(TimedPath):
     """A joint path for one arm, timed as it is sent (`joint_path_move`), so the preview shows the arm's motion.
 
     `points` are joint values in radians, shape (n, 6), in `joint_names` order: the samples of that timing, 0.2 s
-    apart. ! To time the path again (`retime`, as Exec does), pass `waypoints`, never `points`: on a curve two samples
-    meet at an angle the curve itself never has, and a second timing stops there.
+    apart. ! To time the path again (`retime`, as Exec does), pass `waypoints`: the shape that was planned and
+    checked; `points` are only one timing's samples of it.
 
     Attributes:
         joint_names: The six joints, in the order of each sample.
