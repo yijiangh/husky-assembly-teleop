@@ -106,7 +106,7 @@ One file per part the executor ran (`n` counts the tries). A motion's record has
 | `movement`, `routine`, `robot`, `serial`, `step`, `part` | which movement, how it is run (`transfer_free`, `insert`, ...), which robot, which operator step and which part of it |
 | `basis` | what the plan was made from: the start joints, **the base pose when planned**, the other robots' bases and joints, the ROS time, the goal base, the transfer workaround and the run's statuses then (`PlanBasis.as_record`) |
 | `plan` | the planner, its attempts and seconds, `joint_names`, **`rows`** (every joint row of the path), the goal joints, the end error per flange, the warnings |
-| `command` | what was sent: the retimed positions and velocities per arm, the duration, the largest joint travel |
+| `command` | what was sent: the retimed positions and velocities per arm, the duration, the largest joint travel, the acceleration limit the timing kept (`scripts/timing_report.py` reads it) |
 | `exec` | **the ROS time and the robot's base at the part's start and at its end**, as measured then |
 | `outcome` | how it ended: `ARRIVED` / `held` / ..., the end joints and their error, the holds, `result`, `status`, `reason`, `dry_run` |
 

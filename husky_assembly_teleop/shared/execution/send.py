@@ -23,7 +23,7 @@ import numpy as np
 
 from ...config import short_serial
 from ...plugin_api.concurrency import WaitTimeout
-from ...robot_interface.arm import JOINT_STATE_MAX_AGE
+from ...robot_interface.arm import JOINT_PATH_MAX_ACCELERATION, JOINT_STATE_MAX_AGE
 from ...robot_interface.refusal import newest_reason
 from ...robot_interface.soft_stop import MotionRefused
 from ..assembly_planning.joints import arm_joint_names
@@ -74,6 +74,7 @@ class MotionCommand:
         minimum: The shortest duration the arms' limits allow.
         requested: The duration asked for.
         travel: The furthest any joint travels along the path, radians.
+        acceleration: The acceleration limit the timing kept, rad/s^2 (`Retimed.acceleration`).
     """
 
     serial: str
@@ -82,12 +83,13 @@ class MotionCommand:
     minimum: float
     requested: float
     travel: float
+    acceleration: float = JOINT_PATH_MAX_ACCELERATION
 
     def as_record(self) -> dict:
         """The command as JSON values: what is sent, sample by sample."""
         return {"serial": self.serial, "arms": [motion.arm for motion in self.arms], "duration": self.duration,
                 "minimum": self.minimum, "requested": self.requested, "travel": self.travel,
-                "samples": len(self.arms[0].positions),
+                "acceleration": self.acceleration, "samples": len(self.arms[0].positions),
                 "positions": {motion.arm: motion.positions.tolist() for motion in self.arms},
                 "velocities": {motion.arm: motion.velocities.tolist() for motion in self.arms}}
 
@@ -193,7 +195,7 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
     travel = float(np.max(np.sum(np.abs(np.diff(ordered, axis=0)), axis=0)))
     arms = tuple(ArmMotion(arm, timed.positions[:, 6 * k:6 * k + 6], timed.velocities[:, 6 * k:6 * k + 6])
                  for k, arm in enumerate(moving))
-    return MotionCommand(serial, arms, timed.duration, timed.minimum, float(traj_time), travel)
+    return MotionCommand(serial, arms, timed.duration, timed.minimum, float(traj_time), travel, timed.acceleration)
 
 
 async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: MotionCommand, *,
