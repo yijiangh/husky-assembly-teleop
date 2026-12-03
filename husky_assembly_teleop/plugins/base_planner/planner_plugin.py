@@ -42,17 +42,17 @@ from ...world.checks import BAD, GOOD, WARN, Check
 from ...world.clearance import ALL_ARMS, BASE_DRIVE, BASE_PLAN_DISTANCE, ClosePart
 from ...world.follower import path_check
 from ...world.kinematics import STOW_TOLERANCE, from_stow
-from ...world.stand_ins import with_stand_ins
 from scaffolding_assembly_core.ids import robot_id
-from crl_husky.base_model import load_model
-from .algorithms.base import FOLLOWER_MODEL
-from .follow import followed, thinned, xicr_range
-from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
+from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, slowed
 from .algorithms import ALGORITHMS, Algorithm, Debug
 from ...shared.recordings.runs import load_description, save_recording, write_description
 from .recording import RECORDING_FOLDER, attempt_folder, save_plan
 from .tasks import BY_NAME, TASK_ORIGIN
-from .world import CLEARANCE_STEP, PlanningWorld
+# * The search and its steps live in `search`; their names stay importable from here.
+from .search import (ARRIVAL_SLACK, GOAL_GIVE, GOAL_SHIFT, GOAL_STEP, GOAL_TURN,  # noqa: F401
+                     GOAL_TURN_STEP, NARROW_STEP, TRACE_AHEAD, TRACE_TURN, end_margins, kept_margin,
+                     narrowed, roomier_goal, search_base, trace_indices)
+from .world import PlanningWorld
 
 if TYPE_CHECKING:
     from ...shared.process_contract import ProcessContract
@@ -62,23 +62,6 @@ STALE_POSITION = 0.05              # m
 STALE_YAW = math.radians(3.0)      # rad
 #: The plan is for the arms as they are: it goes stale once a joint moves this far from where it was planned.
 STALE_JOINT = math.radians(2.0)    # rad
-
-#: Narrow passages: clearance along the path, as planned and as followed, is measured every NARROW_STEP metres (and
-#: radians). A traced pose counts for the waypoint nearest it in position and heading (TRACE_TURN metres per radian)
-#: within TRACE_AHEAD of progress (metres driven plus TRACE_TURN per radian turned) beyond the last one matched.
-NARROW_STEP = 0.05
-TRACE_TURN = 0.3   # m/rad
-TRACE_AHEAD = 0.5  # m
-#: A target with less room than the margin may move up to GOAL_SHIFT metres and GOAL_TURN radians, in GOAL_STEP and
-#: GOAL_TURN_STEP steps, to the nearest pose with nearly the most room there (within GOAL_GIVE of it): the arms'
-#: live IK takes up a few centimetres, and the guide counts a drive within 6 cm and 6 degrees as arrived.
-GOAL_SHIFT, GOAL_STEP = 0.04, 0.02            # m
-GOAL_TURN, GOAL_TURN_STEP = math.radians(4.0), math.radians(2.0)
-GOAL_GIVE = 0.01                              # m
-
-#: With a narrow margin, what the start or target is closer to than it keeps ARRIVAL_SLACK less than the end has (room
-#: for the follower to arrive a little off), but never less than half of it.
-ARRIVAL_SLACK = 0.01  # m
 
 #: A run ends after the planned duration times RUN_FACTOR plus RUN_MARGIN seconds, done or not; the recording then
 #: goes on for SETTLE seconds, while the robot comes to a stop.
@@ -211,7 +194,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 ctx.log_error(f"base planner: attempt not recorded: {error}")
         # The worker's error saving the attempt, for the main thread to log.
         not_saved: list[str] = []
-        # The other robots not measured and their stand-ins, from the worker (`with_stand_ins`).
+        # The other robots not measured and their stand-ins, from the worker (`search_base`).
         others: list[str] = []
         # How the target moved for room, from the worker (`roomier_goal`); empty if it did not.
         moved: list[str] = []
@@ -225,29 +208,13 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 why = f"{short_serial(serial)} can't be planned for: {'; '.join(problems)}"
                 result, world = PlanResult(None, why, 0.0), None
             else:
-                stand_ins = with_stand_ins(snapshot, {robot_id(serial)})
-                others[:] = setup["stand_ins"] = list(stand_ins.warnings)
-                self._world.sync(stand_ins.scene)
-                own, world = robot_id(serial), self._world
-                # * A target with little room moves a little to where there is more (`roomier_goal`).
-                goal_here, note = roomier_goal(world, own, goal, settings.margin)
-                moved[:] = [note] if note else []
-                setup["goal_planned"] = list(goal_here)
-                # * Narrow passages may come as close as the narrow margin (lattice); only what the start or target
-                #   is already closer to keeps less (`end_margins`).
-                narrow = min(settings.margin, getattr(settings, "narrow_margin", settings.margin))
-                close = end_margins(world.close_objects(own, (start, goal_here), narrow), narrow < settings.margin)
-                setup["close"] = {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
-                with world.keeping(own, narrow, close):
-                    result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
-                if result.path is not None:
-                    model = load_model(settings.follower_model or FOLLOWER_MODEL)
-                    slowed_path = narrowed(world, own, result.path, settings.margin, close, model,
-                                           settings.x_icr_spread, abort)
-                    result = (replace(result, path=slowed_path) if slowed_path is not None
-                              else PlanResult(None, "cancelled", result.seconds))
-                if result.path is None and others:
-                    result = replace(result, reason=f"{result.reason} ({unmeasured(others)})")
+                world = self._world
+                found = search_base(world, snapshot, serial, start, goal, algorithm, settings, abort, debug)
+                result = found.result
+                others[:] = setup["stand_ins"] = list(found.stand_ins)
+                moved[:] = [found.moved] if found.moved else []
+                setup["goal_planned"] = list(found.goal)
+                setup["close"] = dict(found.close)
                 detail[:] = [result.detail] if result.path is None and result.detail else []
             if folder is not None:
                 try:
@@ -536,11 +503,6 @@ def _offset(pose, reference) -> tuple[float, float]:
     return math.hypot(dx, dy), abs(math.atan2(math.sin(pose[2] - reference[2]), math.cos(pose[2] - reference[2])))
 
 
-def kept_margin(distance: float) -> float:
-    """The margin a path keeps from something its start or target is `distance` from: just below, to CLEARANCE_STEP."""
-    return max(0.0, math.floor((distance - 1e-6) / CLEARANCE_STEP) * CLEARANCE_STEP)
-
-
 def close_note(path: BasePath, margin: float) -> str:
     """The plan line's note on a path keeping less from some things; "" if it keeps the margin.
 
@@ -558,124 +520,3 @@ def close_note(path: BasePath, margin: float) -> str:
         slow = f"; at {path.speed_scale.min() * 100:.0f} % speed or more over {slow_m:.1f} m"
     return (f"; keeps only {kept * 100:g} cm from {label}{more} (the start or target is that close, or a "
             f"narrow passage); {margin * 100:g} cm from everything else{slow}")
-
-
-def trace_indices(points: np.ndarray, poses) -> list[int]:
-    """For each pose of a trace of the path through `points`, in order, the index of the waypoint it is at.
-
-    By progress, not position alone: the nearest waypoint in position and heading (TRACE_TURN metres per radian), among
-    those within TRACE_AHEAD of progress beyond the last one matched, the later one on a tie. So a turn on the spot,
-    whose waypoints share a spot, and a path that passes a spot twice keep their order.
-    """
-    points = np.asarray(points, dtype=float)
-    steps = np.hypot(*np.diff(points[:, :2], axis=0).T) + TRACE_TURN * np.abs(np.diff(points[:, 2]))
-    progress = np.concatenate([[0.0], np.cumsum(steps)])
-    out, index = [], 0
-    for pose in poses:
-        last = int(np.searchsorted(progress, progress[index] + TRACE_AHEAD, side="right"))
-        # * At least the next waypoint too: a sparse path (RRT) turns on the spot in one leg, more than TRACE_AHEAD.
-        near = points[index:max(last, index + 2)]
-        turn = np.abs(np.angle(np.exp(1j * (near[:, 2] - pose[2]))))
-        cost = np.hypot(*(near[:, :2] - np.asarray(pose[:2])).T) + TRACE_TURN * turn
-        index += int(len(cost) - 1 - np.argmin(cost[::-1]))
-        out.append(index)
-    return out
-
-
-def end_margins(distances: dict[str, float], narrow: bool) -> dict[str, float]:
-    """The margins kept from what the start or target is already closer to than the plan's margin, by object.
-
-    As much as the end has (`kept_margin`); with a narrow margin (`narrow`), ARRIVAL_SLACK less, but at least half.
-    """
-    out = {}
-    for object_id, distance in distances.items():
-        kept = kept_margin(distance)
-        out[object_id] = max(kept - ARRIVAL_SLACK, kept / 2.0) if narrow else kept
-    return out
-
-
-def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[tuple[float, float, float], str]:
-    """The target to plan to: `goal`, or the nearest pose near it with nearly the most room there.
-
-    Only a target with less room than `margin` moves, within GOAL_SHIFT and GOAL_TURN, and only to a pose with more
-    room; of the poses within GOAL_GIVE of the most room found, the nearest (a degree counts like 5 mm). True
-    distances, worker thread, world synced.
-
-    Returns:
-        tuple: The pose (x, y, yaw), and how it moved for the plan's line ("" if it did not).
-    """
-    goal = tuple(float(value) for value in goal)
-    here, _ = world.nearest(own, goal, margin)
-    if here >= margin - 1e-9:
-        return goal, ""
-    shifts = np.arange(-GOAL_SHIFT, GOAL_SHIFT + 1e-9, GOAL_STEP)
-    turns = np.arange(-GOAL_TURN, GOAL_TURN + 1e-9, GOAL_TURN_STEP)
-    room = [(world.nearest(own, (goal[0] + dx, goal[1] + dy, goal[2] + turn), margin)[0], dx, dy, turn)
-            for dx in shifts for dy in shifts if math.hypot(dx, dy) <= GOAL_SHIFT + 1e-9 for turn in turns]
-    most = max(clear for clear, *_ in room)
-    if most <= here + 1e-9:
-        return goal, ""
-    clear, dx, dy, turn = min((entry for entry in room if entry[0] >= most - GOAL_GIVE - 1e-9),
-                              key=lambda entry: math.hypot(entry[1], entry[2]) + 0.005 * abs(math.degrees(entry[3])))
-    if math.hypot(dx, dy) < 1e-9 and abs(turn) < 1e-9:
-        return goal, ""
-    return ((goal[0] + dx, goal[1] + dy, goal[2] + turn),
-            f"target moved {math.hypot(dx, dy) * 100:.0f} cm, {math.degrees(turn):+.0f}° for room ({here * 100:.0f} "
-            f"cm there, {clear * 100:.0f} cm here)")
-
-
-def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
-             spread: float, abort: threading.Event | None = None) -> BasePath | None:
-    """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
-
-    Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower
-    drives it at the model's xICR and both ends of the range `spread` (`follow.followed`), each traced pose counting for
-    the nearest waypoint: where the robot really drifts, it slows down too. Worker thread, world synced.
-    ! Every object closer than `margin` anywhere measured is in `close`: each keeps its own, smaller clearance on the
-      drive, the rest the usual one (`BasePlannerPlugin.close_parts`).
-
-    Args:
-        world: The planning world, synced to the plan's snapshot.
-        own: The robot planned for, by id.
-        path: The planned path.
-        margin: The request's margin, metres.
-        kept: Ids of the objects the start or target is already closer to, with the margins kept from them.
-        model: The follower model the path was planned with (`crl_husky.base_model.load_model`).
-        spread: How far the true xICR may be from the model's, either way, metres.
-        abort: Ends the measuring early, returning None; None: never.
-
-    Returns:
-        BasePath | None: The path slowed, with its margin and close list; None if aborted.
-    """
-    points = path.points
-    at_points = np.full(len(points), margin)
-    close = dict(kept)
-
-    def note(poses) -> None:
-        for object_id, least in world.close_objects(own, poses, margin).items():
-            close[object_id] = min(close.get(object_id, margin), kept_margin(least))
-
-    for i in range(len(points) - 1):
-        if abort is not None and abort.is_set():
-            return None
-        poses = [tuple(points[i])] + densify([points[i], points[i + 1]], NARROW_STEP, NARROW_STEP)
-        least, where = world.clearance(own, poses, margin)
-        if where is not None:
-            at_points[i:i + 2] = np.minimum(at_points[i:i + 2], least)
-            # * Every object this leg passes closer than `margin`, not only the nearest at its closest pose.
-            note(poses)
-    x_model = model["xICR"]
-    for icr in sorted({*xicr_range(x_model, spread), x_model}):
-        trace, _ = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
-        poses = thinned(trace, NARROW_STEP, NARROW_STEP)
-        for pose, index in zip(poses, trace_indices(points, poses)):
-            if abort is not None and abort.is_set():
-                return None
-            least, where = world.clearance(own, [tuple(pose)], margin)
-            if where is not None:
-                at_points[index] = min(at_points[index], least)
-                note([where])
-    nearest = tuple(sorted(((object_id, world.snapshot.label(object_id), kept) for object_id, kept in close.items()),
-                           key=lambda item: item[2]))
-    least = min([margin, *close.values()])
-    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest)
