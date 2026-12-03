@@ -20,6 +20,7 @@ from husky_assembly_teleop.shared.planner.rrt_connect import Corners
 from husky_assembly_teleop.plugins.arm_planner import planner as planner_module
 from husky_assembly_teleop.plugins.arm_planner.problem import Problem, load_problem, save_problem
 from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION, tool_arms
+from husky_assembly_teleop.world.base_collision import arm_prefix
 from husky_assembly_teleop.plugins.arm_planner.planner import (ArmPath, _extend, joint_limits, path_hit, plan_arm,
                                                                plan_arms)
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
@@ -177,6 +178,23 @@ def test_a_path_keeps_1_cm_or_as_much_as_a_closer_target_has(world, config, gap)
 
 
 @pytest.mark.slow
+@pytest.mark.slow
+@pytest.mark.parametrize("serial", ["0804", "0805", "0806"])
+def test_each_tool_is_on_the_arm_the_self_check_puts_it_on(world, serial):
+    """`tool_arms` (the planner's contact-only pairs) and `self_hit` (`arm_prefix` of each flange) agree, every robot.
+
+    ! A tool marked on another arm than the self-check's would get a stop of 0 for a pair the self-check holds to 5 mm.
+    """
+    config = robot_config_from_serial(serial, DATA)
+    joints = {name: value for arm in config.arms for name, value in zip(arm_joint_names(arm.name), arm.stow_joints)}
+    robot = RobotObject(robot_id(serial), config.model, Pose(), joints)
+    scene = Scene(bodies={}, world_poses={}, robots={robot.id: robot})
+    mirror = world.sync(scene, serial)
+    assert set(config.model.tools) <= set(config.model.tool_touches)
+    assert tool_arms(mirror) == {tool.id: link_id(robot_id(serial), arm_prefix(flange))
+                                 for flange, tool in config.model.tools.items()}
+
+
 @pytest.mark.parametrize("gap", [0.002, 0.0])
 def test_a_planned_clamp_names_the_pair_the_clearance_world_finds_and_lets_it_through(world, config, gap):
     """A box 2 mm from the target, or touching: the target trips the usual 5 mm, but not the plan's own pair stops.
