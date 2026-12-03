@@ -24,6 +24,7 @@ from husky_assembly_teleop.config import short_serial
 from husky_assembly_teleop.monitor import HuskyMonitor
 from husky_assembly_teleop.plugin_api.context import PluginContext
 from husky_assembly_teleop.plugins.movement_exec import plugin as exec_module
+from husky_assembly_teleop.plugins.movement_exec import sequences as sequences_module
 from husky_assembly_teleop.plugins.movement_exec.servo_measure import GIVE_UP, TOOL0_SERVO
 from husky_assembly_teleop.plugins.movement_exec.plugin import MovementExecPlugin
 from husky_assembly_teleop.plugins.movement_exec.sequences import PartOperator
@@ -45,6 +46,7 @@ from husky_assembly_teleop.shared.movement_exec_contract import (CANCELLED, DEFA
                                                                  PartPlan, part_plan, step_parts)
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.movement import Routine
+from husky_assembly_teleop.shared.assembly_planning.step_plan import with_timing
 from husky_assembly_teleop.shared.assembly_planning.route_result import RouteResult
 from husky_assembly_teleop.shared.assembly_planning.servo_route import ServoStep
 from husky_assembly_teleop.shared.assembly_planning.steps import operator_steps
@@ -192,6 +194,24 @@ def test_a_motion_is_sent_on_exec_arrives_and_is_recorded():
     # * Where the robot stood and when, at the part's start and end.
     assert record["exec"]["ros_time_start"] < record["exec"]["ros_time_end"]
     assert len(record["exec"]["base_at_start"]) == 7 and len(record["exec"]["base_at_end"]) == 7
+
+
+def test_a_plan_timed_where_it_was_made_is_sent_stretched_and_not_timed_again(monkeypatch):
+    """A route with its timing (`with_timing`): Exec sends its samples at the motion time and times nothing itself."""
+    lab = Lab()
+    request = lab.request()
+    request = replace(request, route=with_timing(request.route), traj_time=4.0)
+
+    def timed_again(*_args, **_kwargs):
+        raise AssertionError("the plan was timed again at Exec")
+    monkeypatch.setattr(sequences_module, "motion_command", timed_again)
+    monkeypatch.setattr(exec_module, "motion_command", timed_again)
+    result, _held = execute(lab, request)
+    assert result.status == DONE, result.reason
+    message, = lab.cindy._multi_arm.messages
+    left = message.trajectory1.points
+    assert np.allclose([point.positions for point in left], request.route.timing.positions[:, :6], atol=1e-12)
+    assert left[-1].time_from_start.sec + left[-1].time_from_start.nanosec * 1e-9 == pytest.approx(4.0)
 
 
 def test_a_restart_reads_the_finished_movements_back_from_the_run(tmp_path):

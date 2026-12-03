@@ -32,6 +32,9 @@ differ, a path that can't be timed failed only at Exec, and every timing blocked
 
 ## Status
 
-- [ ] M1
-- [ ] M2
+- [x] M1 (320aa7fd), reviewed GOOD: the stretch checked numerically on a stop-and-go path up to 37x (cubic points
+  within 6e-17, speeds /r, accelerations /r^2). Its findings went into M2: a motion time that is not a number is
+  refused, a timing whose ends are not its route's is not used (`planned_timing`), the "not timed again" test
+  checks it.
+- [x] M2
 - [ ] M3

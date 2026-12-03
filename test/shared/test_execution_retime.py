@@ -349,11 +349,6 @@ def test_short_straight_moves_keep_the_limits():
                 assert_runs_within_limits(path, retime(path, asked))
 
 
-if __name__ == "__main__":
-    RANDOM_PATHS.write_text(json.dumps({str(dimensions): [searched_path(seed, dimensions).tolist() for seed in SEEDS]
-                                        for dimensions in (6, 12)}) + "\n")
-
-
 def test_a_stretched_timing_runs_the_same_curve_slower():
     """`lasting` keeps the samples: the cubic passes the same points, its acceleration over the stretch squared."""
     rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
@@ -370,3 +365,8 @@ def test_a_stretched_timing_runs_the_same_curve_slower():
         fastest.lasting(301.0)
     asked = retime(rows, 40.0)
     assert asked.duration == 40.0 and np.allclose(asked.velocities, fastest.lasting(40.0).velocities)
+
+
+if __name__ == "__main__":
+    RANDOM_PATHS.write_text(json.dumps({str(dimensions): [searched_path(seed, dimensions).tolist() for seed in SEEDS]
+                                        for dimensions in (6, 12)}) + "\n")

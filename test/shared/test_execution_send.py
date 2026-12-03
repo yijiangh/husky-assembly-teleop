@@ -10,7 +10,9 @@ from plugin_fakes import ArmDriver, FakeContext, fake_arm, fake_node, fake_robot
 
 from husky_assembly_teleop.robot_interface.robot_lease import take_lease
 from husky_assembly_teleop.shared.execution.send import (ARRIVED, ARRIVE_MARGIN, DRY_RUN, ENDED, HOLD_NOT_SENT,
-                                                         REFUSED, STOPPED, TIMEOUT, motion_command, send_motion)
+                                                         REFUSED, STOPPED, TIMEOUT, motion_command, planned_command,
+                                                         send_motion)
+from husky_assembly_teleop.shared.execution.retime import retime
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 
 pytestmark = pytest.mark.safety
@@ -82,6 +84,30 @@ def test_one_arm_goes_alone_and_columns_are_matched_by_name():
     assert np.allclose(command.arms[0].positions[-1], target)
     assert lab.run(lab.alice, command).status == ARRIVED
     assert len(lab.alice.arms["ur_arm"]._trajectory.messages) == 1
+
+
+def test_a_planned_timing_is_sent_stretched_and_a_move_to_its_start_goes_first():
+    """The plan's samples at the motion time; arms 1° off its start first move there, resting where the two meet."""
+    names, rows = cindy_path()
+    timing = retime(rows)
+    command = planned_command("a200-0806", CINDY_ARMS, names, timing, 2.0 * timing.duration, rows[0])
+    assert command.duration == 2.0 * timing.duration and command.minimum == timing.minimum
+    assert np.array_equal(command.arms[0].positions, timing.positions[:, :6])
+    assert np.allclose(command.arms[1].velocities, timing.velocities[:, 6:] / 2.0)
+    here = rows[0].copy()
+    here[1] += np.radians(1.0)
+    led = planned_command("a200-0806", CINDY_ARMS, names, timing, 2.0 * timing.duration, here)
+    lead = len(led.arms[0].positions) - len(timing.positions)
+    assert lead > 0 and np.array_equal(led.arms[0].positions[0], here[:6])
+    assert np.array_equal(led.arms[0].positions[lead:], timing.positions[:, :6])
+    assert not np.any(led.arms[0].velocities[lead]) and not np.any(led.arms[1].velocities[lead])
+    step = command.duration / (len(timing.positions) - 1)
+    assert np.isclose(led.duration, command.duration + lead * step) and led.minimum == timing.minimum + lead * step
+    # * Columns are matched by name, as `motion_command`'s: the right arm's first, each arm still gets its own.
+    order = [*range(6, 12), *range(6)]
+    swapped = planned_command("a200-0806", CINDY_ARMS, [names[i] for i in order], retime(rows[:, order]), 0.0,
+                              rows[0, order])
+    assert np.allclose(swapped.arms[0].positions, command.arms[0].positions)
 
 
 @pytest.mark.parametrize("arms, names, why", [

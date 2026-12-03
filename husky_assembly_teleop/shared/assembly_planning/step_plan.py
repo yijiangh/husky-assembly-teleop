@@ -6,7 +6,7 @@ authored ones: an insert from where the transfer's servo left the flanges, a ret
 axis. `with_timing` times a found route at full speed where it was planned (any thread); `timed_route` stretches that
 timing to a motion time, instantly.
 
-! Main thread, but `with_timing`: the snapshot is taken by the caller there.
+! Main thread, except `with_timing`: the snapshot is taken by the caller there.
 """
 
 from __future__ import annotations
@@ -15,9 +15,10 @@ import math
 from dataclasses import replace
 from typing import TYPE_CHECKING, Callable
 
+import numpy as np
 from scaffolding_assembly_core.robot import RobotObject
 
-from ..execution.retime import RetimeError, retime
+from ..execution.retime import Retimed, RetimeError, retime
 from ..execution.servo import carried_insert_goals, flange_poses, flange_side
 from ..planner.timed_path import TimedPath
 from .movement import Routine, classify
@@ -87,14 +88,25 @@ def with_timing(route: RouteResult) -> RouteResult:
         return route
 
 
+def planned_timing(route: RouteResult) -> Retimed | None:
+    """The route's timing (`RouteResult.timing`), if it is still of the route's path: the same first and last rows."""
+    timing, trajectory = route.timing, route.result.trajectory
+    if timing is None or trajectory is None:
+        return None
+    rows = np.asarray(trajectory.positions, dtype=float)
+    same = (timing.positions.shape[1] == rows.shape[1] and np.array_equal(timing.positions[0], rows[0])
+            and np.array_equal(timing.positions[-1], rows[-1]))
+    return timing if same else None
+
+
 def timed_route(route: RouteResult, seconds: float) -> tuple[TimedPath, float] | str:
     """A route timed for the arms to take `seconds`, and the shortest time they allow; or why it can't be.
 
     Its planned timing stretched (`Retimed.lasting`, instant), else timed now (`retime`, tens of ms).
     """
+    timing = planned_timing(route)
     try:
-        timed = (route.timing.lasting(seconds) if route.timing is not None
-                 else retime(route.result.trajectory.positions, seconds))
+        timed = timing.lasting(seconds) if timing is not None else retime(route.result.trajectory.positions, seconds)
     except RetimeError as error:
         rows = route.result.trajectory.positions
         if rows[0] == rows[-1]:

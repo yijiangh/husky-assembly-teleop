@@ -60,8 +60,8 @@ _CUT_BATCH = 60_000
 #: Turns below this, radians, are straight (collinear waypoints).
 _STRAIGHT = 1e-9
 #: Rows within this of the last row kept, radians on every joint, repeat it: IK noise, not a corner to stop at. The
-#: path without them is within _SAME of the planned one, so the corner cut is held to CORNER_CUT - _SAME.
-_SAME = 1e-5
+#: path without them is within SAME_ROW of the planned one, so the corner cut is held to CORNER_CUT - SAME_ROW.
+SAME_ROW = 1e-5
 #: Lines and grid intervals shorter than this, radians, are rounding errors and left out.
 _TINY = 1e-9
 
@@ -105,11 +105,13 @@ class Retimed:
         (corner cut, speed, acceleration) holds for it too; only the duration is checked again.
 
         Raises:
-            RetimeError: If it would take over TRAJECTORY_MAX_DURATION.
+            RetimeError: If `seconds` is not a number, or it would take over TRAJECTORY_MAX_DURATION.
         """
+        if not math.isfinite(seconds):
+            raise RetimeError(f"a motion time of {seconds} s")
         duration = max(float(seconds), self.minimum)
         if duration > TRAJECTORY_MAX_DURATION:
-            raise RetimeError(f"the move would take {duration:.0f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s a "
+            raise RetimeError(f"the move would take {duration:.1f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s a "
                               f"trajectory may last")
         return replace(self, velocities=self.velocities * (self.duration / duration), duration=duration)
 
@@ -398,7 +400,7 @@ def executed_limits(positions: np.ndarray, velocities: np.ndarray, step: float) 
 # --- --- --- --- --- STEPS --- --- --- --- ---
 
 def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
-    """The path without repeated rows (within _SAME), checked: at least two rows, finite, within the UR joint limits.
+    """The path without repeated rows (within SAME_ROW), checked: at least two rows, finite, within the UR joint limits.
 
     The last row stays exactly the path's end. Rows a hair apart would make a corner too tight to round: a stop.
 
@@ -419,10 +421,10 @@ def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
         raise RetimeError(f"row {row} puts joint {column} at {rows[row, column]:.3f} rad, past the UR limits")
     kept = [rows[0]]
     for row in rows[1:]:
-        if np.max(np.abs(row - kept[-1])) > _SAME:
+        if np.max(np.abs(row - kept[-1])) > SAME_ROW:
             kept.append(row)
     if len(kept) < 2 and np.max(np.abs(rows[-1] - rows[0])) > _TINY:
-        # * A move under _SAME on every joint (a servo's last correction) is still a move: its two ends.
+        # * A move under SAME_ROW on every joint (a servo's last correction) is still a move: its two ends.
         kept.append(rows[-1])
     if len(kept) < 2:
         raise RetimeError("the path does not move")
@@ -538,8 +540,8 @@ def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: l
     Each interval between samples is measured at points at most about _CUT_STEP apart, against the polyline's
     segments beside its stretch of curve, with a margin. Fewer segments can only overstate the distance. Between two
     points the cubic is at most half their gap plus its bend (dt^2 * SPLIT_ACCELERATION / 8, checked first) from
-    either, which is added; so is _SAME, for the repeated rows `_distinct` left out. Intervals are measured a batch at
-    a time (Exec times the path on the monitor's loop).
+    either, which is added; so is SAME_ROW, for the repeated rows `_distinct` left out. Intervals are measured a batch
+    at a time, so memory stays bounded.
     """
     p, v = timed.positions, timed.velocities
     worst, sample = 0.0, 0
@@ -578,7 +580,7 @@ def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: l
             worst = max(worst, float(np.max(np.max(np.min(off, axis=2), axis=1) + gap / 2.0)))
             first += size
         sample += len(s) - 1
-    return worst + _SAME
+    return worst + SAME_ROW
 
 
 def _check_size(timed: Retimed) -> None:
