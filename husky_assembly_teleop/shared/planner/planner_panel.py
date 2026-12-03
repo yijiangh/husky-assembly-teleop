@@ -378,6 +378,7 @@ class PlannerPanel(HuskyPlugin):
         if self._playing and plan is not None and plan.path is not None:
             self._t = min(self._t + elapsed, plan.path.duration)
             self._playing = self._t < plan.path.duration
+            self._used.keep()  # * the ghosts stay while the preview plays
         moved = self.target_change(ctx, plan) if plan is not None and plan.state == "ready" else ""
         if moved and moved != self._target_moved:
             self._say(moved)

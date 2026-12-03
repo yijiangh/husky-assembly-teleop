@@ -45,3 +45,8 @@ differ, a path that can't be timed failed only at Exec, and every timing blocked
   arm planner panel past 300 s is refused only when sent (as before).
 - [x] M3 (da8f86a7), reviewed GOOD: `ArmPath.along` times with `retime` and keeps the timing; `slowed` stretches as before; the guide's
   arm-planner routes carry it (`arm_path_route(timing=...)`); docs say so.
+- [x] Ghosts (93211a04): a playing preview keeps its ghosts past `ghost_timeout` (`RecentUse.keep`) without taking
+  them from another plugin.
+- Per-pair clearance (a commit's stop distance per pair, not the plan's smallest for everything): `hs/pair-clearance`,
+  `2026-12-03_pair_clearance.md`; not part of this landing.
+
