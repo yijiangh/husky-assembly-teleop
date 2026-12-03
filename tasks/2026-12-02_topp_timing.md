@@ -69,10 +69,12 @@ against 11-22 °/s² in the lab moves of 24 Nov (about 0.3 s at starts, ends and
 commands, so a sim run checks the controller's cubic, never the arm. The observer's 20 Hz joints of 24 Nov follow
 the old profile ~0.2 s late, within ~1° (its receive-time stamps jitter 19-204 ms: it cannot resolve acceleration).
 
-- [ ] The acceleration limit as a run setting, so the first lab session runs at half (30 °/s²) and steps up.
+- [x] A gentler default: the timing aims at TARGET_ACCELERATION (30 °/s²) and the controller's cubic is checked
+  against SPLIT_ACCELERATION = JOINT_PATH_MAX_ACCELERATION (60 °/s², was 90). The six moves above take 0.3-1.1 s
+  longer (B35's carry 20.0 s), still without a stop; their cubic peaks at 30-49 °/s².
 - [ ] The guide's `timed_route` off the monitor's loop (~40-60 ms a call; it sends nothing in that tick).
 - [ ] Fake lab with the final code: a held transfer, an insert and retreat, a free move.
-- [ ] `toppra` 0.6.11 on the lab PC (its numpy).
+- [x] `toppra` 0.6.11 in the README's install lines; on the lab PC with the next install (its numpy).
 - [ ] Lab: half acceleration, then full; `ros2 bag` of every arm's `joint_states` at full rate; old against new
   timing on the same held transfers (B35, B36), wrenches compared.
 - [ ] `pytest -m ""`, merge into `core-port`, push.

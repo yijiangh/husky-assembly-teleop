@@ -20,8 +20,8 @@ from scaffolding_assembly_core.geometry import Pose, compose, invert
 from scaffolding_assembly_core.kinematics import link_poses
 from scaffolding_assembly_core.robot import FLANGE_SUFFIX
 
-from ...robot_interface.arm import JOINT_MOVE_MAX_SPEED, JOINT_PATH_MAX_ACCELERATION
-from .retime import cubic_accelerations
+from ...robot_interface.arm import JOINT_MOVE_MAX_SPEED
+from .retime import TARGET_ACCELERATION, cubic_accelerations
 
 #: A limit counts as holding the motion back where it is used to at least this share.
 BINDING = 0.9
@@ -67,7 +67,7 @@ class TimingProfile:
 
 def profile(positions: np.ndarray, velocities: np.ndarray, duration: float, names: Sequence[str],
             held_urdf: Path | None = None, *, max_speed: float = JOINT_MOVE_MAX_SPEED,
-            max_acceleration: float = JOINT_PATH_MAX_ACCELERATION) -> TimingProfile:
+            max_acceleration: float = TARGET_ACCELERATION) -> TimingProfile:
     """Profile a timed path.
 
     Args:

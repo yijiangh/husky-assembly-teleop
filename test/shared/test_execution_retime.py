@@ -290,7 +290,7 @@ def test_a_dense_held_transfer_runs_without_stopping():
     rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
     for asked in (0.0, 10.0, 40.0):
         timed = retime(rows, asked)
-        assert timed.stops == (0, len(rows) - 1) and timed.minimum < 20.0
+        assert timed.stops == (0, len(rows) - 1) and timed.minimum < 21.0
         assert np.all(np.max(np.abs(timed.velocities[1:-1]), axis=1) > 0.0)
         assert_runs_within_limits(rows, timed)
 

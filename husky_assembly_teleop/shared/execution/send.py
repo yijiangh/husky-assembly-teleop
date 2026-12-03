@@ -23,11 +23,11 @@ import numpy as np
 
 from ...config import short_serial
 from ...plugin_api.concurrency import WaitTimeout
-from ...robot_interface.arm import JOINT_PATH_MAX_ACCELERATION, JOINT_STATE_MAX_AGE
+from ...robot_interface.arm import JOINT_STATE_MAX_AGE
 from ...robot_interface.refusal import newest_reason
 from ...robot_interface.soft_stop import MotionRefused
 from ..assembly_planning.joints import arm_joint_names
-from .retime import retime
+from .retime import TARGET_ACCELERATION, retime
 from .retime import constant_speed as even_speed
 
 if TYPE_CHECKING:
@@ -83,7 +83,7 @@ class MotionCommand:
     minimum: float
     requested: float
     travel: float
-    acceleration: float = JOINT_PATH_MAX_ACCELERATION
+    acceleration: float = TARGET_ACCELERATION
 
     def as_record(self) -> dict:
         """The command as JSON values: what is sent, sample by sample."""

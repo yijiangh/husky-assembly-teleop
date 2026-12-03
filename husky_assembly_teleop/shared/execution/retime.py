@@ -31,9 +31,12 @@ from ...robot_interface.arm import (JOINT_MOVE_MAX_SPEED, JOINT_MOVE_WAYPOINT_SP
                                     TRAJECTORY_MAX_DURATION, TRAJECTORY_MAX_JOINT_ACCELERATION,
                                     TRAJECTORY_MAX_JOINT_SPEED, TRAJECTORY_MAX_WAYPOINTS, UR_JOINT_LIMITS)
 
-#: The most the controller's cubic may accelerate a joint, rad/s^2: 1.5 times the design acceleration, still below the
-#: arm's own limit (TRAJECTORY_MAX_JOINT_ACCELERATION). Over it, the path is timed again with a lower limit.
-SPLIT_ACCELERATION = 1.5 * JOINT_PATH_MAX_ACCELERATION
+#: The most the controller's cubic may accelerate a joint, rad/s^2: the design acceleration, half the arm's own limit
+#: (TRAJECTORY_MAX_JOINT_ACCELERATION). Over it, the path is timed again with a lower limit.
+SPLIT_ACCELERATION = JOINT_PATH_MAX_ACCELERATION
+#: The acceleration the timing aims at, rad/s^2: half of SPLIT_ACCELERATION, since the cubic between samples
+#: accelerates up to ~1.4 times what the curve asks.
+TARGET_ACCELERATION = 0.5 * SPLIT_ACCELERATION
 #: The furthest any joint of the controller's cubic may be from the planned polyline, radians (max over joints).
 CORNER_CUT = np.radians(0.05)
 #: How far a corner's arc may be from the corner, radians (distance in joint space, so no joint is further).
@@ -88,7 +91,7 @@ class Retimed:
     duration: float
     minimum: float
     stops: tuple[int, ...]
-    acceleration: float = JOINT_PATH_MAX_ACCELERATION
+    acceleration: float = TARGET_ACCELERATION
 
     @property
     def times(self) -> np.ndarray:
@@ -252,14 +255,15 @@ class _Curve(AbstractGeometricPath):
 
 
 def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed: float = JOINT_MOVE_MAX_SPEED,
-           max_acceleration: float = JOINT_PATH_MAX_ACCELERATION, spacing: float = SPACING) -> Retimed:
+           max_acceleration: float = TARGET_ACCELERATION, spacing: float = SPACING) -> Retimed:
     """Time a joint path: as fast as the limits allow, or slower to last `duration`.
 
     Args:
         path: Joint rows (N x D), radians; the first is where the arm is.
         duration: Seconds the operator asks for; only longer than the minimum slows the move.
         max_speed: Fastest any joint moves, rad/s.
-        max_acceleration: Largest acceleration of any joint, rad/s^2.
+        max_acceleration: The acceleration any joint is timed with, rad/s^2; the controller's cubic between samples
+            may reach SPLIT_ACCELERATION.
         spacing: Seconds between samples.
 
     Returns:
