@@ -69,7 +69,7 @@ class FakeCtx:
                                 tracking_valid=True, tracked=True)
         self.world = SimpleNamespace(robots={SERIAL: SimpleNamespace(
             config=SimpleNamespace(serial=SERIAL), arms={ARM: arm}, base=SimpleNamespace(mocap_id=5, state=mocap),
-            lease=None)})
+            lease=None, hold=lambda: {ARM: arm.hold()})})
         robot = RobotObject(robot_id(SERIAL), SimpleNamespace(movable_joints=()), pose(0.0, 0.0, 0.0), {})
         self.scene = SimpleNamespace(snapshot=Scene(robots={robot.id: robot}))
         self.kinematics = SimpleNamespace(joints=lambda _serial: self.joints,

@@ -4,9 +4,11 @@ Send one motion to a robot's arms and watch it until it arrives, stops short, ti
 `motion_command` times a planned path (`retime`) and splits it per arm by joint name; `send_motion` sends it, both arms
 of a two-arm robot together, then waits until the time is up and every arm is at its end.
 
-- Every ending but arriving holds every arm of the robot: a timeout, a stop short of the end, something else moving
-  (`watch`), the caller's `until`, a cancel (re-raised). A hold an arm refuses (stale joints) makes the outcome
-  HOLD_NOT_SENT, said loudly.
+- Every ending but arriving holds every arm of the robot (`HuskyRobotInterface.hold`: both arms of a two-arm robot
+  braked together by its arm relay): a timeout, a stop short of the end, something else moving (`watch`), the caller's
+  `until`, a cancel (re-raised). A hold an arm refuses (stale joints) makes the outcome HOLD_NOT_SENT, said loudly.
+- A two-arm motion sent to the arm relay as a goal (`robot.multi_arm_goal`) ends at once on its answer: REFUSED
+  if it did not run the motion, STOPPED (every arm held again) if it cut it short; both with the relay's line.
 - A dry run builds each arm's trajectory, so every check the arm runs before sending runs, and sends nothing.
 - A send the robot refuses by raising (soft stopped, or no lease: `MotionRefused`) is REFUSED.
 - ! Main thread, from a plugin task.
@@ -97,9 +99,9 @@ class SendOutcome:
     """How a motion ended.
 
     Attributes:
-        status: ARRIVED, REFUSED (nothing sent), TIMEOUT, STOPPED, INTERRUPTED (something else moved), ENDED (the
-            caller's `until` came true), HOLD_NOT_SENT (one of those, and an arm refused its hold: stop it with the
-            pendant or the e-stop) or DRY_RUN.
+        status: ARRIVED, REFUSED (nothing sent, or the arm relay refused it), TIMEOUT, STOPPED, INTERRUPTED (something
+            else moved), ENDED (the caller's `until` came true), HOLD_NOT_SENT (one of those, and an arm refused its
+            hold: stop it with the pendant or the e-stop) or DRY_RUN.
         reason: One line saying what happened.
         seconds: From sending to the end of the wait.
         end: Arm name -> its measured joints at the end, or None if nothing was sent.
@@ -209,12 +211,13 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         dry_run: Build every trajectory (all the arm's checks) and send nothing.
         watch: Checked every tick while the arms move: why the motion must stop (e.g. another robot moves), or "".
         progress: Filled in when a cancel cuts the send short (where the arms were, the holds), or None.
-        on_sent: Called once the trajectory went out, before the wait, e.g. to answer a commit.
+        on_sent: Called once the trajectory went out, before the wait (and before the arm relay's answer), e.g. to
+            answer a commit.
         until: Checked every tick while the arms move: True ends the motion early, every arm held (ENDED).
 
     Returns:
-        SendOutcome: ARRIVED, REFUSED (nothing sent), TIMEOUT, STOPPED, INTERRUPTED or ENDED (all held),
-            HOLD_NOT_SENT, or DRY_RUN.
+        SendOutcome: ARRIVED, REFUSED (nothing sent, or refused by the arm relay a tick or more later), TIMEOUT,
+            STOPPED, INTERRUPTED or ENDED (all held), HOLD_NOT_SENT, or DRY_RUN.
 
     Raises:
         asyncio.CancelledError: When cancelled; every arm was held first (`progress` says whether each hold went out).
@@ -244,6 +247,8 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
     if not sent:
         return SendOutcome(REFUSED, f"{short_serial(serial)} refused the trajectory: {newest_reason(*arms.values())}")
     started = ctx.now()
+    # * The arm relay's answers to a two-arm motion, arriving while we wait; None on the old topic and for one arm.
+    goal = robot.multi_arm_goal if len(command.arms) == 2 else None
     ctx.log_info(f"{serial}: moving {', '.join(arms)}, {command.duration:.1f} s")
     if on_sent is not None:
         on_sent()
@@ -255,12 +260,15 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         return {name: _gap(arm.joint_vector(), ends[name]) for name, arm in arms.items()}
 
     def finished() -> bool:
-        """Arrived, stopped short once the time is up, interrupted or ended; says once when joint states stop coming."""
+        """Arrived, stopped short once the time is up, interrupted or ended; says once when joint states stop coming.
+
+        A goal the arm relay refused or cut short is finished at once.
+        """
         nonlocal lost, interrupted, ended
         now = ctx.now()
         interrupted = watch() if watch is not None else ""
         ended = not interrupted and until is not None and until()
-        if interrupted or ended:
+        if interrupted or ended or (goal is not None and (goal.refused or goal.cut_short)):
             return True
         stale = [name for name, arm in arms.items()
                  if arm.state.last_update_time is None or now - arm.state.last_update_time > JOINT_STATE_MAX_AGE]
@@ -306,6 +314,10 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         return held(INTERRUPTED, interrupted)
     if ended:
         return held(ENDED, "ended by the caller")
+    if goal is not None and goal.refused:
+        return SendOutcome(REFUSED, f"{short_serial(serial)}'s arm relay refused the motion: {goal.message}")
+    if goal is not None and goal.cut_short:
+        return held(STOPPED, f"the arm relay stopped the motion: {goal.message}")
     gaps = errors()
     if max(gaps.values()) < ARRIVED_TOLERANCE:
         return _outcome(ARRIVED, f"arrived, end within {math.degrees(max(gaps.values())):.2f}°",
@@ -327,13 +339,13 @@ def _dry_run(ctx: PluginContext, command: MotionCommand, arms: dict) -> SendOutc
 
 
 def _hold(ctx: PluginContext, robot: HuskyRobotInterface, why: str) -> dict[str, bool]:
-    """Hold every arm of the robot where it is; each arm logs whether its hold went out.
+    """Hold every arm of the robot where it is (`HuskyRobotInterface.hold`); the robot logs how.
 
     Returns:
         dict[str, bool]: Arm name -> whether its hold was sent.
     """
     ctx.log_warn(f"{robot.config.serial}: {why}: holding every arm")
-    return {name: bool(arm.hold()) for name, arm in robot.arms.items()}
+    return robot.hold()
 
 
 def _not_held(serial: str, arms: Sequence[str], why: str, log: Callable[[str], None] | None = None) -> str:

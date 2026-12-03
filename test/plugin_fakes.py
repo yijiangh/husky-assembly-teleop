@@ -5,8 +5,9 @@ Run the plugin's tasks inside `asyncio.run`; `step(t)` changes the world each ti
 
 Robots: `fake_arm` and `fake_robot` are the real `ArmInterface` and `HuskyRobotInterface` without ROS, so every check
 they run is the real one; their publishers keep what is sent (`Published`), and an `ArmDriver` moves an arm along what
-it was sent, feeding its joint states and the safety sync's status as the robot would. `fake_robotiq` and
-`fake_scaffolding` are the real tool interfaces, answered by a `RobotiqDriver` and a `ScaffoldingDriver`.
+it was sent, feeding its joint states and the safety sync's status as the robot would. A two-arm robot has no relay
+(its motions go out on the old topic, each arm holds by itself) until a `RelayDriver` gives it one. `fake_robotiq`
+and `fake_scaffolding` are the real tool interfaces, answered by a `RobotiqDriver` and a `ScaffoldingDriver`.
 
 Leases: a fake robot's parts share its soft-stop latch and its robot lease slot, free at first, as on a real robot.
 Code that sends to them takes the lease as the monitor's plugins do (`FakeContext.take_lease`, the real one), or a
@@ -24,11 +25,14 @@ from typing import Any, Callable, Iterator, Sequence
 import numpy as np
 from action_msgs.msg import GoalStatus
 from controller_manager_msgs.srv import SwitchController
+from crl_husky_msgs.action import FollowMultiArmTrajectory
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import ParameterType, ParameterValue
-from robot_fakes import TEST_LEASE, Client, Future
+from robot_fakes import TEST_LEASE, ActionClient, Client, Future, Timer
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
+from std_srvs.srv import Trigger
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from husky_assembly_teleop.config import ArmConfig, RobotConfig
 from husky_assembly_teleop.plugin_api.concurrency import WaitTimeout
@@ -44,7 +48,7 @@ from husky_assembly_teleop.robot_interface.end_effectors import (RobotiqGripper,
 from husky_assembly_teleop.robot_interface.event import Event
 from husky_assembly_teleop.robot_interface.frames import HUSKY_FRAME, MOCAP_FRAME, fixed_transform
 from husky_assembly_teleop.robot_interface.mocap_state import MARKER_ERROR_WINDOW
-from husky_assembly_teleop.robot_interface.robot import HuskyRobotInterface
+from husky_assembly_teleop.robot_interface.robot import HOLD_ANSWER_DEADLINE, HuskyRobotInterface
 from husky_assembly_teleop.robot_interface.robot_lease import LeaseSlot, leased
 from husky_assembly_teleop.robot_interface.soft_stop import SoftStopLatch
 from husky_assembly_teleop.robot_interface.ur_frames import BASE_LINK_FROM_UR_BASE
@@ -804,6 +808,84 @@ class ArmDriver:
         q.x, q.y, q.z, q.w = map(float, (BASE_LINK_FROM_UR_BASE.inv() * Rotation.from_quat(reported.orientation))
                                  .as_quat())
         self.arm._on_tcp_pose(message)
+
+
+class RelayDriver:
+    """The on-board relay of a fake two-arm robot: takes its goals and its holds at the tick after they are sent.
+
+    A goal it runs reaches each arm as a trajectory of its own (`arm._trajectory.messages`, which an `ArmDriver`
+    follows), gets feedback every tick, and ends SUCCESSFUL once its time is up. A hold brakes both arms the same
+    way with a one-point trajectory and ends the running goal HELD. `tick` also runs the robot's hold deadline.
+
+    Attributes:
+        client: The robot's action client; `client.ready` False: no action server, so motions go out on the topic.
+        holds: The robot's hold service client; `holds.ready` False: no hold service.
+        accept: Whether goals are taken.
+        refuse: A result status every taken goal ends with at once, nothing moving, or None.
+        hold_answer: What a hold is answered: True (both arms braked), False (refused, nothing sent) or None (never).
+        held: How many holds braked the arms.
+    """
+
+    #: The lines the relay answers with.
+    REFUSED, HOLDS, STALE = "refused by the fake relay", "both arms braking", "joint states are stale"
+
+    def __init__(self, robot: HuskyRobotInterface):
+        """Give `robot` a relay that is up."""
+        self.robot, self.accept, self.refuse, self.hold_answer, self.held = robot, True, None, True, 0
+        self.client = robot._follow = ActionClient()
+        self.holds = robot._relay_hold = Client()
+        self.timer = robot._hold_timer = Timer(HOLD_ANSWER_DEADLINE, robot._on_hold_deadline,
+                                               lambda: robot._node.get_clock().now().nanoseconds * 1e-9)
+        self.timer.cancel()
+        #: The running goal and when it ends, or None; how many goals and holds were answered.
+        self._running, self._goals, self._holds = None, 0, 0
+
+    def tick(self, t: float) -> None:
+        """Answer what was sent since the last tick, feed and end the running goal, run the hold deadline."""
+        for sent in self.client.goals[self._goals:]:
+            self._take(sent, t)
+        self._goals = len(self.client.goals)
+        if self.hold_answer is not None:
+            for call in self.holds.calls[self._holds:]:
+                if self.hold_answer:
+                    self.end(FollowMultiArmTrajectory.Result.HELD, self.HOLDS)
+                call.answer(Trigger.Response(success=self.hold_answer,
+                                             message=self.HOLDS if self.hold_answer else self.STALE))
+            self._holds = len(self.holds.calls)
+        if self._running is not None:
+            sent, end = self._running
+            sent.feedback(FollowMultiArmTrajectory.Feedback(speed_scaling1=1.0, speed_scaling2=1.0))
+            if t >= end:
+                self._running = None
+                sent.finish(FollowMultiArmTrajectory.Result(message="both arms arrived"))
+        self.timer.tick()
+
+    def end(self, status: int, message: str) -> None:
+        """Brake both arms, and end the running goal, if any, with `status` and `message`."""
+        self.held += 1
+        for arm in self.robot.arms.values():
+            point = JointTrajectoryPoint(positions=[float(value) for value in arm.joint_vector()])
+            point.time_from_start.nanosec = int(0.1e9)
+            arm._trajectory.messages.append(JointTrajectory(points=[point]))
+        if self._running is not None:
+            sent, self._running = self._running[0], None
+            sent.finish(FollowMultiArmTrajectory.Result(status=status, message=message))
+
+    def _take(self, sent, t: float) -> None:
+        """Answer one goal: not taken, ended at once with `refuse`, or run on both arms."""
+        if not self.accept:
+            sent.reject()
+            return
+        sent.accept()
+        status = FollowMultiArmTrajectory.Result.INVALID if self._running is not None else self.refuse
+        if status is not None:
+            sent.finish(FollowMultiArmTrajectory.Result(status=status, message=self.REFUSED))
+            return
+        halves = (sent.goal.trajectory1, sent.goal.trajectory2)
+        for arm, half in zip(self.robot.arms.values(), halves):
+            arm._trajectory.messages.append(half)
+        last = halves[0].points[-1].time_from_start
+        self._running = (sent, t + last.sec + last.nanosec * 1e-9)
 
 
 class MocapDriver:

@@ -622,7 +622,7 @@ class MovementExecPlugin(HuskyPlugin):
         Returns:
             ExecResult: FAILED, or HOLD_NOT_SENT when an arm refused its hold.
         """
-        holds = {name: bool(arm.hold()) for name, arm in job.robot.arms.items()}
+        holds = job.robot.hold()
         refused = [name for name, sent in holds.items() if not sent]
         job.ctx.log_error(f"Exec {job.request.label} raised; holding every arm of {job.who}:\n"
                           f"{traceback.format_exc()}")

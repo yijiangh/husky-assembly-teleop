@@ -1,7 +1,8 @@
 """
 One physical robot: its base, its arms, and the state they measure together.
 
-Only what concerns all arms at once lives here: the multi-arm trajectory and the multi_arm_safety_sync calls.
+Only what concerns all arms at once lives here: the two-arm motion and hold through the on-board relay, and the
+multi_arm_safety_sync calls.
 """
 
 from __future__ import annotations
@@ -11,13 +12,14 @@ from functools import partial
 from typing import Sequence
 
 import numpy as np
+from crl_husky_msgs.action import FollowMultiArmTrajectory
 from crl_husky_msgs.msg import MultiArmTrajectory, SafetySyncStatus, SimulatedPart
 from rclpy.node import Node
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from std_srvs.srv import Trigger
 
 from ..config import RobotConfig
-from .arm import ArmInterface, ArmState
+from .arm import SCALED_JOINT_TRAJECTORY_CONTROLLER, ArmInterface, ArmState
 from .base import PLATFORM_VELOCITY_CONTROLLER, BaseInterface, BaseState
 from .frames import HUSKY_FRAME, MOCAP_FRAME, fixed_transform
 from scaffolding_assembly_core.geometry import Pose, compose, invert
@@ -30,6 +32,44 @@ from .soft_stop import SoftStopLatch
 
 #: On-board node that runs or stops all arms together.
 SAFETY_SYNC = "MultiArmSafetySync"
+#: The arm relay: the on-board node that starts both arms' trajectories in one control cycle and brakes them together.
+RELAY = "MultiArmRelay"
+#: Seconds the relay has to answer a hold before each arm is sent its own: a round trip over wifi plus a few ticks.
+HOLD_ANSWER_DEADLINE = 0.2
+#: Result statuses of a goal the relay never ran.
+_REFUSED = (FollowMultiArmTrajectory.Result.SPEED_SCALING_DIFFERS, FollowMultiArmTrajectory.Result.ARM_REJECTED,
+            FollowMultiArmTrajectory.Result.INVALID)
+
+
+@dataclass
+class MultiArmGoal:
+    """A two-arm motion sent to the relay as an action goal, filled in as the relay's answers arrive.
+
+    ! The answers come a tick or more after sending: while `accepted` and `status` are None, nothing is known yet.
+
+    Attributes:
+        accepted: Whether the relay took the goal; None until it answers.
+        feedback: The newest `FollowMultiArmTrajectory.Feedback`, or None before the first.
+        status: The result's status (a `FollowMultiArmTrajectory.Result` constant) once the goal ended, else None.
+        message: The relay's line for the operator, once the goal ended or was not taken.
+        error_codes: Each arm's `FollowJointTrajectory` result code, in arm order; 0 if it never ran.
+    """
+
+    accepted: bool | None = None
+    feedback: FollowMultiArmTrajectory.Feedback | None = None
+    status: int | None = None
+    message: str = ""
+    error_codes: tuple[int, int] = (0, 0)
+
+    @property
+    def refused(self) -> bool:
+        """bool: The relay did not run the motion: the goal was not taken, or ended with a refusing status."""
+        return self.accepted is False or self.status in _REFUSED
+
+    @property
+    def cut_short(self) -> bool:
+        """bool: The relay ended the motion before its end and held both arms (any other unsuccessful status)."""
+        return self.status not in (None, FollowMultiArmTrajectory.Result.SUCCESSFUL) and not self.refused
 
 
 @dataclass
@@ -74,10 +114,19 @@ class HuskyRobotInterface:
             sent without it.
         parked: Marked parked in Health: the snapshot takes it as known where it is (`stand_ins.parked`); leasing
             it unparks it.
+        multi_arm_goal: The newest two-arm motion if it went to the relay as a goal (`MultiArmGoal`); None if it
+            went out on the old topic, or before the first.
     """
 
     #: See the class's attributes; the Parked box in Health sets it.
     parked = False
+    multi_arm_goal: MultiArmGoal | None = None
+    #: The relay's action client, hold client and hold deadline timer; None on a robot without two arms.
+    _follow = _relay_hold = _hold_timer = None
+    #: The hold request the relay has not answered yet, or None.
+    _hold_asked = None
+    #: Whether the log already said that two-arm motions go out on the old topic.
+    _said_topic = False
 
     def __init__(self, node: Node, config: RobotConfig):
         """Build the base and one ArmInterface per configured arm, without waiting for the robot.
@@ -133,11 +182,17 @@ class HuskyRobotInterface:
         self._stop_arms = self._ros.client(Trigger, f"{sync}/stop")
         self._resume_arms = self._ros.client(Trigger, f"{sync}/resume")
 
-        # * Only a two-arm robot has the on-board node that splits this message.
-        self._multi_arm = None
+        # * Only a two-arm robot has the on-board relay; the topic is for a robot whose relay has no action yet.
+        self._multi_arm = self._follow = self._relay_hold = self._hold_timer = None
         if len(self.arms) == 2:
+            relay = f"/{self.config.ros_namespace}/{RELAY}"
             self._multi_arm = self._ros.publisher(
                 MultiArmTrajectory, f"/{self.config.ros_namespace}/multi_arm_joint_trajectory")
+            self._follow = self._ros.action_client(FollowMultiArmTrajectory, f"{relay}/follow_trajectory")
+            self._relay_hold = self._ros.client(Trigger, f"{relay}/hold")
+            # * Runs only from a hold asked of the relay until its answer or the deadline (`hold`).
+            self._hold_timer = self._ros.timer(HOLD_ANSWER_DEADLINE, self._on_hold_deadline)
+            self._hold_timer.cancel()
 
     def reconnect(self) -> None:
         """Recreate every topic, service and action of this robot, keeping objects and state.
@@ -145,6 +200,9 @@ class HuskyRobotInterface:
         ! Main thread only, like every command.
         """
         self._node.get_logger().info(f"robot {self.config.serial}: reconnecting")
+        # ! A hold the relay has not answered would never be answered now: each arm gets its own first.
+        if self._hold_asked is not None:
+            self._hold_each("reconnecting before the relay answered the hold")
         self._ros.destroy_all()
         self._connect()
         self.base.reconnect()
@@ -282,6 +340,11 @@ class HuskyRobotInterface:
                                   velocities: dict[str, Sequence[Sequence[float]]] | None = None) -> bool:
         """Send one trajectory to each arm, started together; nothing is sent unless both pass their checks.
 
+        It goes to the relay as an action goal, whose answers `multi_arm_goal` keeps; without the relay's action
+        server it goes out on the old topic, which gives no answer (`multi_arm_goal` is None).
+
+        ! True only says it went out: the relay may still refuse the goal, a tick or more later (`MultiArmGoal`).
+
         Args:
             positions: Waypoints per arm name, as for `ArmInterface.build_trajectory`.
             duration: Total time for both, seconds.
@@ -314,10 +377,19 @@ class HuskyRobotInterface:
                                                     speeds.get(second.config.name))
         if first_trajectory is None or second_trajectory is None:
             return False
-        message = MultiArmTrajectory()
-        message.trajectory1 = first_trajectory
-        message.trajectory2 = second_trajectory
-        self._multi_arm.publish(message)
+        if self._follow is not None and self._follow.server_is_ready():
+            self.multi_arm_goal = goal = MultiArmGoal()
+            message = FollowMultiArmTrajectory.Goal(trajectory1=first_trajectory, trajectory2=second_trajectory)
+            self._follow.send_goal_async(message, feedback_callback=partial(self._on_goal_feedback, goal)) \
+                .add_done_callback(partial(self._on_goal_answer, goal))
+        else:
+            self.multi_arm_goal = None
+            if not self._said_topic:
+                self._said_topic = True
+                self._node.get_logger().warning(
+                    f"robot {self.config.serial}: no {RELAY} action server; two-arm motions go out on the old "
+                    f"topic, without the relay's answer (said once)")
+            self._multi_arm.publish(MultiArmTrajectory(trajectory1=first_trajectory, trajectory2=second_trajectory))
         # * Each arm's `trajectories_sent` fires as for a trajectory of its own, so recordings see two-arm motions too.
         first.trajectory_sent(first_trajectory, duration)
         second.trajectory_sent(second_trajectory, duration)
@@ -325,7 +397,124 @@ class HuskyRobotInterface:
         second.mark_executing()
         return True
 
+    def hold(self) -> dict[str, bool]:
+        """Stop every arm where it is and keep it there; the relay brakes both arms of a two-arm robot together.
+
+        - The relay is asked when both arms run the trajectory controller and its hold service is up. Until it
+          answers nothing else is sent; each arm's own `hold` goes out as soon as it refuses, or when it has not
+          answered HOLD_ANSWER_DEADLINE after the request (a motion sent in between is then held too).
+        - In every other case each arm's own `ArmInterface.hold` goes out at once.
+        - ! Needs no lease and never raises or waits, like `ArmInterface.hold`.
+
+        Returns:
+            dict[str, bool]: Arm name -> whether its hold went out. With the relay asked: whether the arm's own
+                hold could go out now too (a fresh joint state), so a True never rests on the relay alone.
+        """
+        log = self._node.get_logger()
+        try:
+            if self._relay_can_hold():
+                if self._hold_asked is None:
+                    log.warning(f"robot {self.config.serial}: hold: asking {RELAY} to brake both arms together")
+                    self._hold_asked = asked = self._relay_hold.call_async(Trigger.Request())
+                    self._hold_timer.reset()
+                    asked.add_done_callback(self._on_hold_answer)
+                return {name: arm.relay_holds() for name, arm in self.arms.items()}
+        except Exception as error:
+            log.error(f"robot {self.config.serial}: asking {RELAY} to hold failed: {error!r}")
+        return self._hold_each()
+
+    def _relay_can_hold(self) -> bool:
+        """Whether the relay's hold covers this robot now: two arms, both under the trajectory controller, it is up."""
+        return self._relay_hold is not None and all(
+            arm.controllers.is_active(SCALED_JOINT_TRAJECTORY_CONTROLLER) for arm in self.arms.values()) \
+            and self._relay_hold.service_is_ready()
+
+    def _hold_each(self, why: str = "") -> dict[str, bool]:
+        """Send each arm its own hold, dropping a request the relay has not answered; `why` is logged as an error.
+
+        Returns:
+            dict[str, bool]: Arm name -> whether its hold was sent (False too if it raised).
+        """
+        log = self._node.get_logger()
+        self._hold_asked = None
+        if why:
+            log.error(f"robot {self.config.serial}: {why}; holding each arm by itself")
+        holds = {}
+        for name, arm in self.arms.items():
+            try:
+                holds[name] = bool(arm.hold())
+            except Exception as error:
+                holds[name] = False
+                log.error(f"robot {self.config.serial}: HOLD of {name} failed: {error!r}")
+        try:
+            if self._hold_timer is not None:
+                self._hold_timer.cancel()
+        except Exception as error:
+            log.error(f"robot {self.config.serial}: the hold deadline could not be cancelled: {error!r}")
+        return holds
+
     # --- --- --- --- --- CALLBACKS (main thread) --- --- --- --- ---
+
+    def _on_hold_answer(self, future) -> None:
+        """The relay answered a hold: done if it held, else each arm gets its own; a late answer is ignored."""
+        if future is not self._hold_asked:
+            return
+        try:
+            response = future.result()
+            message = response.message if response is not None else "no answer"
+        except Exception as error:
+            response, message = None, str(error)
+        if response is not None and response.success:
+            self._hold_asked = None
+            self._hold_timer.cancel()
+            self._node.get_logger().info(f"robot {self.config.serial}: {RELAY} holds both arms: {message}")
+        else:
+            self._hold_each(f"{RELAY} did not hold ({message})")
+
+    def _on_hold_deadline(self) -> None:
+        """The relay did not answer a hold in time: each arm gets its own."""
+        if self._hold_asked is None:
+            self._hold_timer.cancel()
+            return
+        self._hold_each(f"{RELAY} did not answer the hold within {HOLD_ANSWER_DEADLINE:g} s")
+
+    def _on_goal_answer(self, goal: MultiArmGoal, future) -> None:
+        """Note whether the relay took a goal, and wait for the result of one it took."""
+        # ! Guarded: a raise here would reach the monitor's spin.
+        try:
+            handle = future.result()
+        except Exception as error:
+            handle, goal.message = None, f"the goal failed: {error}"
+        goal.accepted = handle is not None and bool(handle.accepted)
+        if not goal.accepted:
+            goal.message = goal.message or f"{RELAY} did not take the goal"
+            self._node.get_logger().error(f"robot {self.config.serial}: two-arm motion refused: {goal.message}")
+            return
+        try:
+            handle.get_result_async().add_done_callback(partial(self._on_goal_result, goal))
+        except Exception as error:
+            self._node.get_logger().error(f"robot {self.config.serial}: cannot wait for the two-arm motion's "
+                                          f"result: {error!r}")
+
+    def _on_goal_feedback(self, goal: MultiArmGoal, message) -> None:
+        """Keep a goal's newest feedback."""
+        goal.feedback = message.feedback
+
+    def _on_goal_result(self, goal: MultiArmGoal, future) -> None:
+        """Keep how a goal ended; a result that never came leaves it open, as on the old topic."""
+        log = self._node.get_logger()
+        try:
+            result = future.result().result
+        except Exception as error:
+            log.error(f"robot {self.config.serial}: no result for the two-arm motion: {error!r}")
+            return
+        goal.message, goal.error_codes = result.message, (int(result.error_code1), int(result.error_code2))
+        goal.status = int(result.status)
+        # ! Keep two separate log calls: rclpy raises if one call site changes severity.
+        if goal.status == FollowMultiArmTrajectory.Result.SUCCESSFUL:
+            log.info(f"robot {self.config.serial}: two-arm motion done: {goal.message}")
+        else:
+            log.error(f"robot {self.config.serial}: two-arm motion ended (status {goal.status}): {goal.message}")
 
     def _on_sync_status(self, message: SafetySyncStatus) -> None:
         """Hand each arm its entry of the sync's status, matched by namespace."""

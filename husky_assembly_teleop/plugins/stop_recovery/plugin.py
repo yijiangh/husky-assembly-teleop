@@ -491,8 +491,7 @@ class StopRecoveryPlugin(HuskyPlugin):
     @staticmethod
     def _hold(robot: HuskyRobotInterface) -> None:
         """Hold every arm of a robot where it is."""
-        for arm in robot.arms.values():
-            arm.hold()
+        robot.hold()
 
     def _cancel(self, ctx: PluginContext, serial: str) -> None:
         """Hold the robot and cancel its move back (intent)."""
