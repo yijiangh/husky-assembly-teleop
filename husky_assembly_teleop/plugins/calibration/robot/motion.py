@@ -162,7 +162,7 @@ class ArmMotion:
             raise RuntimeError(f"move to {what} not sent: {message}")
         self.procedure.doing = f"moving to {what}"
         try:
-            # ? The plan's duration is its preview's; the trajectory sent stops at every waypoint and takes longer.
+            # * The plan's duration is the trajectory's sent (its timing, stretched); twice it leaves the margin.
             await wait_holding(ctx, arm, lambda: arrived(arm, joints, ctx.now()),
                                2 * plan.path.duration + PLAN_MARGIN, f"the arm to reach {what}")
         except asyncio.CancelledError:

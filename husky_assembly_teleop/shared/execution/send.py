@@ -187,15 +187,16 @@ def planned_command(serial: str, arm_names: Sequence[str], joint_names: Sequence
     """A plan's own timing as a command: stretched to `traj_time` (`Retimed.lasting`), split per arm by joint name.
 
     Where the arms are not at the plan's start, a move there goes first, timed alone at full speed at the timing's
-    sample spacing and stretched as much as the plan: the whole command is the full-speed one, stretched. The arms
-    rest where the two meet. ! The caller bounds how far `here` may be from the start (`STALE_ARM`).
+    sample spacing; the two, resting where they meet, are stretched together to `traj_time`. The whole command is thus
+    a full-speed timing stretched, which every check of the timing covers. ! The caller bounds how far `here` may be
+    from the start (`STALE_ARM`).
 
     Args:
         serial: The robot.
         arm_names: Its configured arms, in its arm order.
         joint_names: The timing's columns.
-        timing: The plan's full-speed timing (`RouteResult.timing`), in `joint_names` order.
-        traj_time: Seconds asked for the plan; never faster than the timing's minimum. A move to the start adds to it.
+        timing: The plan's timing (`RouteResult.timing`), in `joint_names` order; taken at full speed.
+        traj_time: Seconds asked for, the move to the start included; never faster than the arms' limits allow.
         here: Where the arms are now, radians, in `joint_names` order.
 
     Returns:
@@ -205,21 +206,21 @@ def planned_command(serial: str, arm_names: Sequence[str], joint_names: Sequence
         ValueError: As `motion_command`, or if the move to the start can't be timed (`RetimeError`).
     """
     moving, columns = _arm_columns(serial, arm_names, joint_names, timing.positions)
-    timed = timing.lasting(traj_time)
+    fastest = timing.lasting(0.0)
     here = np.asarray(here, dtype=float)
-    start = timed.positions[0]
+    start = fastest.positions[0]
     if np.max(np.abs(here - start)) > SAME_ROW:
-        fastest = retime(np.vstack([here, start]), spacing=timing.duration / (len(timing.positions) - 1))
-        lead = fastest.lasting(fastest.duration * timed.duration / timing.duration)
-        timed = replace(timed, positions=np.vstack([lead.positions, timed.positions[1:]]),
-                        velocities=np.vstack([lead.velocities, timed.velocities[1:]]),
-                        duration=lead.duration + timed.duration, minimum=fastest.duration + timed.minimum,
-                        acceleration=min(lead.acceleration, timed.acceleration))
+        lead = retime(np.vstack([here, start]), spacing=fastest.duration / (len(fastest.positions) - 1))
+        seconds = lead.duration + fastest.duration
+        fastest = replace(fastest, positions=np.vstack([lead.positions, fastest.positions[1:]]),
+                          velocities=np.vstack([lead.velocities, fastest.velocities[1:]]), duration=seconds,
+                          minimum=seconds, acceleration=min(lead.acceleration, fastest.acceleration))
     else:
         # * Row 0 is where the arms are, so the trajectory starts without a jump.
-        positions = timed.positions.copy()
+        positions = fastest.positions.copy()
         positions[0] = here
-        timed = replace(timed, positions=positions)
+        fastest = replace(fastest, positions=positions)
+    timed = fastest.lasting(traj_time)
     timed = replace(timed, positions=timed.positions[:, columns], velocities=timed.velocities[:, columns])
     return _command(serial, moving, timed, traj_time, timed.positions)
 

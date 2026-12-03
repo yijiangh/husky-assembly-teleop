@@ -103,9 +103,11 @@ def test_a_planned_timing_is_sent_stretched_and_a_move_to_its_start_goes_first()
     assert lead > 0 and np.array_equal(led.arms[0].positions[0], here[:6])
     assert np.array_equal(led.arms[0].positions[lead:], timing.positions[:, :6])
     assert not np.any(led.arms[0].velocities[lead]) and not np.any(led.arms[1].velocities[lead])
-    step = command.duration / (len(timing.positions) - 1)
-    assert np.isclose(led.duration, command.duration + lead * step)
-    assert np.isclose(led.minimum, timing.minimum + lead * step / 2.0), "the fastest it could go, lead included"
+    assert led.duration == command.duration, "the motion time asked, the move to the start included"
+    assert np.isclose(led.minimum, timing.minimum + lead * timing.duration / (len(timing.positions) - 1))
+    # * A timing handed in already slowed is taken at full speed first: the same command.
+    assert np.allclose(planned_command("a200-0806", CINDY_ARMS, names, timing.lasting(30.0), 2.0 * timing.duration,
+                                       here).arms[0].velocities, led.arms[0].velocities)
     # * Columns are matched by name, as `motion_command`'s: the right arm's first, each arm still gets its own.
     order = [*range(6, 12), *range(6)]
     swapped = planned_command("a200-0806", CINDY_ARMS, [names[i] for i in order], retime(rows[:, order]), 0.0,
@@ -114,8 +116,8 @@ def test_a_planned_timing_is_sent_stretched_and_a_move_to_its_start_goes_first()
 
 
 @pytest.mark.parametrize("gap_deg", [0.001, 0.1, 2.0])
-def test_a_move_to_the_start_of_a_plan_stretched_20_times_is_stretched_with_it(gap_deg):
-    """A plan slowed 20x and arms a little off its start: the lead is the full-speed one, as slow; all in limits."""
+def test_a_move_to_the_start_of_a_plan_slowed_20_times_is_slowed_with_it(gap_deg):
+    """A plan slowed 20x and arms a little off its start: lead and plan, at full speed, stretched together."""
     names, rows = cindy_path()
     timing = retime(rows)
     here = rows[0].copy()
@@ -123,13 +125,24 @@ def test_a_move_to_the_start_of_a_plan_stretched_20_times_is_stretched_with_it(g
     command = planned_command("a200-0806", CINDY_ARMS, names, timing, 20.0 * timing.duration, here)
     positions = np.hstack([motion.positions for motion in command.arms])
     velocities = np.hstack([motion.velocities for motion in command.arms])
-    step = command.duration / (len(positions) - 1)
-    assert np.isclose(step, 20.0 * timing.duration / (len(timing.positions) - 1)), "one even spacing throughout"
+    stretch = command.duration / command.minimum
+    assert command.duration == 20.0 * timing.duration and stretch > 10.0
     assert np.array_equal(positions[0], here) and np.array_equal(positions[-1], rows[-1])
+    step = command.duration / (len(positions) - 1)
     speed, acceleration = sampled_limits(positions, command.duration, velocities)
     cubic, cubic_speed = executed_limits(positions, velocities, step)
-    assert max(speed, cubic_speed) <= JOINT_MOVE_MAX_SPEED + 1e-9
-    assert max(acceleration, float(np.max(cubic))) <= SPLIT_ACCELERATION / 400.0 + 1e-9
+    assert max(speed, cubic_speed) <= JOINT_MOVE_MAX_SPEED / stretch + 1e-9
+    assert max(acceleration, float(np.max(cubic))) <= SPLIT_ACCELERATION / stretch ** 2 + 1e-9
+
+
+def test_a_tiny_plan_slowed_to_90_s_with_the_arms_2_degrees_off_takes_90_s():
+    """The motion time covers the move to the start too: it never grows past what was asked (or 300 s)."""
+    names = arm_joint_names("ur_arm")
+    rows = np.array([START, START + [0.003, 0.0, 0.0, 0.0, 0.0, 0.0]])
+    timing = retime(rows)
+    here = START + [0.0, np.radians(2.0), 0.0, 0.0, 0.0, 0.0]
+    command = planned_command("a200-0804", ("ur_arm",), names, timing, 90.0, here)
+    assert timing.duration < 0.5 and command.duration == 90.0
 
 
 def test_arms_at_the_start_within_a_hair_start_from_where_they_are_without_a_lead():

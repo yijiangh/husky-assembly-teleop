@@ -39,6 +39,9 @@ differ, a path that can't be timed failed only at Exec, and every timing blocked
 - [x] M2 (064e3842), reviewed NEEDS WORK: a lead move timed at a 20x stretched spacing broke the corner-cut bound,
   so Exec refused slow plans with the arms a hair off the start. Fixed: the lead is timed at full speed and stretched
   with the plan (the whole command is the full-speed one, stretched); minimum counts the lead at full speed; a fault in
-  the timing leaves a plan untimed. Open (low): `planned_timing` compares ends and width only.
-- [x] M3: `ArmPath.along` times with `retime` and keeps the timing; `slowed` stretches as before; the guide's
+  the timing leaves a plan untimed. Round 2 GOOD; its follow-up: lead and plan are stretched together to the motion
+  time (a lead stretched by the plan's factor made a 0.2 s plan at 90 s take 337 s), and a timing handed in already
+  slowed is taken at full speed first. Open (low): `planned_timing` compares ends and width only; a path slowed in the
+  arm planner panel past 300 s is refused only when sent (as before).
+- [x] M3 (da8f86a7), reviewed GOOD: `ArmPath.along` times with `retime` and keeps the timing; `slowed` stretches as before; the guide's
   arm-planner routes carry it (`arm_path_route(timing=...)`); docs say so.
