@@ -1,6 +1,8 @@
 # Timing paths without stop-and-go (TOPP-RA)
 
-Branch `hs/topp-timing` (local, off `hs/cdfm-review`), worktree `~/Code/ros2_ws_next/worktrees/husky-topp-timing`.
+Branch `hs/topp-retime` (local, off `core-port` f287ac48), worktree `~/Code/ros2_ws_next/worktrees/husky-topp-retime`.
+The timing alone: written on `hs/topp-timing` (off `hs/cdfm-review`, with tamp's planner work) and taken from there,
+since it times any path and needs neither.
 
 ## Why
 
@@ -23,7 +25,7 @@ error is ~0.4 mm whatever the timing (it comes from the rows' 1 cm spacing).
    clearance check of the polyline still covers what runs); the arm's limits, 300 s, 10,000 samples, rest at the
    end, exact ends.
 
-Not in scope: tamp, the shape of held paths (live rounding is `ce9d74aa`), `constant_speed`.
+Not in scope: tamp, the shape of held paths (rounding them live is `hs/cdfm-review`'s `ce9d74aa`), `constant_speed`.
 
 ## Milestones (each reviewed by a subagent until graded GOOD)
 
@@ -49,7 +51,7 @@ Not in scope: tamp, the shape of held paths (live rounding is `ce9d74aa`), `cons
   0.08 mm; load, servo, insert, retreat, home all fine. Exec's retime blocked the loop 73 ms, so `_corner_cut` now
   measures intervals in batches bounded by their running maxima, points CORNER_CUT/5 apart: B36 56 -> 39 ms, B35 46 ms,
   B20_R_home 17 ms. Reviewed GOOD in round 2 (round 1: a batch could grow to gigabytes). Open: B35 and one more held
-  transfer live with this code; the guide's `timed_route` off the loop (see `2026-12-02_planner_failures.md`).
+  transfer live with this code; the guide's `timed_route` off the loop (below).
 
 ## Numbers
 
@@ -58,9 +60,25 @@ Not in scope: tamp, the shape of held paths (live rounding is `ce9d74aa`), `cons
 - Grasp error of B35 (two tool0 frames vs their start): 0.36 mm sent before, 0.38 mm now; it comes from rows
   168-174, 3.3-3.9° apart in joint space (median 1.2°): tamp's row spacing, not the timing.
 
+## Before landing (2026-12-03)
+
+Recorded moves, old timing against the same rows timed now (https://claude.ai/artifact/GP2xDJxejvTpcV1CcHE44K):
+moves the limits held back take 35-40% less and never stop, but the cubic's acceleration peaks at 76-86 °/s²,
+against 11-22 °/s² in the lab moves of 24 Nov (about 0.3 s at starts, ends and bends; UR's own `movej` default is
+1.4 rad/s², ~80 °/s²). The fake lab's arms are UR's fake hardware: they read back exactly what the controller
+commands, so a sim run checks the controller's cubic, never the arm. The observer's 20 Hz joints of 24 Nov follow
+the old profile ~0.2 s late, within ~1° (its receive-time stamps jitter 19-204 ms: it cannot resolve acceleration).
+
+- [ ] The acceleration limit as a run setting, so the first lab session runs at half (30 °/s²) and steps up.
+- [ ] The guide's `timed_route` off the monitor's loop (~40-60 ms a call; it sends nothing in that tick).
+- [ ] Fake lab with the final code: a held transfer, an insert and retreat, a free move.
+- [ ] `toppra` 0.6.11 on the lab PC (its numpy).
+- [ ] Lab: half acceleration, then full; `ros2 bag` of every arm's `joint_states` at full rate; old against new
+  timing on the same held transfers (B35, B36), wrenches compared.
+- [ ] `pytest -m ""`, merge into `core-port`, push.
+
 ## Run the tests
 
 From the worktree, with the venv and ROS sourced:
-`PYTHONPATH=$PWD:~/Code/ros2_ws_next/worktrees/tamp-search-check:$PYTHONPATH python3 -m pytest`. The worktree holds
-plain copies of `data/husky_urdf` and `external/husky_assembly_tamp` (from `husky-cdfm-review`); its overlay for a fake
-lab is `worktrees/topp_overlay`.
+`PYTHONPATH=$PWD:$PWD/external/husky_assembly_tamp:$PYTHONPATH python3 -m pytest`. The worktree holds plain
+copies of `data/husky_urdf` and `external/husky_assembly_tamp` at `core-port`'s pins.
