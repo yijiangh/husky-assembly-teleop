@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 import numpy as np
@@ -97,6 +97,21 @@ class Retimed:
     def times(self) -> np.ndarray:
         """np.ndarray: Seconds from the start of each sample (M,)."""
         return np.linspace(0.0, self.duration, len(self.positions))
+
+    def lasting(self, seconds: float) -> Retimed:
+        """The same samples stretched to last `seconds`, at least `minimum`: velocities divided by the stretch.
+
+        The controller's cubic through stretched samples traces the same curve, slower, so every check of this timing
+        (corner cut, speed, acceleration) holds for it too; only the duration is checked again.
+
+        Raises:
+            RetimeError: If it would take over TRAJECTORY_MAX_DURATION.
+        """
+        duration = max(float(seconds), self.minimum)
+        if duration > TRAJECTORY_MAX_DURATION:
+            raise RetimeError(f"the move would take {duration:.0f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s a "
+                              f"trajectory may last")
+        return replace(self, velocities=self.velocities * (self.duration / duration), duration=duration)
 
 
 @dataclass(frozen=True)
@@ -256,7 +271,7 @@ class _Curve(AbstractGeometricPath):
 
 def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed: float = JOINT_MOVE_MAX_SPEED,
            max_acceleration: float = TARGET_ACCELERATION, spacing: float = SPACING) -> Retimed:
-    """Time a joint path: as fast as the limits allow, or slower to last `duration`.
+    """Time a joint path: as fast as the limits allow, or that timing stretched to last `duration` (`lasting`).
 
     Args:
         path: Joint rows (N x D), radians; the first is where the arm is.
@@ -280,21 +295,15 @@ def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed:
     for share in SLOWER:
         acceleration = share * max_acceleration
         timings = [_topp(curve, max_speed, acceleration) for curve in curves]
-        # * The share is settled at full speed, so `minimum` is the same whatever duration is asked.
-        timed, where = _sample(curves, timings, stops, 0.0, spacing, acceleration)
+        timed, where = _sample(curves, timings, stops, spacing, acceleration)
         _check_size(timed)
         problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
-        if not problem and duration > timed.minimum:
-            # * Checked again at the duration sent: slower samples fall elsewhere on the curve, and so does the cubic.
-            timed, where = _sample(curves, timings, stops, duration, spacing, acceleration)
-            _check_size(timed)
-            problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
         if not problem:
             break
     else:
         raise RetimeError(f"{problem} even at {SLOWER[-1]:.0%} of the acceleration limit")
     _check(timed, rows, cut, spacing)
-    return timed
+    return timed.lasting(duration)
 
 
 def constant_speed(path: Sequence[Sequence[float]], duration: float,
@@ -480,17 +489,16 @@ def _topp(curve: _Curve, speed: float, acceleration: float) -> _Timing:
                    np.concatenate([[0.0], np.cumsum(seconds)]))
 
 
-def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], duration: float, spacing: float,
+def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], spacing: float,
             acceleration: float) -> tuple[Retimed, list[np.ndarray]]:
-    """Sample every stretch every `spacing` seconds, each a whole number of steps, slower to last `duration`.
+    """Sample every stretch every `spacing` seconds at full speed, each a whole number of steps.
 
     Returns:
         tuple[Retimed, list[np.ndarray]]: The timed path, and each stretch's samples' curve lengths (its first sample,
             the stop shared with the stretch before, included).
     """
     fastest = np.array([timing.times[-1] for timing in timings])
-    slower = max(1.0, duration / float(np.sum(fastest)))
-    counts = [max(int(math.ceil(slower * seconds / spacing - 1e-9)), 1) for seconds in fastest]
+    counts = [max(int(math.ceil(seconds / spacing - 1e-9)), 1) for seconds in fastest]
     positions, velocities, where = [curves[0].start_row[None]], [np.zeros((1, curves[0].dof))], []
     for curve, timing, seconds, count in zip(curves, timings, fastest, counts):
         scale = seconds / (count * spacing)
@@ -501,8 +509,8 @@ def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], dura
         positions.append(stretch[1:])
         velocities.append(speed[1:])
         where.append(s)
-    minimum = sum(max(int(math.ceil(seconds / spacing - 1e-9)), 1) for seconds in fastest) * spacing
-    timed = Retimed(np.concatenate(positions), np.concatenate(velocities), sum(counts) * spacing, minimum,
+    seconds = sum(counts) * spacing
+    timed = Retimed(np.concatenate(positions), np.concatenate(velocities), seconds, seconds,
                     tuple(stops), acceleration)
     return timed, where
 

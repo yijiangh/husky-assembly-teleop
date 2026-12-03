@@ -25,6 +25,7 @@ from .movement import MovementSpec, Routine
 
 if TYPE_CHECKING:
     from ...world.collision_hit import CollisionHit
+    from ..execution.retime import Retimed
 
 
 @dataclass(frozen=True)
@@ -47,6 +48,8 @@ class RouteResult:
         swept: The swept check of the path, where one ran.
         ik: The goal's IK, where one ran.
         warnings: Robots left out of the scene, a colliding start of a linear move, a mismatched grasp.
+        timing: The path timed at full speed where it was planned (`step_plan.with_timing`); a motion time stretches
+            it (`Retimed.lasting`). None: not timed (failed, can't be timed, or made elsewhere).
     """
 
     result: MovementResult
@@ -64,6 +67,7 @@ class RouteResult:
     warnings: tuple[str, ...] = ()
     hits: tuple[CollisionHit, ...] = ()
     goals: dict[str, Pose] = field(default_factory=dict)
+    timing: Retimed | None = None
 
     @property
     def ok(self) -> bool:
