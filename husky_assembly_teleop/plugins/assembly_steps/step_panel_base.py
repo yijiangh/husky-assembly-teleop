@@ -331,6 +331,7 @@ class PlannerPlugin(HuskyPlugin):
         if self._playing:
             self._t = min(self._t + elapsed, self.path.duration)
             self._playing = self._t < self.path.duration
+            self._used.keep()  # * the ghosts stay while the preview plays
         # * Only a ready plan goes stale; a sent plan stays sent.
         if self.plan_state == "ready":
             reason = self.stale_reason(ctx)

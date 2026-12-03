@@ -1984,6 +1984,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._playing = False
         elif self._playing and self._played_at is not None:
             self.procedure.preview = min(self.procedure.preview + now - self._played_at, path.duration)
+            # * Playing keeps the ghost, but is no new use: it never takes the ghosts back from a plugin used since.
+            self._shown = (id(path), self.procedure.preview)
+            self._used.keep()
             self._playing = self.procedure.preview < path.duration
         self._played_at = now
 
