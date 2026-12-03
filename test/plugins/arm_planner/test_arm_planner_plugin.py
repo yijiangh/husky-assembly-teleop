@@ -29,7 +29,7 @@ from husky_assembly_teleop.shared.planner.planner_search import PlanResult
 from husky_assembly_teleop.shared.planner.plan import Plan, PlannerContract
 from husky_assembly_teleop.ui.style import FAIL, NONE, OK
 from husky_assembly_teleop.world.checks import BAD, GOOD, PENDING, WARN, Check
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, Clamp
 from husky_assembly_teleop.world.clearance import ARM_STOP_DISTANCE, Clearance, ClearanceRefused
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -91,7 +91,7 @@ class FakeCtx:
     wait_until = staticmethod(wait_ticks_until)
 
     @contextmanager
-    def clearance(self, _serials, _margin, unknown_arms=(), unknown_robots=(), refuse_first=False):
+    def clearance(self, _serials, _margin, unknown_arms=(), unknown_robots=(), refuse_first=False, pair_margins=None):
         """Keep no clearance: nothing here could trip one."""
         yield
 
@@ -215,8 +215,10 @@ def _driven(speed: float = 1.0, start: np.ndarray = START, **measured) -> tuple[
 
 
 def _commit(ctx: FakeContext, answers: list, cancel_after: int | None = None, clearance: bool = True,
-            planner: ArmPlannerPlugin | None = None) -> np.ndarray:
-    """Execute the ready plan under the robot's lease, cancelled after `cancel_after` ticks if given; then let 2 s pass.
+            planner: ArmPlannerPlugin | None = None, plan: Plan | None = None) -> np.ndarray:
+    """Execute `plan` (else the ready plan) under the robot's lease, cancelled after `cancel_after` ticks if given.
+
+    Then let 2 s pass.
 
     Returns:
         np.ndarray: The arm's joints when the commit ended (and the lease went back).
@@ -225,9 +227,9 @@ def _commit(ctx: FakeContext, answers: list, cancel_after: int | None = None, cl
 
     async def commit():
         with ctx.lease_robots([SERIAL], "commit plan 1"):
-            plan = ready_plan()
-            planner._clearance[plan.id] = clearance
-            await planner.execute(ctx, plan, lambda *answer: answers.append(answer))
+            committed = plan or ready_plan()
+            planner._clearance[committed.id] = clearance
+            await planner.execute(ctx, committed, lambda *answer: answers.append(answer))
 
     async def scenario():
         task = asyncio.create_task(commit())
@@ -273,6 +275,24 @@ def test_with_clearance_unticked_the_path_goes_out_without_one():
 
 
 @pytest.mark.safety
+def test_a_pair_clamped_at_the_start_keeps_its_own_clearance_and_everything_else_the_usual():
+    """The lab's Cindy plan: 0.5 mm between wrist_1 and her own tool at the start; only that pair stops at 0.25 mm."""
+    wrist, tool = f"{robot_id(SERIAL)}/{ARM}_wrist_1_link", f"tools/{SERIAL}/{ARM}"
+    margins = replace(ARM_PLAN_MARGINS, clamps=(Clamp(wrist, tool, 0.0005, 0.01),))
+    plan = Plan(1, REQUEST, "ready", path=replace(PATH, margins=margins))
+    ctx, answers, planner = _driven()[0], [], ArmPlannerPlugin()
+    assert planner.stop_distance(plan) == ARM_STOP_DISTANCE
+    assert planner.pair_stops(plan) == {frozenset((wrist, tool)): pytest.approx(0.00025)}
+    assert planner.close_note(plan) == (
+        f"the plan keeps only 0.05 cm between {ARM}_wrist_1_link and the {ARM} tool, so its clearance there is "
+        f"0.025 cm; everything else keeps the usual 0.5 cm")
+    _commit(ctx, answers, planner=planner, plan=plan)
+    assert [(clearance.margin, clearance.pair_margins) for clearance in ctx.clearances] == \
+        [(ARM_STOP_DISTANCE, {frozenset((wrist, tool)): pytest.approx(0.00025)})]
+    assert planner.pair_stops(ready_plan()) == {} and planner.close_note(ready_plan()) == ""
+
+
+@pytest.mark.safety
 def test_a_start_too_close_is_refused_and_nothing_sent():
     """Clearance ticked: nothing goes out before the first check; too close there, it says to untick Clearance."""
     (ctx, arm), answers, planner = _driven(), [], ArmPlannerPlugin()
@@ -280,7 +300,7 @@ def test_a_start_too_close_is_refused_and_nothing_sent():
                           problem="came within 0.5 cm of the rack")
 
     @contextmanager
-    def clearance(serials, margin, unknown_robots=(), refuse_first=False):
+    def clearance(serials, margin, unknown_robots=(), refuse_first=False, pair_margins=None):
         # * As the monitor ends it: refused at the first check, the commit cancelled.
         assert refuse_first and margin == ARM_STOP_DISTANCE
         yield too_close

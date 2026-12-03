@@ -15,14 +15,15 @@ import traceback
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from functools import partial
-from typing import TYPE_CHECKING, Any, Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Literal, TypeVar
+from typing import (TYPE_CHECKING, Any, Awaitable, Callable, Collection, Coroutine, Iterable, Iterator, Literal,
+                    Mapping, TypeVar)
 
 from ..config import short_serial
 from ..robot_interface.arm import STANDING_STATE_MAX_AGE
 from ..robot_interface.robot_lease import Lease, LeaseSlot, leased, take_lease
 from ..robot_interface.soft_stop import MotionRefused
 from ..world.clearance import (STOP_DISTANCE, Clearance, ClearanceRefused, ClearanceTrip, ClearanceWatch,
-                               assumable_joints, clearance_problem, others_problem)
+                               assumable_joints, clearance_problem, others_problem, unmatched_pairs)
 from scaffolding_assembly_core.ids import robot_id
 from ..world.freeze import Basis, Freeze, Tolerance, WorldMoved, basis_problem
 from ..world.stand_ins import with_stand_ins
@@ -312,7 +313,8 @@ class PluginContext:
     def clearance(self, serials: Iterable[str], margin: float = STOP_DISTANCE,
                   unknown_arms: Collection[str] | Literal["all"] = (),
                   unknown_robots: Collection[str] = (), refuse_first: bool = False,
-                  check_self: bool = True) -> Iterator[Clearance]:
+                  check_self: bool = True,
+                  pair_margins: Mapping[frozenset[str], float] | None = None) -> Iterator[Clearance]:
         """While the `with` block runs, stop robots that come too close to anything in the scene. Optional.
 
         - Checked against the whole scene: obstacles, process bodies, tracked objects and the other robots. Allowed
@@ -320,6 +322,8 @@ class PluginContext:
         - A trip soft stops that robot (Resume needed), cancels the running task, and is kept in `problem` and `hit`,
           and in `clearance_trips` for every plugin.
         - Checked on a worker, a tick or two behind: keep `margin` above what the robot covers meanwhile.
+        - Parts a plan keeps closer have their own margin (`pair_margins`, `MoveKind.pair_stops`); one naming a part
+          not in the scene keeps `margin`, logged at the start (`unmatched_pairs`).
         - Strict by default: a robot whose arm joints are not known trips it. Manual moves may name `unknown_arms`
           (or ALL_ARMS): those are checked where last seen, or stowed. A base pose must always be known.
         - Other robots must be measured too, except those in `unknown_robots`: the operator's permission, usually the
@@ -338,6 +342,7 @@ class PluginContext:
                 `clearance.checked`, e.g. a drive that must not start in collision.
             check_self: Also check each robot against itself (SELF_DISTANCE). False only for a base drive: its arms
                 stand still, so they cannot come closer to the rest of the robot.
+            pair_margins: Single parts' own margins, below `margin`, by `ClosePart.ids`; none by default.
 
         Raises:
             RuntimeError: Outside a task of this plugin.
@@ -359,11 +364,17 @@ class PluginContext:
         own = {robot_id(serial) for serial in serials}
         if problem := others_problem(snapshot, own, unknown_robots):
             raise ClearanceRefused(f"robot {', '.join(serials)} cannot be checked against the others: {problem}")
-        guessed = with_stand_ins(snapshot, own).warnings
+        stand_ins = with_stand_ins(snapshot, own)
+        guessed = stand_ins.warnings
         for line in guessed:
             self.log_warn(f"clearance on {', '.join(serials)}: {line}")
+        pair_margins = dict(pair_margins or {})
+        for key in unmatched_pairs(stand_ins.scene, pair_margins):
+            self.log_warn(f"clearance on {', '.join(serials)}: {' and '.join(sorted(key))} not in the scene, so it "
+                          f"keeps the usual {margin * 100:g} cm, not its own {pair_margins[key] * 100:g} cm")
         clearance = Clearance(serials, margin, unknown_arms=unknown_arms, unknown_robots=frozenset(unknown_robots),
-                              stand_ins=guessed, refuse_first=refuse_first, check_self=check_self)
+                              stand_ins=guessed, refuse_first=refuse_first, check_self=check_self,
+                              pair_margins=pair_margins)
         self._clearances[clearance] = task
         try:
             yield clearance
@@ -371,7 +382,8 @@ class PluginContext:
             self._clearances.pop(clearance, None)
 
     def watch_clearance(self, serials: Iterable[str], margin: float = STOP_DISTANCE,
-                        unknown_arms: Collection[str] | Literal["all"] = (), check_self: bool = True) -> ClearanceWatch:
+                        unknown_arms: Collection[str] | Literal["all"] = (), check_self: bool = True,
+                        pair_margins: Mapping[frozenset[str], float] | None = None) -> ClearanceWatch:
         """Have robots checked as a clearance would check them, every WATCH_EVERY, without ever stopping them.
 
         The answer is in the watch's `found`, until `unwatch_clearance` or this plugin stops. Uses the monitor's
@@ -382,6 +394,7 @@ class PluginContext:
             margin: Distance below which a robot counts as too close, metres.
             unknown_arms: Arms whose joints may be unknown, or ALL_ARMS, as for `clearance`.
             check_self: Also check each robot against itself, as for `clearance`.
+            pair_margins: Single parts' own margins, as for `clearance`.
 
         Returns:
             ClearanceWatch: The watch, filled in as checks finish.
@@ -390,7 +403,7 @@ class PluginContext:
             >>> watch = ctx.watch_clearance([serial], unknown_arms=ALL_ARMS)
             >>> watch.found.get(serial)  # e.g. "came within 5 cm of wall", or None
         """
-        watch = ClearanceWatch(tuple(serials), margin, unknown_arms, check_self)
+        watch = ClearanceWatch(tuple(serials), margin, unknown_arms, check_self, dict(pair_margins or {}))
         self._watches.append(watch)
         return watch
 

@@ -53,8 +53,9 @@ class ArmPlanRequest:
 class ArmPlannerContract(PlannerContract[ArmPlanRequest], Protocol):
     """What `ctx.require("arm_planner")` offers: the planner contract, re-timing, and path checks.
 
-    `commit(..., clearance=True)` runs the path under an ARM_MOVE clearance (`stop_distance`: 5 mm, or half the path's
-    margin when its start or target is closer than 1 cm); False (Clearance unticked): nothing soft stops it.
+    `commit(..., clearance=True)` runs the path under an ARM_MOVE clearance: 5 mm (`stop_distance`), and half what a
+    pair keeps where its start or target is closer than 1 cm (`pair_stops`); False (Clearance unticked): nothing soft
+    stops it.
     """
 
     def set_duration(self, plan_id: int, seconds: float) -> None:

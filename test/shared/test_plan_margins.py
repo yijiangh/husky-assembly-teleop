@@ -21,7 +21,7 @@ def test_a_third_margin_is_one_more_rule_and_the_first_matching_wins():
     assert margins.usual(LINK, WALL) == 0.03 and margins.usual(WALL, FLOOR) == 0.05
     assert margins.describe() == "1 cm, 5 cm from the floor, 3 cm from the walls"
     tight = PlanMargins(0.01, (MarginRule("the walls", lambda part: "/border_" in part, 0.004),))
-    assert tight.smallest == 0.004, "a rule below the default sets the clearance too"
+    assert tight.smallest == tight.unclamped == 0.004, "a rule below the default sets every pair's clearance too"
 
 
 def test_the_smallest_margin_is_the_least_clamp_or_the_default():
@@ -44,3 +44,13 @@ def test_the_note_names_the_closest_clamp_against_its_own_usual_margin():
     assert touching.note() == ("only free of contact between ur_arm_wrist_1_link and t/box: the start or target "
                                "touches (usual 1 cm); elsewhere 1 cm")
     assert PlanMargins(0.01).note() == "keeps 1 cm"
+
+
+def test_only_clamps_are_parts_kept_closer_and_the_rest_keeps_the_unclamped_margin():
+    """A box clamped to 3 mm and the floor to 3 cm are the close parts, in words; everything else keeps 1 cm."""
+    clamps = (Clamp(LINK, BOX, 0.003, 0.01), Clamp(LINK, FLOOR, 0.03, 0.05))
+    margins = PlanMargins(0.01, ARM_PLAN_MARGINS.rules, clamps)
+    assert margins.unclamped == 0.01 and margins.smallest == 0.003
+    assert [(part.ids, part.kept, part.words) for part in margins.close_parts()] == [
+        (frozenset((LINK, BOX)), 0.003, "ur_arm_wrist_1_link and t/box"),
+        (frozenset((LINK, FLOOR)), 0.03, "ur_arm_wrist_1_link and the floor")]

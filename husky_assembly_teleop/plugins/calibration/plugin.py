@@ -209,7 +209,7 @@ class CalibrationPlugin(HuskyPlugin):
         # * Watched where Go moves the arm, until a procedure moves it: Go's Clearance refuses a start too close.
         goes = run is not None and step.go_moves and (procedure.waiting or not procedure.running)
         margin = ARM_STOP_DISTANCE if procedure.go_margin is None else procedure.go_margin
-        procedure.clearance.watch(ctx, run.serial if goes else None, margin)
+        procedure.clearance.watch(ctx, run.serial if goes else None, margin, procedure.go_pairs)
         if run is None:
             return ""
         now = ctx.now()

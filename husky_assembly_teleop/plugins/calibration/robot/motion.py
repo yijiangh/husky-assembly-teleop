@@ -118,7 +118,8 @@ class ArmMotion:
 
         Other robots not measured make Go ask twice; the move then checks them as stand-ins. A base driven while Go
         waits (`base_moved`) has the move planned again from where it stands. Go's Clearance box says whether the move
-        runs under the planner's clearance; the prompt says when that is below 5 mm (a plan keeping less than 1 cm).
+        runs under the planner's clearance; the prompt says when that, or some parts', is below 5 mm (kept
+        closer than 1 cm).
 
         Returns once the arm arrived and the planner gave the robot's lease back.
 
@@ -140,15 +141,17 @@ class ArmMotion:
                 raise NoPlan(f"no move to {what}: {plan.message}")
             # * A plan keeping less than usual has a smaller clearance too (`close_note`): the prompt says so.
             close = planner.close_note(plan) if self.procedure.clearance.value else ""
-            # * Watched at the clearance its commit will keep: half the plan's margin when it keeps less than usual.
+            # * Watched at the clearance its commit will keep: half the plan's margin when it keeps less than usual,
+            #   and half theirs for the parts it keeps closer.
             self.procedure.go_margin = planner.stop_distance(plan)
+            self.procedure.go_pairs = planner.pair_stops(plan)
             try:
                 unknown = await self.procedure.optional_go(
                     ctx, plan.path, f"{again}Move to {what}: {plan.message}{f'; {close}' if close else ''}. Scrub "
                                     f"Preview to see the way, check the robot's surroundings, then Go.", "move",
                     [robot_id(run.serial)])
             finally:
-                self.procedure.go_margin = None
+                self.procedure.go_margin, self.procedure.go_pairs = None, {}
             if not base_moved(planned_at, ctx.kinematics.base_pose(run.serial)):
                 break
             again = "The base moved: "

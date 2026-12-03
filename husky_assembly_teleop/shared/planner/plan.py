@@ -86,13 +86,19 @@ class PlannerContract(Protocol[R]):
         """
 
     def stop_distance(self, plan: Plan[R] | None) -> float:
-        """The clearance a commit of `plan` keeps, metres (`MoveKind.stop_for`).
+        """The clearance a commit of `plan` keeps from everything but `pair_stops`, metres (`MoveKind.stop_for`).
 
-        Its kind's, or half the plan's closest approach when the plan keeps less than usual; the usual one for None.
+        Its kind's, or half what the plan keeps when that is less than usual; the usual one for None.
+        """
+
+    def pair_stops(self, plan: Plan[R] | None) -> dict[frozenset[str], float]:
+        """The parts `plan` keeps closer than the rest, with their own smaller clearance, metres; for `ctx.clearance`.
+
+        By `ClosePart.ids`: two ids for a pair, one for that object against anything of the robot. Empty for None.
         """
 
     def close_note(self, plan: Plan[R] | None) -> str:
-        """Why the clearance of `plan` is below the usual one (`MoveKind.close_note`), or "": its amber warning."""
+        """Why the clearance of `plan`, or of some parts, is below the usual one (`MoveKind.close_note`), or ""."""
 
     def cancel_commit(self, serial: str | None = None) -> bool:
         """Stop every motion a commit started that still runs (the planner's `execute` stops the robot); main thread.

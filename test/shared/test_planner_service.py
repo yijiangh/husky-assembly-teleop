@@ -608,7 +608,7 @@ def test_a_refusal_or_cancel_forgets_a_commit_waiting_for_its_second_press():
 def test_a_re_timed_plan_keeps_the_message_line_and_a_new_message_replaces_it():
     """The same plan re-timed (a new object, same id, state and message) is not news: a question below stays."""
     plan = Plan(1, Request("alice", 1.0), "ready", PATH, message="found, warned", warning=True)
-    api, warned = SimpleNamespace(plan=plan), []
+    api, warned = SimpleNamespace(plan=plan, pair_stops=lambda _plan: {}), []
     panel = Panel()
     panel._api = api
     ctx = SimpleNamespace(now=lambda: 0.0, log_warn=warned.append, **WATCHES)
@@ -631,7 +631,8 @@ def test_a_plan_arriving_counts_as_use_once_a_re_timed_one_does_not():
     panel = Panel()
     panel._used = SimpleNamespace(touch=lambda: touches.append(True), active=True)
     ctx = SimpleNamespace(now=lambda: 0.0, log_warn=lambda _line: None, **WATCHES)
-    panel._api = api = SimpleNamespace(plan=Plan(1, Request("alice", 1.0), "planning", None))
+    panel._api = api = SimpleNamespace(plan=Plan(1, Request("alice", 1.0), "planning", None),
+                                       pair_stops=lambda _plan: {})
     panel._requested = api.plan.request
     panel.update(ctx)
     assert touches == []

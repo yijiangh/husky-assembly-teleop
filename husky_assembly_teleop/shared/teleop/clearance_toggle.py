@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Mapping
 
 import viser
 
@@ -17,7 +17,7 @@ CLOSE_PLAN = "small clearance"
 
 
 def close_chip(note: str) -> str:
-    """An amber chip saying why a plan's clearance is below the usual one (`MoveKind.close_note`), or "" without."""
+    """An amber chip saying why a plan's clearance, or some parts', is below the usual one (`MoveKind.close_note`)."""
     return chip(CLOSE_PLAN, BUSY, f"{note}.\nA path followed a little off may still trip it.") if note else ""
 
 
@@ -59,17 +59,21 @@ class ClearanceToggle:
         self.boxes.append(box)
         return box
 
-    def watch(self, ctx: PluginContext, serial: str | None, margin: float, **options: Any) -> None:
+    def watch(self, ctx: PluginContext, serial: str | None, margin: float,
+              pair_margins: Mapping[frozenset[str], float] | None = None, **options: Any) -> None:
         """Watch robot `serial` at the margin its moves keep (`ctx.watch_clearance`); None stops watching.
 
-        Call it every tick: a new robot or margin replaces the watch. `options` go to `ctx.watch_clearance`.
+        Call it every tick: a new robot, margin or `pair_margins` (parts kept closer) replaces the watch. `options` go
+        to `ctx.watch_clearance`.
         """
-        watch = self._watch
-        if watch is not None and serial is not None and (watch.serials, watch.margin) == ((serial,), margin):
+        watch, pair_margins = self._watch, dict(pair_margins or {})
+        if watch is not None and serial is not None and \
+                (watch.serials, watch.margin, watch.pair_margins) == ((serial,), margin, pair_margins):
             return
         if watch is not None:
             ctx.unwatch_clearance(watch)
-        self._watch = None if serial is None else ctx.watch_clearance([serial], margin, **options)
+        self._watch = None if serial is None else ctx.watch_clearance([serial], margin, pair_margins=pair_margins,
+                                                                      **options)
 
     def start_chip(self, buttons: str) -> str:
         """A chip while the watched robot already stands too close: red while ticked, `buttons` refused; else amber."""

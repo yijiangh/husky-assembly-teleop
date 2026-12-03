@@ -48,13 +48,13 @@ class BasePath(TimedPath):
     Attributes:
         margin: How far it keeps from everything, metres, as planned: the request's margin, or the smallest in
             `close`; None when the planner plugin did not set it (an algorithm called on its own).
-        close: The objects it keeps less from, as (label, metres), closest first: those its start or target is already
-            that close to, and those a narrow passage passes. Everything else keeps `margin`'s usual value.
+        close: The objects it keeps less from, as (id, label, metres), closest first: those its start or target is
+            already that close to, and those a narrow passage passes. Everything else keeps the request's margin.
         speed_scale: Speed scale per waypoint for the follower (`speed_scales`), None for full speed all along.
     """
 
     margin: float | None = None
-    close: tuple[tuple[str, float], ...] = ()
+    close: tuple[tuple[str, str, float], ...] = ()
     speed_scale: np.ndarray | None = None
 
     @property

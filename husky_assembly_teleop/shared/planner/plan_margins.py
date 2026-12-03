@@ -7,7 +7,8 @@ One place for the search, the clamp at its ends, the path's smallest margin and 
   FLOOR_PLAN_DISTANCE in ARM_PLAN_MARGINS). A new special margin is one more rule.
 - A pair its start or target is already closer for keeps a little less than it has there (`clamped_at`, a `Clamp`),
   rounded down to RESOLUTION; 0 is contact only.
-- ! Plans only: what stops a moving arm is `MoveKind.stop_for(smallest)` (`world/clearance.py`).
+- ! Plans only: what stops a moving arm is `MoveKind.stop_for(unclamped)` (`world/clearance.py`), and for each
+  clamped pair `MoveKind.stop_for` of what it keeps (`close_parts`).
 """
 
 from __future__ import annotations
@@ -19,7 +20,7 @@ from typing import Callable, Sequence
 from scaffolding_assembly_core.ids import link_id
 from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror, SearchCheck
 
-from ...world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
+from ...world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE, ClosePart
 from ...world.lab import is_floor
 
 #: How finely `PlanMargins.clamped_at` rounds down the margin of a pair closer than usual at an end, metres.
@@ -30,8 +31,8 @@ RESOLUTION = 0.0005
 class MarginRule:
     """Every pair with one kind of part keeps its own margin, e.g. the floor's 5 cm.
 
-    ! Meant for margins of at least `PlanMargins.default`: one below it lowers `smallest`, so the clearance, for every
-      path in a scene with such a part, near it or not.
+    ! Meant for margins of at least `PlanMargins.default`: one below it lowers `unclamped`, so the clearance of every
+      pair, for every path in a scene with such a part, near it or not.
 
     Attributes:
         label: The parts in words, for the texts: "the floor".
@@ -86,8 +87,18 @@ class PlanMargins:
 
     @property
     def smallest(self) -> float:
-        """float: The least any pair keeps: what the clearance is set from (`MoveKind.stop_for`)."""
-        return min([self.default, *(rule.margin for rule in self.rules), *(clamp.kept for clamp in self.clamps)])
+        """float: The least any pair keeps, clamps included."""
+        return min([self.unclamped, *(clamp.kept for clamp in self.clamps)])
+
+    @property
+    def unclamped(self) -> float:
+        """float: The least a pair keeps unless clamped: what the clearance of everything else is set from."""
+        return min([self.default, *(rule.margin for rule in self.rules)])
+
+    def close_parts(self) -> tuple[ClosePart, ...]:
+        """The clamped pairs as parts kept closer: each gets a clearance of its own (`MoveKind.pair_stops`)."""
+        return tuple(ClosePart(frozenset((clamp.first, clamp.second)), clamp.kept,
+                               f"{part_name(clamp.first)} and {part_name(clamp.second)}") for clamp in self.clamps)
 
     def pair_margins(self, mirror: CompasFabMirror) -> dict[frozenset[str], float]:
         """The margin of every pair not keeping `default`, by its two ids: for `search_check`'s `pair_margins`.
