@@ -137,11 +137,11 @@ class GoalCheck:
 
 def arm_path_route(robot: str, routine: Routine | None, joint_names: tuple[str, ...], rows, planner: str,
                    seconds: float = 0.0, goal_joints: Mapping[str, float] | None = None,
-                   warnings: tuple[str, ...] = ()) -> RouteResult:
+                   warnings: tuple[str, ...] = (), timing: Retimed | None = None) -> RouteResult:
     """Another planner's joint path as a route the executor runs, e.g. the arm planner's for one arm.
 
-    The executor times the rows itself (the motion time); its own checks (the plan's basis, the start where the arms
-    are) apply as to any route.
+    The executor sends `timing` stretched to the motion time, or times the rows itself without one; its own checks
+    (the plan's basis, the start where the arms are) apply as to any route.
 
     Args:
         robot: The process robot id, e.g. "robots/alice".
@@ -152,12 +152,14 @@ def arm_path_route(robot: str, routine: Routine | None, joint_names: tuple[str, 
         seconds: Time taken to plan.
         goal_joints: The joints planned to, by name.
         warnings: What the planner warned about.
+        timing: The planner's full-speed timing of `rows`, in `joint_names` order (`RouteResult.timing`).
     """
     positions = tuple(tuple(float(value) for value in row) for row in rows)
     trajectory = Trajectory(robot, tuple(joint_names), positions)
     goal = dict(goal_joints) if goal_joints is not None else dict(zip(joint_names, positions[-1]))
     return RouteResult(MovementResult("solved", trajectory=trajectory), routine, planner=planner, attempts=1,
-                       seconds=seconds, waypoints=len(positions), goal_joints=goal, warnings=tuple(warnings))
+                       seconds=seconds, waypoints=len(positions), goal_joints=goal, warnings=tuple(warnings),
+                       timing=timing)
 
 
 def goal_line(check: GoalCheck) -> str:

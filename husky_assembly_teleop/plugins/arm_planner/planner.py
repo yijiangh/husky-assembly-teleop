@@ -27,7 +27,8 @@ from ...shared.planner.timed_path import TimedPath
 from ...shared.planner.plan_margins import ARM_PLAN_MARGINS, PlanMargins, part_name
 from ...shared.planner.planner_search import PlanResult
 from ...shared.planner.rrt_connect import connect
-from ...robot_interface.arm import UR_JOINT_LIMITS, joint_path_move
+from ...robot_interface.arm import UR_JOINT_LIMITS
+from ...shared.execution.retime import Retimed, retime
 from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror
 from scaffolding_assembly_core.scene import Scene
 
@@ -50,7 +51,7 @@ BLEND_LENGTH = 0.3
 #: Times a rounding that collides is halved before the arm rests at that corner instead.
 BLEND_TRIES = 4
 #: The most a rounding curve turns between two of its points, radians: its points follow the curve closely enough
-#: for a second timing (Exec's `retime`) to glide along it.
+#: for the timing (`retime`) to glide along it.
 CURVE_TURN = math.radians(1.0)
 #: Said of a shoulder lift past its limits: no path turns it through pointing down (`within_lift_range`).
 LIFT_NOTE = (" (the upper arm would point down into the platform on the way; the same pose is a whole turn the other "
@@ -62,21 +63,22 @@ NOTE_TURNS = 3
 
 @dataclass(frozen=True)
 class ArmPath(TimedPath):
-    """A joint path for one arm, timed as it is sent (`joint_path_move`), so the preview shows the arm's motion.
+    """A joint path for one arm, or several arms', timed as it is sent (`retime`), so the preview shows the motion.
 
-    `points` are joint values in radians, shape (n, 6), in `joint_names` order: the samples of that timing, 0.2 s
-    apart. ! To time the path again (`retime`, as Exec does), pass `waypoints`: the shape that was planned and
-    checked; `points` are only one timing's samples of it.
+    `points` are joint values in radians, shape (n, len(joint_names)): the samples of that timing, in `joint_names`
+    order. `waypoints` is the shape that was planned and checked; `timing` its full-speed timing, which a slower motion
+    time stretches (`slowed`, `Retimed.lasting`), never times again.
 
     Attributes:
-        joint_names: The six joints, in the order of each sample.
-        velocities: Joint speeds at each sample, rad/s, shape (n, 6).
-        rests: How often the arm comes to rest on the way, at corners left sharp.
+        joint_names: The joints, in the order of each sample.
+        velocities: Joint speeds at each sample, rad/s.
+        rests: How often the arm comes to rest on the way: where the path turns back on itself (`Retimed.stops`).
         slowdown: How many times longer than its fastest timing it takes (`slowed`).
         margins: What each pair keeps, as checked when planned (`PlanMargins.clamped_at`); None for a path not
             planned here, checked for contact only. `margin` is the smallest.
         shape: Where it goes, untimed: the corners with their rounding curves, densely sampled (`round_corners`), in
             `joint_names` order; None for a path made from timed points only. `waypoints` gives it.
+        timing: The full-speed timing of `waypoints` (`retime`); `points` and `velocities` are it, slowed.
     """
 
     joint_names: tuple[str, ...]
@@ -85,6 +87,7 @@ class ArmPath(TimedPath):
     slowdown: float = 1.0
     margins: PlanMargins | None = None
     shape: np.ndarray | None = None
+    timing: Retimed | None = None
 
     @property
     def margin(self) -> float:
@@ -110,25 +113,23 @@ class ArmPath(TimedPath):
         return replace(self, times=self.times * ratio, velocities=self.velocities / ratio, slowdown=slowdown)
 
     @classmethod
-    def along(cls, joint_names: Sequence[str], points: np.ndarray, stops: Sequence[int] | None = None) -> ArmPath:
-        """Time a path on `joint_path_move`'s profile.
+    def along(cls, joint_names: Sequence[str], points: np.ndarray) -> ArmPath:
+        """Time a path as fast as the arms' limits allow (`retime`: TOPP-RA through its corners).
 
         Args:
             joint_names: The joints of each point: one arm's six, or several arms' after each other.
             points: (n, len(joint_names)) joint values, radians; the first is the start.
-            stops: Indices of the points to rest at, as `joint_path_move` takes them; None: every point.
 
         Returns:
             ArmPath: The timed path.
 
         Raises:
-            ValueError: If the points never move.
+            ValueError: If the points never move, or can't be timed (`RetimeError`).
         """
-        positions, velocities, duration = joint_path_move(points, stops)
-        rests = len(points) - 2 if stops is None else len(set(stops) - {0, len(points) - 1})
-        return cls(times=np.linspace(0.0, duration, len(positions)), points=positions,
-                   joint_names=tuple(joint_names), velocities=velocities, rests=rests,
-                   shape=np.asarray(points, dtype=float))
+        timing = retime(points)
+        return cls(times=timing.times, points=timing.positions, joint_names=tuple(joint_names),
+                   velocities=timing.velocities, rests=len(timing.stops) - 2, shape=np.asarray(points, dtype=float),
+                   timing=timing)
 
 
 def path_hit(mirror: CompasFabMirror, scene: Scene, arm_name: str, waypoints: np.ndarray,
@@ -216,7 +217,7 @@ def round_corners(corners: Sequence[Sequence[float]],
 
     Returns:
         tuple[np.ndarray, list[int]]: The points, with each rounded corner sampled at most JOINT_STEP / 2 apart, and
-            the indices of the corners left sharp, for `joint_path_move` to rest at.
+            the indices of the corners left sharp.
     """
     corners = np.asarray(corners, dtype=float)
     corners = corners[np.concatenate([[True], np.any(np.diff(corners, axis=0) != 0.0, axis=1)])]
@@ -324,9 +325,9 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
                 f"{part_name(broken[1])} between the search's checks")
             detail = "" if reason == "cancelled" else search_note(seen, names, start, goal)
             return PlanResult(None, reason, time.time() - started, detail=detail)
-        path = replace(ArmPath.along(names, *round_corners(corners.states, collides)), margins=margins)
-        # * Both ways it is driven: through its waypoints (timed again by Exec) and through its 0.2 s samples (sent
-        #   as they are from the panel), which cut across its curves.
+        shape, _sharp = round_corners(corners.states, collides)
+        path = replace(ArmPath.along(names, shape), margins=margins)
+        # * Its waypoints, and the samples sent, which cut across its curves (within CORNER_CUT).
         broken = fine_hit(path.waypoints, check) or fine_hit(path.points, check)
         if broken is None:
             return PlanResult(path, seconds=time.time() - started, direct=corners.direct)

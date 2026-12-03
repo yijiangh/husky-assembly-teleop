@@ -8,6 +8,7 @@ import pytest
 from husky_assembly_teleop.plugins.arm_planner.planner import BLEND_LENGTH, ArmPath, round_corners
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.plugins.arm_planner.planner_plugin import arm_command
+from husky_assembly_teleop.shared.execution.retime import retime
 from husky_assembly_teleop.robot_interface.arm import (JOINT_MOVE_MAX_SPEED, JOINT_MOVE_WAYPOINT_SPACING,
                                                        JOINT_PATH_MAX_ACCELERATION, joint_path_move)
 from robot_fakes import fake_arm
@@ -109,11 +110,11 @@ def test_arm_command_is_the_planned_trajectory_in_driver_order():
     path = ArmPath.along(shuffled, WAYPOINTS[:, ::-1])
     command = arm_command("0806", "left_ur_arm", path)
     (motion,) = command.arms
-    expected, expected_velocities, expected_duration = joint_path_move(WAYPOINTS)
+    expected = retime(WAYPOINTS)
     assert (command.serial, motion.arm) == ("0806", "left_ur_arm")
-    np.testing.assert_allclose(motion.positions, expected)
-    np.testing.assert_allclose(motion.velocities, expected_velocities)
-    assert command.duration == pytest.approx(expected_duration)
+    np.testing.assert_allclose(motion.positions, expected.positions, atol=1e-12)
+    np.testing.assert_allclose(motion.velocities, expected.velocities, atol=1e-12)
+    assert command.duration == pytest.approx(expected.duration) and command.acceleration == expected.acceleration
 
 
 def test_a_path_that_does_not_move_is_no_path():
@@ -124,8 +125,6 @@ def test_a_path_that_does_not_move_is_no_path():
 
 def test_timing_the_waypoints_or_the_samples_again_glides_through_the_curves():
     """Timed again (as Exec does), the waypoints and the 0.2 s samples both glide through the curves: no stop."""
-    from husky_assembly_teleop.shared.execution.retime import retime
-
     corners = np.array([[0.2 * k, -1.5 + (0.04 if k % 2 else 0.0), 1.5, 0.0, 0.0, 0.0] for k in range(8)])
 
     def tight(q) -> bool:
@@ -133,7 +132,7 @@ def test_timing_the_waypoints_or_the_samples_again_glides_through_the_curves():
         return min(_off_segment(np.asarray(q), a, b) for a, b in zip(corners[:-1], corners[1:])) > 0.03
 
     shape, sharp = round_corners(corners, tight)
-    path = ArmPath.along([f"j{i}" for i in range(6)], shape, sharp)
+    path = ArmPath.along([f"j{i}" for i in range(6)], shape)
     assert sharp == [] and np.array_equal(path.waypoints, shape) and len(path.points) != len(shape)
     assert len(retime(path.points).stops) == 2, "the samples, timed again, glide through: no stop between the ends"
     assert len(retime(path.waypoints).stops) == 2, "the waypoints, timed again, glide through: no stop between the ends"
