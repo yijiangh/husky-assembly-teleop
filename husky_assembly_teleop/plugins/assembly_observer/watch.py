@@ -22,11 +22,11 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from ...robot_interface.end_effectors import RobotiqState, ScaffoldingV1State, ScaffoldingV3, ScaffoldingV3State
-from .names import (ARM_MOVING, ARM_STILL, BACK, BASE_MOVING, BASE_STILL, BASE_STREAMS, CLEARANCE_TRIP, CONTROLLER,
-                    DRIFT, ENVIRONMENT, ESTOP, FOLLOWER_STATE, FOLLOWING, FORCE_SENSOR_ZEROED, FRAME_STATUS, HOLD_SENT,
-                    LEASE, LEASE_RELEASED, LEASE_TAKEN, LOST, MOCAP_TRACKING, OBJECT_TRACKED, OBJECT_TRACKING,
-                    OBJECT_UNTRACKED, OBJECTS_STATE, PATH_SENT, PATH_STOP_SENT, PROBLEM, RELAY_STATE, SOFT_STOP, STATE,
-                    STOP_REASON, SWITCH_ERROR, TOOL_COMMAND_SENT, TRAJECTORY_SENT, WRENCH_SENT, relay_event,
+from .names import (ARM_MOVING, ARM_RELAY_HOLD, ARM_STILL, BACK, BASE_MOVING, BASE_STILL, BASE_STREAMS, CLEARANCE_TRIP,
+                    CONTROLLER, DRIFT, ENVIRONMENT, ESTOP, FOLLOWER_STATE, FOLLOWING, FORCE_SENSOR_ZEROED, FRAME_STATUS,
+                    HOLD_SENT, LEASE, LEASE_RELEASED, LEASE_TAKEN, LOST, MOCAP_TRACKING, OBJECTS_STATE, OBJECT_TRACKED,
+                    OBJECT_TRACKING, OBJECT_UNTRACKED, PATH_SENT, PATH_STOP_SENT, PROBLEM, RELAY_STATE, SOFT_STOP,
+                    STATE, STOP_REASON, SWITCH_ERROR, TOOL_COMMAND_SENT, TRAJECTORY_SENT, WRENCH_SENT, relay_event,
                     stream_event)
 
 if TYPE_CHECKING:
@@ -145,6 +145,7 @@ class Watcher:
             base = robot.base
             self._listen(base.twists_sent, lambda sent, s=serial: self._on_twist(s, sent))
             self._listen(base.paths_sent, lambda sent, s=serial: self._on_path(s, sent))
+            self._listen(robot.holds_asked, lambda hold, s=serial: self._on_relay_hold(s, hold))
             for name, arm in robot.arms.items():
                 self._listen(arm.trajectories_sent, lambda sent, s=serial, a=name: self._on_trajectory(s, a, sent))
                 self._listen(arm.targets_sent, lambda sent, s=serial, a=name: self._note(s, a, sent.update_time))
@@ -220,6 +221,13 @@ class Watcher:
                             "robot": serial, "arm": arm, "by": holder, "duration": float(sent.duration),
                             "waypoints": int(sent.waypoints), "target": _numbers(sent.target),
                             **({} if sent.hold or sent.waypoints <= 1 else _full(sent.message))})
+
+    def _on_relay_hold(self, serial: str, hold) -> None:
+        """A hold asked of the robot's arm relay, or how that ended, each noted as a command to both arms."""
+        for arm in self._robots[serial].arms:
+            self._note(serial, arm, hold.update_time)
+        self._heard.append({"event": ARM_RELAY_HOLD, "ros_time": hold.update_time, "robot": serial,
+                            "by": self._holder(serial), "answer": hold.answer, "message": hold.message})
 
     def _on_wrench(self, serial: str, arm: str, sent) -> None:
         """A target wrench, told only when it changed."""

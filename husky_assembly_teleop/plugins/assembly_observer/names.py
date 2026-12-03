@@ -102,6 +102,9 @@ RELAY, FRAME_STATUS, DRIFT = "relay", "frame status", "drift"
 #: Commands sent: a path (a stop is an empty path), a trajectory or the braking one of a hold, a wrench, a tool's.
 PATH_SENT, PATH_STOP_SENT, TRAJECTORY_SENT, HOLD_SENT = "path sent", "path stop sent", "trajectory sent", "hold sent"
 WRENCH_SENT, TOOL_COMMAND_SENT, FORCE_SENSOR_ZEROED = "wrench sent", "tool command sent", "force sensor zeroed"
+#: A hold asked of a two-arm robot's arm relay, and how it ended: "answer" is "asked", then "held" or "not held"
+#: (`robot_interface.robot.RelayHold`). ! The relay brakes the arms itself: no HOLD_SENT comes with "asked" or "held".
+ARM_RELAY_HOLD = "arm relay hold"
 CLEARANCE_TRIP = "clearance trip"
 
 

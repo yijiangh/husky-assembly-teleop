@@ -588,7 +588,8 @@ class ArmInterface:
         state: Measured state, written only by callbacks.
         controllers: Tracks and switches this arm's controllers.
         end_effector: The tool on its flange, or None for a bare arm.
-        trajectories_sent: Fired with each `SentTrajectory`, holds and multi-arm messages (one per arm) included.
+        trajectories_sent: Fired with each `SentTrajectory`, holds and multi-arm messages (one per arm) included;
+            not for the braking the robot's arm relay sends (`HuskyRobotInterface.holds_asked`).
         targets_sent: Fired with each `SentTarget`, holds included; none in test mode, where nothing is sent.
         wrenches_sent: Fired with each `SentWrench`, the zero wrench of a hold included.
         stiffness_unrestored: The stiffness to set back after a part changed it, until the controller confirms it.

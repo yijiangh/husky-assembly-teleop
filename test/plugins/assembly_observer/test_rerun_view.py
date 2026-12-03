@@ -445,3 +445,15 @@ def test_a_hold_ends_its_arms_ghost_and_the_session_end_ends_a_path_still_follow
     shown = {item.entity: item for item in rerun_view._sent(found[0], wall, wall + 10.0)}
     assert shown["ghost_0806/left_ur_arm"].end == pytest.approx(wall + 2.5)
     assert shown["world/plans/0806"].end == pytest.approx(wall + 5.0)
+
+
+def test_a_hold_asked_of_the_arm_relay_ends_every_ghost_of_its_robot(sent):
+    """The relay brakes both arms, and no "hold sent" comes with it: the ghost goes at the relay's hold."""
+    folder = sent / "20261109" / "20261109_100000_session"
+    with (folder / "events.jsonl").open("a") as events:
+        events.write(json.dumps({"event": "arm relay hold", "ros_time": ROS_START + 2.5, "robot": "a200-0806",
+                                 "answer": "asked", "message": ""}) + "\n")
+    wall = ROS_START + OFFSET
+    found = rerun_view._sessions(sent, wall, wall + 10.0)
+    shown = {item.entity: item for item in rerun_view._sent(found[0], wall, wall + 10.0)}
+    assert shown["ghost_0806/left_ur_arm"].end == pytest.approx(wall + 2.5)

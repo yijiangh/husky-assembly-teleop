@@ -43,7 +43,7 @@ from ...plugin_api.trace import load_arrays
 from ...shared.recordings.runs import load_description
 from ...world.lab import BORDER_COLOR, DEFAULT_LAB, LAB_COLOR, lab_file, mesh_directory_of, read_lab, slug
 from .export import BOTH, CHUNKS, EVENTS, SAVED_MARGIN, copied_sessions, loaded_folder, sessions
-from .names import (BACK, BAR_OBJECT, BAR_PREFIX, BASE_MOCAP, BASE_POSE, BATTERY, CLEARANCE_TRIP,
+from .names import (ARM_RELAY_HOLD, BACK, BAR_OBJECT, BAR_PREFIX, BASE_MOCAP, BASE_POSE, BATTERY, CLEARANCE_TRIP,
                     ESTOP, FOLLOWER, FOLLOWER_GROUPS, FOLLOWER_STATE, FOLLOWING, FORCE_SENSOR_ZEROED, FORMAT, HOLD_SENT,
                     JOINTS, LATE_SHARE, LATE_TICK, LEASE, LEASE_RELEASED, LEASE_TAKEN, LOG, LOG_LINES_LOST, LOST,
                     MOVING, NOISE, OBJECT, OBJECT_MOCAP, OBJECT_POSE, OBJECT_TRACKED, OBJECT_UNTRACKED, ODOMETRY,
@@ -782,6 +782,8 @@ def _event_text(name: str, event: dict) -> str:
     if name in (TRAJECTORY_SENT, HOLD_SENT):
         what = "hold" if name == HOLD_SENT else f"trajectory, {event.get('waypoints')} points"
         return f"{arm} {what}, {event.get('duration', 0.0):.1f} s{by}"
+    if name == ARM_RELAY_HOLD:
+        return f"arm relay hold {event.get('answer')}{by}" + (f": {event['message']}" if event.get("message") else "")
     if name == TOOL_COMMAND_SENT:
         return f"{arm} tool {event.get('command')} {event.get('position', '')}{by}".replace(" " * 2, " ")
     if name == WRENCH_SENT:
@@ -975,9 +977,9 @@ def _log_bar_shown(rr, path: str, known: np.ndarray, stamps: np.ndarray, start: 
 def _sent(session: Session, start: float, end: float) -> list[Shown]:
     """What the session's sent base paths, arm trajectories and clearance trips draw in 3D, within the range.
 
-    A path shows until its follower stops following, a trajectory's ghost until its last point's time or a hold sent
-    to its arm, a trip for `TRIP_SHOWN`; any of them until the next on the same entity replaces it, and at most until
-    the session's end.
+    A path shows until its follower stops following, a trajectory's ghost until its last point's time, a hold sent
+    to its arm or a hold asked of its robot's arm relay, a trip for `TRIP_SHOWN`; any of them until the next on the
+    same entity replaces it, and at most until the session's end.
     """
     drawn: list[Shown] = []
     for event in _read_events(session):
@@ -986,7 +988,12 @@ def _sent(session: Session, start: float, end: float) -> list[Shown]:
         if wall > end or not serial:
             continue
         short = short_serial(serial)
-        if (name == FOLLOWER_STATE and event.get("value") != FOLLOWING) or name == HOLD_SENT:
+        if name == ARM_RELAY_HOLD:
+            # * The relay brakes both arms: every ghost of the robot still showing ends.
+            for shown in drawn:
+                if shown.entity.startswith(f"{GHOST_ROOT}{short}/") and shown.start <= wall < shown.end:
+                    shown.end = wall
+        elif (name == FOLLOWER_STATE and event.get("value") != FOLLOWING) or name == HOLD_SENT:
             entity = f"world/plans/{short}" if name == FOLLOWER_STATE else f"{GHOST_ROOT}{short}/{event.get('arm', '')}"
             for shown in reversed(drawn):
                 if shown.entity == entity:

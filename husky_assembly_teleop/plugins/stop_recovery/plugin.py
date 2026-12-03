@@ -33,7 +33,7 @@ from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
 from ...robot_interface.arm import SCALED_JOINT_TRAJECTORY_CONTROLLER, STILL_AFTER, ArmInterface, joint_move
 from ...robot_interface.refusal import newest_reason
-from ...robot_interface.robot import HuskyRobotInterface
+from ...robot_interface.robot import HuskyRobotInterface, MultiArmGoal
 from ...robot_interface.soft_stop import MotionRefused
 from ...shared.assembly_planning.joints import arm_joint_names
 from ...shared.execution.force_sensors import FT_SETTLE
@@ -433,15 +433,17 @@ class StopRecoveryPlugin(HuskyPlugin):
                     (name, arm), = arms.items()
                     sent = arm.send_joint_trajectory(moves[name][0], duration, moves[name][1])
                 if not sent:
-                    self._refuse(ctx, serial, newest_reason(*arms.values()))
+                    self._refuse(ctx, serial, newest_reason(robot, *arms.values()))
                     return
+                # * The arm relay's answers to a two-arm move, arriving while it is watched; None otherwise.
+                goal = robot.multi_arm_goal if len(arms) == 2 else None
                 off = {name: force_off(arm, target.arms[name]) for name, arm in arms.items()}
                 away = ", ".join(f"{name} {away_text(arm, target.arms[name])}, force off "
                                  f"{_newtons(off[name]).strip()} N" for name, arm in arms.items())
                 ctx.log_info(f"{robot_name(serial)}: moving back to {target.clock} over {duration:.0f} s; {away}")
                 self._say(serial, f"Moving back to {target.clock} ({duration:.0f} s)…", BUSY)
                 try:
-                    if not await self._watch(ctx, serial, robot, target, off, duration):
+                    if not await self._watch(ctx, serial, robot, target, off, duration, goal):
                         return
                 except asyncio.CancelledError:
                     self._hold(robot)
@@ -461,11 +463,23 @@ class StopRecoveryPlugin(HuskyPlugin):
         self._say(serial, f"Back at {target.clock}. Force off by {forces} N", OK)
 
     async def _watch(self, ctx: PluginContext, serial: str, robot: HuskyRobotInterface, target: RobotPose,
-                     off: dict[str, float], duration: float) -> bool:
-        """Tick until the arms arrive and settle; hold on a force rise or a timeout. True once back."""
+                     off: dict[str, float], duration: float, goal: MultiArmGoal | None) -> bool:
+        """Tick until the arms arrive and settle; hold on a force rise or a timeout. True once back.
+
+        A move the arm relay refused (`goal`) ends at once, nothing held; one it cut short ends held.
+        """
         start, arrived = ctx.now(), None
         while arrived is None or ctx.now() < arrived + SETTLE:
             await ctx.next_tick()
+            if goal is not None and goal.refused:
+                self._refuse(ctx, serial, f"the arm relay refused the move: {goal.message}")
+                return False
+            if goal is not None and goal.cut_short:
+                self._hold(robot)
+                text = f"Held: the arm relay stopped the move: {goal.message}"
+                ctx.log_warn(f"{robot_name(serial)}: {text}")
+                self._say(serial, text, FAIL)
+                return False
             for name, arm in robot.arms.items():
                 now_off = force_off(arm, target.arms[name])
                 if now_off is None or now_off > off[name] + FORCE_RISE:

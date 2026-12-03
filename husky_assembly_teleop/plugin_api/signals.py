@@ -174,7 +174,10 @@ def path_sent(robot: HuskyRobotInterface) -> Signal:
 
 
 def trajectory_sent(arm: ArmInterface) -> Signal:
-    """Every joint trajectory sent, holds included: the joints it ends at (rad), its duration (s), hold (1) or not."""
+    """Every joint trajectory sent, holds included: the joints it ends at (rad), its duration (s), hold (1) or not.
+
+    ! Not the braking of a hold asked of the arm relay, which the relay sends (`HuskyRobotInterface.holds_asked`).
+    """
     return Signal("end", lambda trajectory: (*trajectory.target, trajectory.duration, trajectory.hold),
                   (*_JOINT_LABELS, "duration", "hold"), ("rad",) * len(_JOINT_LABELS) + ("s", ""),
                   arm.trajectories_sent)
