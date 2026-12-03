@@ -1,0 +1,54 @@
+# The bar-space BiRRT as a full carry planner, compared with the roadmap planner
+
+Asked 2026-12-03 evening, for the morning of 2026-12-04: near feature parity of tamp's bar-space BiRRT with the
+roadmap planner (`holding_prm`), and a report in chat on what worked, where it failed and which one is better.
+It must check that the base can drive in and pick a suitable carry (loading) posture itself.
+
+Local branches only, nothing pushed: tamp `hs/birrt-sheets` (worktree `worktrees/tamp-birrt-sheets`, 19 commits on
+cb49da0), monitor `hs/topp-timing` (this worktree). Mock Drive `~/husky_fake_lab_topp/drive`, read only; outputs in
+the session scratchpad. At most 3 planner processes at a time (the PC ran out of memory at 16:30 on 2026-12-03, mostly
+another session's 36-worker pool); stop when available memory drops under 4 GB.
+
+## Where things stand (2026-12-03 17:00)
+
+- The BiRRT's five fixes and two review rounds are done (graded GOOD): ends on the same IK solutions (labels per arm:
+  shoulder sign, half turns of elbow and wrist_2, margins at singularities), whole turns, the two joining bugs, the
+  fast collision check and warm-started IK in the search, the short-arc interpolation.
+- Baseline benchmark (`scratchpad/sampling_bench/`, uniform sampling, 56 problems x 5 seeds, 60 s search, no
+  post-processing): 203/280 runs solved; the 26 saved-carry starts are easy (25 solved by every seed, ~1 s of search);
+  other loading postures are hard; 30 of 86 problems have no goal posture on the start's IK solutions; B37, B53, B56,
+  B57 have no searchable problem.
+- Sampler study, hard problems only: `sheet` (joint draws on the IK solution) ties with uniform in solved runs
+  (13 vs 15 of 51), halves the stops at the solution's border (46% -> 24%), collisions then end 72% of walks.
+  Next and last variant: `sheet_free` (samples whose posture collides are rejected before walking to them).
+
+## Plan
+
+1. Sampler study: finish `sheet` on the hard set, run `sheet_free`, compare; the full planner uses uniform unless a
+   sampler is clearly better.
+2. Parity: the BiRRT backend chooses its own start among the bar's loading postures (the roadmap's carry poses and
+   derived poses), by IK solution label against the free goal postures, with the drive-in check (`start_accept`) and
+   the follow-on check (`goal_accept`), several candidates tried in order or in parallel; post-processing as the
+   roadmap backend (smoothing, rounding, densify, dense check).
+3. Rebuild all 34 bars of 261120_ with it, same settings and measures as the roadmap's rebuild of 2026-12-02
+   (`2026-12-02_planner_failures.md`, M7): carry yes/no, plan time, rows, timed duration, rests, largest joint step,
+   grasp error; reasons for every failure.
+4. Reviewer subagent on the code and on the comparison; report in chat.
+
+## Carry-pose choice (approved by the user 2026-12-03, from the `carry-poses` session)
+
+1. Class order by preference: vertical in front, then along x over the base ("back"), then across ("horizontal").
+2. Drive-in first, for every class, before any arm search; candidates ranked by how easily the base gets in.
+3. Within a class, midpoint and roll (30° steps) chosen by the goal: same IK solutions as a free goal posture, room
+   to the joint limits.
+4. Fall back to the next class only without a drive-in or a carry.
+
+Still open with the user: vertical grip slipping along the bar, loading by hand, clearance of a long vertical bar.
+
+## Status
+
+- 2026-12-03 17:20: sampler study: `sheet` on the hard set done (27 vs 23 of 100 solved, within noise);
+  `sheet_free` running, too slow as built (~550 iterations a minute). The full planner keeps uniform sampling.
+- 17:19: tamp 2d0efa6, d7124ff: the BiRRT picks its own loading posture (`motion_planner/carry_search.py`), drive-in
+  and insert checked; tests and hand runs next, then the 34-bar rebuild (subagent; status in
+  `scratchpad/parity/STATUS.md`).
