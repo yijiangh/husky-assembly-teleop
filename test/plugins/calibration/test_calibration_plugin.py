@@ -202,6 +202,11 @@ class Planner:
         """The usual arm clearance."""
         return 0.005
 
+    @staticmethod
+    def pair_stops(_plan):
+        """No part kept closer."""
+        return {}
+
     async def commit(self, _plan_id, unknown_robots=(), clearance=True):
         """Move there at once."""
         self.unknown.append(frozenset(unknown_robots))

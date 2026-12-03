@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import numpy as np
 import pybullet as p
@@ -12,12 +13,14 @@ from planning_fixtures import CINDY, design_scene, movement, purged_process, rob
 from repo_paths import DATA
 from husky_assembly_teleop.config import robot_config_from_serial
 from husky_assembly_teleop.shared.execution.retime import retime
-from husky_assembly_teleop.world.clearance import FLOOR_PLAN_DISTANCE
+from husky_assembly_teleop.world.clearance import (ARM_MOVE, ARM_STOP_DISTANCE, FLOOR_PLAN_DISTANCE, ClearanceChecker,
+                                                   unmatched_pairs)
 from husky_assembly_teleop.world.lab import floor_body, is_floor, platform_links
 from husky_assembly_teleop.shared.planner.rrt_connect import Corners
 from husky_assembly_teleop.plugins.arm_planner import planner as planner_module
 from husky_assembly_teleop.plugins.arm_planner.problem import Problem, load_problem, save_problem
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION, tool_arms
+from husky_assembly_teleop.world.base_collision import arm_prefix
 from husky_assembly_teleop.plugins.arm_planner.planner import (ArmPath, _extend, joint_limits, path_hit, plan_arm,
                                                                plan_arms)
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
@@ -172,6 +175,56 @@ def test_a_path_keeps_1_cm_or_as_much_as_a_closer_target_has(world, config, gap)
         # * PyBullet measures a gap about 2 mm smaller than it is (each convex shape is padded about 1 mm).
         assert gap - 0.003 - RESOLUTION <= margin <= gap and note.startswith("keeps only")
     assert result.path.slowed(2.0).margin == margin
+
+
+@pytest.mark.slow
+@pytest.mark.slow
+@pytest.mark.parametrize("serial", ["0804", "0805", "0806"])
+def test_each_tool_is_on_the_arm_the_self_check_puts_it_on(world, serial):
+    """`tool_arms` (the planner's contact-only pairs) and `self_hit` (`arm_prefix` of each flange) agree, every robot.
+
+    ! A tool marked on another arm than the self-check's would get a stop of 0 for a pair the self-check holds to 5 mm.
+    """
+    config = robot_config_from_serial(serial, DATA)
+    joints = {name: value for arm in config.arms for name, value in zip(arm_joint_names(arm.name), arm.stow_joints)}
+    robot = RobotObject(robot_id(serial), config.model, Pose(), joints)
+    scene = Scene(bodies={}, world_poses={}, robots={robot.id: robot})
+    mirror = world.sync(scene, serial)
+    assert set(config.model.tools) <= set(config.model.tool_touches)
+    assert tool_arms(mirror) == {tool.id: link_id(robot_id(serial), arm_prefix(flange))
+                                 for flange, tool in config.model.tools.items()}
+
+
+@pytest.mark.parametrize("gap", [0.002, 0.0])
+def test_a_planned_clamp_names_the_pair_the_clearance_world_finds_and_lets_it_through(world, config, gap):
+    """A box 2 mm from the target, or touching: the target trips the usual 5 mm, but not the plan's own pair stops.
+
+    Every pair names parts the clearance's scene has; the planner knows which arm each tool is on.
+    """
+    start, goal = start_and_goal(config)
+    near = box_near(world, config, goal, gap)
+    mirror, scene = synced(world, snapshot(config, start, (near,)))
+    assert tool_arms(mirror) == {config.model.tools[f"{ARM}_tool0"].id: f"{robot_id(ALICE)}/{ARM}_"}
+    result = plan_arm(mirror, scene, ARM, goal, threading.Event())
+    assert result.path is not None, result.reason
+    margins = result.path.margins
+    stops = ARM_MOVE.pair_stops(margins.unclamped, margins.close_parts())
+    at_goal = snapshot(config, goal, (near,))
+    assert stops and unmatched_pairs(at_goal, stops) == []
+    checker = ClearanceChecker()
+    try:
+        def found(pair_margins: dict) -> list:
+            assert checker.check(at_goal, [("move", robot_id(ALICE), ARM_STOP_DISTANCE, frozenset(), frozenset(), True,
+                                            pair_margins)])
+            while (answer := checker.finished()) is None:
+                time.sleep(0.01)
+            return answer
+
+        (_key, why, hit), = found({})
+        assert why == "came within 0.5 cm of the box" and frozenset(hit.contacts[0].pair) in stops
+        assert found(stops) == []
+    finally:
+        checker.close()
 
 
 def test_only_the_pair_already_close_keeps_less(world, config):

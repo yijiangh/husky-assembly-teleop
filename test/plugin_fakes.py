@@ -56,9 +56,10 @@ from scaffolding_assembly_core.scene import Scene
 from scaffolding_assembly_core.urdf import UR_JOINT_NAMES
 
 
-def watch_clearance(serials, margin: float = STOP_DISTANCE, unknown_arms=(), check_self: bool = True) -> ClearanceWatch:
+def watch_clearance(serials, margin: float = STOP_DISTANCE, unknown_arms=(), check_self: bool = True,
+                    pair_margins=None) -> ClearanceWatch:
     """A context's `watch_clearance` for a fake without one: nothing checks the watch, so it stays clear."""
-    return ClearanceWatch(tuple(serials), margin, unknown_arms, check_self)
+    return ClearanceWatch(tuple(serials), margin, unknown_arms, check_self, dict(pair_margins or {}))
 
 
 #: `watch_clearance` and `unwatch_clearance` for a SimpleNamespace context: `SimpleNamespace(..., **WATCHES)`.
@@ -241,9 +242,9 @@ class FakeContext:
         return self.panels[-1]
 
     def watch_clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(),
-                        check_self: bool = True) -> ClearanceWatch:
+                        check_self: bool = True, pair_margins=None) -> ClearanceWatch:
         """Keep the watch asked for in `watches`; nothing checks it, so it stays clear unless a test fills it in."""
-        self.watches.append(ClearanceWatch(tuple(serials), margin, unknown_arms, check_self))
+        self.watches.append(ClearanceWatch(tuple(serials), margin, unknown_arms, check_self, dict(pair_margins or {})))
         return self.watches[-1]
 
     def unwatch_clearance(self, watch: ClearanceWatch) -> None:
@@ -252,12 +253,12 @@ class FakeContext:
             self.watches.remove(watch)
 
     @contextmanager
-    def clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(),
-                  unknown_robots=(), refuse_first: bool = False, check_self: bool = True) -> Iterator[Clearance]:
+    def clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(), unknown_robots=(),
+                  refuse_first: bool = False, check_self: bool = True, pair_margins=None) -> Iterator[Clearance]:
         """Keep the clearance asked for in `clearances`; nothing checks it, so it counts as checked clear at once."""
         self.clearances.append(Clearance(tuple(serials), margin, unknown_arms=unknown_arms,
                                          unknown_robots=frozenset(unknown_robots), refuse_first=refuse_first,
-                                         check_self=check_self, checked=True))
+                                         check_self=check_self, pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
     def require(self, name: str) -> Any:

@@ -397,8 +397,11 @@ def test_a_clearance_is_checked_every_tick_and_trips_on_what_was_found_or_a_lost
     monitor._snapshot = known
     ctx = monitor._loaded["a"].ctx
 
+    # * A part of r1 that r0's plan keeps closer: the check gets its own margin.
+    pairs = {frozenset({robot_id("r1")}): 0.01}
+
     async def drive(serial):
-        with ctx.clearance([serial]) as clearance:
+        with ctx.clearance([serial], pair_margins=pairs) as clearance:
             await ctx.wait_until(lambda: False)
         return clearance
 
@@ -406,8 +409,9 @@ def test_a_clearance_is_checked_every_tick_and_trips_on_what_was_found_or_a_lost
         found = ctx.spawn("drive r0", drive("r0"))
         await asyncio.sleep(0)
         await monitor._tick()
-        (key, own, margin, assumable, _allowed, check_self), = monitor._clearances.asked[-1]
+        (key, own, margin, assumable, _allowed, check_self, asked_pairs), = monitor._clearances.asked[-1]
         assert own == robot_id("r0") and margin == STOP_DISTANCE and assumable == frozenset() and check_self
+        assert asked_pairs == pairs
         monitor._clearances.found = [(key, "came within 10 cm of wall", None)]
         await monitor._tick()
         lost = ctx.spawn("drive r1", drive("r1"))
@@ -463,12 +467,13 @@ def test_a_watch_joins_a_check_every_half_second_and_only_reports(monkeypatch):
     known = Scene(robots={robot_id("r0"): RobotObject(robot_id("r0"), SimpleNamespace(movable_joints=()), Pose(), {})})
     monkeypatch.setattr(monitor_module, "take_snapshot", lambda *_args: known)
     monitor._snapshot = known
-    watch = monitor._loaded["a"].ctx.watch_clearance(["r0"], ARM_STOP_DISTANCE)
+    pairs = {frozenset({"bars/b"}): 0.001}
+    watch = monitor._loaded["a"].ctx.watch_clearance(["r0"], ARM_STOP_DISTANCE, pair_margins=pairs)
 
     async def run():
         await monitor._tick()
-        (key, own, margin, _assumable, _allowed, _check_self), = monitor._clearances.asked[-1]
-        assert key[1] is watch and own == robot_id("r0") and margin == ARM_STOP_DISTANCE
+        (key, own, margin, _assumable, _allowed, _check_self, asked_pairs), = monitor._clearances.asked[-1]
+        assert key[1] is watch and own == robot_id("r0") and margin == ARM_STOP_DISTANCE and asked_pairs == pairs
         monitor._clearances.found = [(key, "came within 1 cm of the rack", SimpleNamespace())]
         await monitor._tick()
         found, asked = dict(watch.found), len(monitor._clearances.asked)

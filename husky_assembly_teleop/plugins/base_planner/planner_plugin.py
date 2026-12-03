@@ -39,7 +39,7 @@ from ...shared.planner.planner_service import PlannerService
 from ...ui.pose_input import yaw_from_xyzw
 from ...ui.style import hover
 from ...world.checks import BAD, GOOD, WARN, Check
-from ...world.clearance import ALL_ARMS, BASE_DRIVE, BASE_PLAN_DISTANCE
+from ...world.clearance import ALL_ARMS, BASE_DRIVE, BASE_PLAN_DISTANCE, ClosePart
 from ...world.follower import path_check
 from ...world.kinematics import STOW_TOLERANCE, from_stow
 from ...world.stand_ins import with_stand_ins
@@ -241,10 +241,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 with world.keeping(own, narrow, close):
                     result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
                 if result.path is not None:
-                    kept = {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
                     model = load_model(settings.follower_model or FOLLOWER_MODEL)
-                    slowed_path = narrowed(world, own, result.path, settings.margin, kept, model, settings.x_icr_spread,
-                                           abort)
+                    slowed_path = narrowed(world, own, result.path, settings.margin, close, model,
+                                           settings.x_icr_spread, abort)
                     result = (replace(result, path=slowed_path) if slowed_path is not None
                               else PlanResult(None, "cancelled", result.seconds))
                 if result.path is None and others:
@@ -317,9 +316,10 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         """Send the plan to the follower, then record the robot until the follower is done; save it if recorded.
 
         Recording and, committed with Clearance ticked, a clearance start before the send (`commit_clearance`): a
-        soft stop within STOP_DISTANCE, or half the plan's margin when that is below BASE_PLAN_DISTANCE, so a path
-        followed a little off does not trip it; a start already that close refuses it. Not checked against itself: the
-        arms stand still. Refused while the base may not follow a path.
+        soft stop within STOP_DISTANCE, or half the request's margin when that is below BASE_PLAN_DISTANCE, and within
+        half of what the path keeps from each object it comes closer to (`close_parts`), so a path followed a little off
+        does not trip it; a start already that close refuses it. Not checked against itself: the arms stand still.
+        Refused while the base may not follow a path.
         With the robot itself in `unknown_allowed` (Commit's second press), its unknown arms are checked where last
         seen, else stowed.
 
@@ -455,16 +455,18 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     # --- --- --- --- --- READING --- --- --- --- ---
 
     def plan_margin(self, plan: Plan[BasePlanRequest]) -> float | None:
-        """How far the path keeps from everything, metres; None for a request with bad settings.
-
-        The smallest margin it kept (`BasePath.margin`), else the request's.
-        """
-        if plan.path is not None and plan.path.margin is not None:
-            return plan.path.margin
+        """How far the path keeps from everything but its `close_parts`: the request's margin; None for bad settings."""
         try:
             return self._algorithm(plan.request)[1].margin
         except ValueError:  # * its plan failed for that reason already
             return None
+
+    def close_parts(self, plan: Plan[BasePlanRequest]) -> tuple[ClosePart, ...]:
+        """The objects the path keeps less from (`BasePath.close`), each against anything of the robot."""
+        if plan.path is None:
+            return ()
+        return tuple(ClosePart(frozenset((object_id,)), kept, f"the robot and {label}")
+                     for object_id, label, kept in plan.path.close)
 
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
         """The request's algorithm (the default for "") and its default settings with the request's values.
@@ -547,15 +549,15 @@ def close_note(path: BasePath, margin: float) -> str:
     """
     if not path.close:
         return ""
-    label, kept = path.close[0]
+    _object_id, label, kept = path.close[0]
     more = f" (and {len(path.close) - 1} more)" if len(path.close) > 1 else ""
     slow = ""
     if path.speed_scale is not None:
         legs = np.hypot(*np.diff(path.points[:, :2], axis=0).T)
         slow_m = float(legs[np.minimum(path.speed_scale[:-1], path.speed_scale[1:]) < 1.0].sum())
         slow = f"; at {path.speed_scale.min() * 100:.0f} % speed or more over {slow_m:.1f} m"
-    return (f"; keeps only {kept * 100:g} cm from {label}{more} (the start or target is that close, or a narrow "
-            f"passage); {margin * 100:g} cm from everything else{slow}")
+    return (f"; keeps only {kept * 100:g} cm from {label}{more} (the start or target is that close, or a "
+            f"narrow passage); {margin * 100:g} cm from everything else{slow}")
 
 
 def trace_indices(points: np.ndarray, poses) -> list[int]:
@@ -629,13 +631,15 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
     Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower
     drives it at the model's xICR and both ends of the range `spread` (`follow.followed`), each traced pose counting for
     the nearest waypoint: where the robot really drifts, it slows down too. Worker thread, world synced.
+    ! Every object closer than `margin` anywhere measured is in `close`: each keeps its own, smaller clearance on the
+      drive, the rest the usual one (`BasePlannerPlugin.close_parts`).
 
     Args:
         world: The planning world, synced to the plan's snapshot.
         own: The robot planned for, by id.
         path: The planned path.
         margin: The request's margin, metres.
-        kept: Labels the start or target is already closer to, with the margins kept from them.
+        kept: Ids of the objects the start or target is already closer to, with the margins kept from them.
         model: The follower model the path was planned with (`crl_husky.base_model.load_model`).
         spread: How far the true xICR may be from the model's, either way, metres.
         abort: Ends the measuring early, returning None; None: never.
@@ -647,10 +651,9 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
     at_points = np.full(len(points), margin)
     close = dict(kept)
 
-    def note(where) -> None:
-        least, label = world.nearest(own, where, margin)
-        if label is not None:
-            close[label] = min(close.get(label, margin), kept_margin(least))
+    def note(poses) -> None:
+        for object_id, least in world.close_objects(own, poses, margin).items():
+            close[object_id] = min(close.get(object_id, margin), kept_margin(least))
 
     for i in range(len(points) - 1):
         if abort is not None and abort.is_set():
@@ -659,7 +662,8 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
         least, where = world.clearance(own, poses, margin)
         if where is not None:
             at_points[i:i + 2] = np.minimum(at_points[i:i + 2], least)
-            note(where)
+            # * Every object this leg passes closer than `margin`, not only the nearest at its closest pose.
+            note(poses)
     x_model = model["xICR"]
     for icr in sorted({*xicr_range(x_model, spread), x_model}):
         trace, _ = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
@@ -670,7 +674,8 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
             least, where = world.clearance(own, [tuple(pose)], margin)
             if where is not None:
                 at_points[index] = min(at_points[index], least)
-                note(where)
-    nearest = tuple(sorted(close.items(), key=lambda item: item[1]))
+                note([where])
+    nearest = tuple(sorted(((object_id, world.snapshot.label(object_id), kept) for object_id, kept in close.items()),
+                           key=lambda item: item[2]))
     least = min([margin, *close.values()])
     return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest)

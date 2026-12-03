@@ -170,6 +170,29 @@ def test_a_tripped_clearance_soft_stops_the_robot_and_cancels_its_task():
         "0805", "executor: drive", "robot 0805 came within 10 cm of wall", None)
 
 
+@pytest.mark.safety
+def test_a_clearance_keeps_its_pair_margins_and_logs_a_pair_naming_nothing_in_the_scene():
+    """A pair the scene has keeps its own margin silently; one naming a body gone is logged: it keeps the usual."""
+    ctx, _world, log = _context()
+    own = robot_id("0805")
+    model = SimpleNamespace(movable_joints=ARM_JOINTS, links=frozenset({"ur_arm_wrist_1_link"}), tools={})
+    ctx.scene.snapshot = Scene(robots={own: RobotObject(own, model, Pose(), {})})
+    pairs = {frozenset((f"{own}/ur_arm_wrist_1_link", own)): 0.001, frozenset(("bars/gone",)): 0.002}
+    seen = {}
+
+    async def drive() -> None:
+        with ctx.clearance(["0805"], 0.005, pair_margins=pairs) as clearance:
+            seen["clearance"] = clearance
+
+    async def scenario() -> None:
+        await asyncio.gather(ctx.spawn("drive", drive()))
+
+    asyncio.run(scenario())
+    assert seen["clearance"].pair_margins == pairs
+    assert log.text("warning") == ("clearance on 0805: bars/gone not in the scene, so it keeps the usual 0.5 cm, not "
+                                   "its own 0.2 cm")
+
+
 def test_a_refuse_first_clearance_too_close_at_its_start_is_refused_without_a_soft_stop():
     """Before its first clear check it only ends, refused; once checked, a trip soft stops as any other."""
     ctx, world, log = _context()

@@ -7,7 +7,8 @@ models in a compas_fab world (several seconds).
 ! EXPERIMENTAL, not yet tested on a robot: Commit sends the path as one joint trajectory (`send_motion`), under an
   ARM_MOVE clearance on the robot (`commit_clearance`) when committed with Clearance ticked, so the base
   pose must be known to send. Paths keep ARM_PLAN_MARGINS; a pair start or target is closer for keeps what it has
-  there (`PlanMargins.clamped_at`), and the clearance is then half the smallest (`ARM_MOVE`).
+  there (`PlanMargins.clamped_at`), and its clearance is then half that (`close_parts`); everything else keeps
+  ARM_MOVE's.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from ...shared.planner.planner_service import PlannerService
 from ...ui.pose_input import yaw_from_xyzw
 from ...ui.style import hover
 from ...world.checks import BAD, GOOD, WARN, Check
-from ...world.clearance import ARM_MOVE, Clearance, clearance_problem
+from ...world.clearance import ARM_MOVE, Clearance, ClosePart, clearance_problem
 from ...world.stand_ins import with_stand_ins
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -102,8 +103,17 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
         self._world = MirrorPool()
 
     def plan_margin(self, plan: Plan[ArmPlanRequest]) -> float | None:
-        """How close the path comes to anything, as planned (`ArmPath.margin`); None without a path."""
-        return None if plan.path is None else plan.path.margin
+        """What the path keeps from everything but its clamped pairs (`PlanMargins.unclamped`); None without a path.
+
+        0 (contact only) for a path not planned here.
+        """
+        if plan.path is None:
+            return None
+        return 0.0 if plan.path.margins is None else plan.path.margins.unclamped
+
+    def close_parts(self, plan: Plan[ArmPlanRequest]) -> tuple[ClosePart, ...]:
+        """The pairs the path keeps closer, clamped at its start or target (`PlanMargins.close_parts`)."""
+        return () if plan.path is None or plan.path.margins is None else plan.path.margins.close_parts()
 
     def setup(self, ctx: PluginContext) -> None:
         """Let the mirrors log through the plugin."""

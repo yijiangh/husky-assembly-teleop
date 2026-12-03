@@ -128,8 +128,10 @@ class BasePlannerPanel(PlannerPanel):
                                                 "runs. With an arm out of its stow pose, press it twice too.",
                                     clearance_hint=f"Soft stop a sent path once the robot comes within "
                                                    f"{STOP_DISTANCE * 100:g} cm of anything (half the Margin below "
-                                                   f"{BASE_PLAN_DISTANCE * 100:g} cm); a start that close is refused. "
-                                                   f"Untick to drive out of a tight spot.",
+                                                   f"{BASE_PLAN_DISTANCE * 100:g} cm), and within half of what the "
+                                                   f"path keeps from each thing it passes closer (an amber chip says "
+                                                   f"so); a start that close is refused. Untick to drive out of a "
+                                                   f"tight spot.",
                                     before_plan=self._add_margin)
             # ! Keep changing content BELOW the buttons, so nothing moves under the cursor.
             self._details = gui.add_html("")

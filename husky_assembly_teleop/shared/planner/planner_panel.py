@@ -139,7 +139,10 @@ class PlannerPanel(HuskyPlugin):
         return frozenset()
 
     def commit_margin(self, ctx: PluginContext) -> float:
-        """The margin a commit's clearance keeps, metres (`PlannerContract.stop_distance`), for the watch."""
+        """The margin a commit's clearance keeps, metres (`PlannerContract.stop_distance`), for the watch.
+
+        The parts the plan keeps closer are watched at their own (`PlannerContract.pair_stops`).
+        """
         return self._api.stop_distance(self._chosen_plan())
 
     def clearance_chips(self) -> str:
@@ -381,7 +384,8 @@ class PlannerPanel(HuskyPlugin):
             self._say(moved)
         self._target_moved = moved
         self._confirm.draw(now)
-        self.clearance.watch(ctx, self.serial, self.commit_margin(ctx), **self.watch_options)
+        self.clearance.watch(ctx, self.serial, self.commit_margin(ctx), self._api.pair_stops(self._chosen_plan()),
+                             **self.watch_options)
 
     # --- --- --- --- --- DRAW HELPERS --- --- --- --- ---
 

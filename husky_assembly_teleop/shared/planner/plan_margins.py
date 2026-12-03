@@ -7,7 +7,8 @@ One place for the search, the clamp at its ends, the path's smallest margin and 
   FLOOR_PLAN_DISTANCE in ARM_PLAN_MARGINS). A new special margin is one more rule.
 - A pair its start or target is already closer for keeps a little less than it has there (`clamped_at`, a `Clamp`),
   rounded down to RESOLUTION; 0 is contact only.
-- ! Plans only: what stops a moving arm is `MoveKind.stop_for(smallest)` (`world/clearance.py`).
+- ! Plans only: what stops a moving arm is `MoveKind.stop_for(unclamped)` (`world/clearance.py`), and for each
+  clamped pair `MoveKind.stop_for` of what it keeps (`close_parts`).
 """
 
 from __future__ import annotations
@@ -19,7 +20,8 @@ from typing import Callable, Sequence
 from scaffolding_assembly_core.ids import link_id
 from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror, SearchCheck
 
-from ...world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
+from ...world.base_collision import arm_prefix
+from ...world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE, ClosePart, cm_text
 from ...world.lab import is_floor
 
 #: How finely `PlanMargins.clamped_at` rounds down the margin of a pair closer than usual at an end, metres.
@@ -30,8 +32,8 @@ RESOLUTION = 0.0005
 class MarginRule:
     """Every pair with one kind of part keeps its own margin, e.g. the floor's 5 cm.
 
-    ! Meant for margins of at least `PlanMargins.default`: one below it lowers `smallest`, so the clearance, for every
-      path in a scene with such a part, near it or not.
+    ! Meant for margins of at least `PlanMargins.default`: one below it lowers `unclamped`, so the clearance of every
+      pair, for every path in a scene with such a part, near it or not.
 
     Attributes:
         label: The parts in words, for the texts: "the floor".
@@ -53,12 +55,14 @@ class Clamp:
         second: The other's.
         kept: What it keeps, metres: a little below its distance at the nearer end; 0 is contact only.
         usual: What it would keep otherwise (`PlanMargins.usual`).
+        contact_only: A tool and a link of its own arm, which a clearance checks for contact only (`arm_prefix`).
     """
 
     first: str
     second: str
     kept: float
     usual: float
+    contact_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -86,8 +90,19 @@ class PlanMargins:
 
     @property
     def smallest(self) -> float:
-        """float: The least any pair keeps: what the clearance is set from (`MoveKind.stop_for`)."""
-        return min([self.default, *(rule.margin for rule in self.rules), *(clamp.kept for clamp in self.clamps)])
+        """float: The least any pair keeps, clamps included."""
+        return min([self.unclamped, *(clamp.kept for clamp in self.clamps)])
+
+    @property
+    def unclamped(self) -> float:
+        """float: The least a pair keeps unless clamped: what the clearance of everything else is set from."""
+        return min([self.default, *(rule.margin for rule in self.rules)])
+
+    def close_parts(self) -> tuple[ClosePart, ...]:
+        """The clamped pairs as parts kept closer: each gets a clearance of its own (`MoveKind.pair_stops`)."""
+        return tuple(ClosePart(frozenset((clamp.first, clamp.second)), clamp.kept,
+                               f"{part_name(clamp.first)} and {part_name(clamp.second)}", clamp.contact_only)
+                     for clamp in self.clamps)
 
     def pair_margins(self, mirror: CompasFabMirror) -> dict[frozenset[str], float]:
         """The margin of every pair not keeping `default`, by its two ids: for `search_check`'s `pair_margins`.
@@ -119,13 +134,19 @@ class PlanMargins:
                 # * Strictly below the distance, so that end itself stays clear (a point at its margin is a hit).
                 margin = max(0.0, math.floor((distance - 1e-6) / RESOLUTION) * RESOLUTION)
                 kept[pair] = min(kept.get(pair, margin), margin)
-        clamps = sorted((Clamp(*pair, margin, base.usual(*pair)) for pair, margin in kept.items()),
+        arms = tool_arms(mirror)
+
+        def own_arm(first: str, second: str) -> bool:
+            return any(tool in arms and link.startswith(arms[tool])
+                       for tool, link in ((first, second), (second, first)))
+
+        clamps = sorted((Clamp(*pair, margin, base.usual(*pair), own_arm(*pair)) for pair, margin in kept.items()),
                         key=lambda clamp: clamp.kept)
         return replace(base, clamps=tuple(clamps))
 
     def describe(self) -> str:
         """What the pairs keep, unclamped, in words: "1 cm, 5 cm from the floor"."""
-        return ", ".join([_cm(self.default), *(f"{_cm(rule.margin)} from {rule.label}" for rule in self.rules)])
+        return ", ".join([cm_text(self.default), *(f"{cm_text(rule.margin)} from {rule.label}" for rule in self.rules)])
 
     def note(self) -> str:
         """What a path keeps, for its commit: "keeps 1 cm, 5 cm from the floor", or the closest clamp first."""
@@ -135,9 +156,9 @@ class PlanMargins:
         more = len(self.clamps) - 1
         between = (f"between {part_name(closest.first)} and {part_name(closest.second)}"
                    + (f" (and {more} more pair{'s' if more > 1 else ''})" if more else ""))
-        kept = f"keeps only {_cm(closest.kept)}" if closest.kept > 0 else "only free of contact"
+        kept = f"keeps only {cm_text(closest.kept)}" if closest.kept > 0 else "only free of contact"
         why = "is that close" if closest.kept > 0 else "touches"
-        return (f"{kept} {between}: the start or target {why} (usual {_cm(closest.usual)}); "
+        return (f"{kept} {between}: the start or target {why} (usual {cm_text(closest.usual)}); "
                 f"elsewhere {self.describe()}")
 
 
@@ -157,6 +178,12 @@ def mirror_parts(mirror: CompasFabMirror) -> list[str]:
             + [name for name, body in state.rigid_body_states.items() if not body.is_hidden])
 
 
+def tool_arms(mirror: CompasFabMirror) -> dict[str, str]:
+    """Each tool of the acting robot, by id, and the id prefix of the links of its arm (`arm_prefix`)."""
+    return {name: link_id(mirror.robot_id, arm_prefix(mirror.cell.get_end_effector_link_name(tool.attached_to_group)))
+            for name, tool in mirror.state.tool_states.items() if tool.attached_to_group is not None}
+
+
 def part_name(part_id: str) -> str:
     """A part's id in plain words, e.g. "right_ur_arm_wrist_1_link", "the right_ur_arm tool", "the floor"."""
     if is_floor(part_id):
@@ -167,8 +194,3 @@ def part_name(part_id: str) -> str:
     if kind == "robots":
         return rest.split("/", 1)[-1]
     return rest if kind == "process" else part_id
-
-
-def _cm(metres: float) -> str:
-    """A distance for the texts, in cm, e.g. "0.5 cm"."""
-    return f"{round(metres * 100, 2):g} cm"

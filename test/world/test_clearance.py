@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import deque
+from functools import cache
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,9 +15,10 @@ from robot_fakes import fake_arm
 from husky_assembly_teleop.config import robot_config_from_serial
 from husky_assembly_teleop.robot_interface.arm import STANDING_STATE_MAX_AGE
 from husky_assembly_teleop.robot_interface.base import BaseState
-from husky_assembly_teleop.world.base_collision import BaseCollisionWorld
-from husky_assembly_teleop.world.clearance import (ALL_ARMS, ARM_MOVE, BASE_DRIVE, SELF_DISTANCE, STOP_DISTANCE,
-                                                   ClearanceChecker, assumable_joints, silent_standing)
+from husky_assembly_teleop.world.base_collision import BaseCollisionWorld, covers, pair_margin
+from husky_assembly_teleop.world.clearance import (ALL_ARMS, ARM_MOVE, ARM_STOP_DISTANCE, BASE_DRIVE, SELF_DISTANCE,
+                                                   STOP_DISTANCE, ClearanceChecker, ClosePart, assumable_joints,
+                                                   silent_standing, unmatched_pairs)
 from husky_assembly_teleop.world.measured import WorldState
 from scaffolding_assembly_core.geometry import Pose, box_geometry
 from scaffolding_assembly_core.ids import robot_id
@@ -43,9 +45,10 @@ def snapshot(config, x: float, unmeasured: frozenset = frozenset()) -> Scene:
 
 
 def found(checker: ClearanceChecker, scene: Scene, own: str, assumable: frozenset = frozenset(),
-          allowed: frozenset = frozenset(), check_self: bool = True) -> list:
+          allowed: frozenset = frozenset(), check_self: bool = True, margin: float = STOP_DISTANCE,
+          pair_margins: dict | None = None) -> list:
     """Check `own` in `scene`, these joints and other robots allowed to be unknown, and wait for the answer."""
-    assert checker.check(scene, [("drive", own, STOP_DISTANCE, assumable, allowed, check_self)])
+    assert checker.check(scene, [("drive", own, margin, assumable, allowed, check_self, pair_margins or {})])
     for _ in range(600):
         answer = checker.finished()
         if answer is not None:
@@ -69,7 +72,7 @@ def test_a_robot_at_the_wall_is_too_close_and_one_in_the_open_is_not():
         assert contact.pair[0].startswith(f"{own}/") and contact.pair[1] == WALL.id
         assert contact.depth < STOP_DISTANCE and contact.point_b[0] == pytest.approx(0.9, abs=1e-3)
         assert hit.concave == frozenset() and hit.message.startswith("clearance: ")
-        drive = [("drive", own, STOP_DISTANCE, frozenset(), frozenset(), True)]
+        drive = [("drive", own, STOP_DISTANCE, frozenset(), frozenset(), True, {})]
         assert checker.check(snapshot(config, -2.0), drive)
         assert not checker.check(snapshot(config, -2.0), drive)
     finally:
@@ -235,3 +238,206 @@ def test_a_clearance_stays_below_the_margin_its_move_was_planned_with(kind, plan
     """Arm 1 cm / 5 mm, base 10 cm / 5 cm; a plan keeping less stops at half of it, and says so."""
     assert kind.stop_for(plan_margin) == pytest.approx(stop)
     assert bool(kind.close_note(plan_margin)) == (plan_margin is not None and plan_margin < kind.plan)
+
+
+# * Pair clearances: a plan's parts kept closer stop at their own distance, everything else at the usual one.
+
+#: Two boxes, one in front of the robot (+x) and one behind (-x).
+FRONT, BACK = "obstacles/front", "obstacles/back"
+#: Cindy's left wrist_1 and her own left tool, the pair the lab's arm plan clamped to 0.5 mm.
+WRIST, TOOL = "robots/a200-0806/left_ur_arm_wrist_1_link", "tools/a200-0806/left_ur_arm"
+
+
+def boxed(config, front: float, back: float) -> Scene:
+    """The robot stowed at the origin, a tall box `front` metres in front of it and one `back` metres behind it.
+
+    The front box starts 30 cm up, so only the robot's top plate comes near it.
+    """
+    gap_front, gap_back, _part = _gaps(config.serial)
+    boxes = (Body(FRONT, box_geometry((0.1, 2.0, 2.0)), Pose((1.0 - gap_front + front, 0.0, 1.3)), label="front"),
+             Body(BACK, box_geometry((0.1, 2.0, 2.0)), Pose((-1.0 + gap_back - back, 0.0, 1.0)), label="back"))
+    return alone(config, stowed(config), boxes)
+
+
+@cache
+def _gaps(serial: str) -> tuple[float, float, str]:
+    """The robot stowed: its gap to a front box at x = 1 m and to a back box at x = -1 m; its link nearest the front."""
+    config = robot_config_from_serial(serial, DATA)
+    own = robot_id(config.serial)
+    boxes = (Body(FRONT, box_geometry((0.1, 2.0, 2.0)), Pose((1.0, 0.0, 1.3))),
+             Body(BACK, box_geometry((0.1, 2.0, 2.0)), Pose((-1.0, 0.0, 1.0))))
+    world = BaseCollisionWorld()
+    try:
+        world.sync(alone(config, stowed(config), boxes))
+        hit = world.collision_hit(own, 2.0, "probe")
+    finally:
+        world.close()
+    contacts = {pair[1]: contact for pair, contact in zip(hit.pairs, hit.contacts)}
+    return contacts[FRONT].depth, contacts[BACK].depth, contacts[FRONT].pair[0]
+
+
+def test_a_pair_an_arm_plan_keeps_closer_stops_at_its_own_distance_and_the_rest_at_the_usual():
+    """A clamp of 2 mm: its box 3 mm away keeps going; the other box at 3 mm still trips at 5 mm; 0.5 mm trips."""
+    config = CONFIGS[0]
+    own, part = robot_id(config.serial), _gaps(config.serial)[2]
+    pairs = {frozenset((part, FRONT)): 0.001}
+    checker = ClearanceChecker()
+    try:
+        (_key, why, _hit), = found(checker, boxed(config, 0.003, 0.02), own, margin=ARM_STOP_DISTANCE)
+        assert why == "came within 0.5 cm of front", "without its own stop, the usual one"
+        assert found(checker, boxed(config, 0.003, 0.02), own, margin=ARM_STOP_DISTANCE, pair_margins=pairs) == []
+        (_key, why, hit), = found(checker, boxed(config, 0.003, 0.003), own, margin=ARM_STOP_DISTANCE,
+                                  pair_margins=pairs)
+        assert why == "came within 0.5 cm of back" and [pair[1] for pair in hit.pairs] == [BACK]
+        (_key, why, hit), = found(checker, boxed(config, 0.0005, 0.02), own, margin=ARM_STOP_DISTANCE,
+                                  pair_margins=pairs)
+        assert why == "came within 0.1 cm of front" and hit.margin == 0.001
+    finally:
+        checker.close()
+
+
+def test_a_body_a_base_plan_passes_closer_stops_at_its_own_distance_and_the_rest_at_5_cm():
+    """A body kept at 2 cm stops at 1 cm: 3 cm from it drives on, another body at 3 cm still trips at 5 cm."""
+    config = CONFIGS[0]
+    own = robot_id(config.serial)
+    checker = ClearanceChecker()
+    try:
+        for pairs in ({frozenset({FRONT}): 0.01}, {frozenset((own, FRONT)): 0.01}):
+            assert found(checker, boxed(config, 0.03, 0.10), own, check_self=False, pair_margins=pairs) == []
+            (_key, why, _hit), = found(checker, boxed(config, 0.03, 0.03), own, check_self=False,
+                                       pair_margins=pairs)
+            assert why == "came within 5 cm of back"
+    finally:
+        checker.close()
+
+
+def test_a_pair_naming_nothing_in_the_scene_keeps_the_usual_stop():
+    """A link the robot does not have, a body gone: never matched, so the usual 5 mm holds, and the start says so."""
+    config = CONFIGS[0]
+    own, part = robot_id(config.serial), _gaps(config.serial)[2]
+    lost = {frozenset((f"{own}/no_such_link", FRONT)): 0.001, frozenset(("obstacles/gone",)): 0.001}
+    scene = boxed(config, 0.003, 0.02)
+    assert unmatched_pairs(scene, {**lost, frozenset((part, FRONT)): 0.001, frozenset((own, BACK)): 0.001}) == \
+        list(lost)
+    checker = ClearanceChecker()
+    try:
+        (_key, why, _hit), = found(checker, scene, own, margin=ARM_STOP_DISTANCE, pair_margins=lost)
+        assert why == "came within 0.5 cm of front"
+    finally:
+        checker.close()
+
+
+def test_a_self_pair_kept_closer_stops_at_its_own_distance():
+    """Elbow folded until upper arm and wrist_1 are 2.5 mm apart: within SELF_DISTANCE, unless they keep their own."""
+    config = CONFIGS[0]
+    own = robot_id(config.serial)
+    scene = alone(config, {**stowed(config), "ur_arm_elbow_joint": 2.82})
+    checker = ClearanceChecker()
+    try:
+        (_key, why, _hit), = found(checker, scene, own, margin=ARM_STOP_DISTANCE)
+        assert why == "came within 0.5 cm of itself: ur_arm_upper_arm_link with ur_arm_wrist_1_link"
+        pairs = {frozenset((f"{own}/ur_arm_upper_arm_link", f"{own}/ur_arm_wrist_1_link")): 0.001}
+        assert found(checker, scene, own, margin=ARM_STOP_DISTANCE, pair_margins=pairs) == []
+    finally:
+        checker.close()
+
+
+def test_a_self_pair_with_its_own_stop_leaves_the_other_self_pairs_at_self_distance():
+    """A key for wrist_2 and the upper arm does not cover the upper arm and wrist_1, 2.5 mm apart: those still trip."""
+    config = CONFIGS[0]
+    own = robot_id(config.serial)
+    scene = alone(config, {**stowed(config), "ur_arm_elbow_joint": 2.82})
+    pairs = {frozenset((f"{own}/ur_arm_upper_arm_link", f"{own}/ur_arm_wrist_2_link")): 0.0}
+    checker = ClearanceChecker()
+    try:
+        (_key, why, _hit), = found(checker, scene, own, margin=ARM_STOP_DISTANCE, pair_margins=pairs)
+        assert why == "came within 0.5 cm of itself: ur_arm_upper_arm_link with ur_arm_wrist_1_link"
+    finally:
+        checker.close()
+
+
+#: A bar the robot holds, sticking out in front of it, and a small box beside the bar.
+HELD, SIDE = "bars/held", "obstacles/side"
+
+
+def holding(config, front: float, side: float) -> Scene:
+    """The robot stowed holding a bar out in front, the front box `front` from its end, a small box `side` beside it."""
+    own = robot_id(config.serial)
+    gap_front, gap_side = _held_gaps(config.serial)
+    bodies = (Body(HELD, box_geometry((0.6, 0.03, 0.03)), Attachment(own, "base_link", Pose((0.6, 0.0, 0.5))),
+                   label="the bar"),
+              Body(FRONT, box_geometry((0.1, 2.0, 2.0)), Pose((1.5 - gap_front + front, 0.0, 1.3)), label="front"),
+              Body(SIDE, box_geometry((0.1, 0.1, 0.1)), Pose((0.6, 0.5 - gap_side + side, 0.632)), label="side"))
+    return alone(config, stowed(config), bodies)
+
+
+@cache
+def _held_gaps(serial: str) -> tuple[float, float]:
+    """How far the held bar is from the front box at x = 1.5 m and from the side box at y = 0.5 m."""
+    config = robot_config_from_serial(serial, DATA)
+    own = robot_id(config.serial)
+    bodies = (Body(HELD, box_geometry((0.6, 0.03, 0.03)), Attachment(own, "base_link", Pose((0.6, 0.0, 0.5)))),
+              Body(FRONT, box_geometry((0.1, 2.0, 2.0)), Pose((1.5, 0.0, 1.3))),
+              Body(SIDE, box_geometry((0.1, 0.1, 0.1)), Pose((0.6, 0.5, 0.632))))
+    world = BaseCollisionWorld()
+    try:
+        world.sync(alone(config, stowed(config), bodies))
+        hit = world.collision_hit(own, 2.0, "probe")
+    finally:
+        world.close()
+    contacts = {pair: contact for pair, contact in zip(hit.pairs, hit.contacts)}
+    return contacts[(HELD, FRONT)].depth, contacts[(HELD, SIDE)].depth
+
+
+def test_a_body_a_base_plan_keeps_closer_lowers_the_stop_for_the_held_bar_too_and_nothing_else():
+    """The bar 3 cm from a body kept at 2 cm drives on; the bar 3 cm from another body still trips at 5 cm."""
+    config = CONFIGS[0]
+    own = robot_id(config.serial)
+    pairs = {frozenset({FRONT}): 0.01}
+    checker = ClearanceChecker()
+    try:
+        (_key, why, _hit), = found(checker, holding(config, 0.03, 0.10), own, check_self=False)
+        assert why == "came within 5 cm of front", "without its own stop, the usual one"
+        assert found(checker, holding(config, 0.03, 0.10), own, check_self=False, pair_margins=pairs) == []
+        (_key, why, hit), = found(checker, holding(config, 0.03, 0.03), own, check_self=False, pair_margins=pairs)
+        assert why == "came within 5 cm of side" and hit.pairs == ((HELD, SIDE),)
+    finally:
+        checker.close()
+
+
+def test_a_robot_id_names_its_links_and_tools_and_the_largest_own_margin_wins():
+    """A plan names another robot whole; two keys naming one pair keep the larger; never above the usual margin."""
+    assert covers("robots/belle", "robots/belle/base_link") and covers("robots/belle", "tools/belle/ur_arm")
+    assert not covers("robots/bel", "robots/belle/base_link") and not covers(WRIST, "robots/a200-0806/base_link")
+    margins = {frozenset(("robots/belle", "bars/b")): 0.002, frozenset(("robots/belle/wrist", "bars/b")): 0.001,
+               frozenset(("bars/c",)): 0.01}
+    assert pair_margin(margins, ("bars/b", "robots/belle/wrist"), 0.005) == 0.002
+    assert pair_margin(margins, ("tools/belle/ur_arm", "bars/b"), 0.005) == 0.002
+    assert pair_margin(margins, ("robots/alice/wrist", "bars/b"), 0.005) == 0.005, "no key names it"
+    assert pair_margin(margins, ("bars/c", "robots/alice/wrist"), 0.05) == 0.01, "one id: either side"
+    assert pair_margin(margins, ("robots/alice/wrist", "bars/c"), 0.005) == 0.005, "never above the usual"
+
+
+def test_the_note_names_the_part_with_its_own_stop_and_says_everything_else_keeps_the_usual():
+    """A bar kept at 0.5 mm stops at 0.25 mm; a tool and its own arm on contact; a floor at 3 cm keeps the usual."""
+    clamp = ClosePart(frozenset((WRIST, "bars/b")), 0.0005, "left_ur_arm_wrist_1_link and b")
+    floor = ClosePart(frozenset((WRIST, "obstacles/floor")), 0.03, "left_ur_arm_wrist_1_link and the floor")
+    assert ARM_MOVE.pair_stops(0.01, (clamp, floor)) == {clamp.ids: pytest.approx(0.00025)}
+    assert ARM_MOVE.close_note(0.01, (clamp, floor)) == (
+        "the plan keeps only 0.05 cm between left_ur_arm_wrist_1_link and b, so its clearance there is 0.025 cm; "
+        "everything else keeps the usual 0.5 cm")
+    assert ARM_MOVE.close_note(0.01, (floor,)) == "" and ARM_MOVE.pair_stops(0.01, (floor,)) == {}
+    tool = ClosePart(frozenset((WRIST, TOOL)), 0.0005, "left_ur_arm_wrist_1_link and the left_ur_arm tool", True)
+    assert ARM_MOVE.pair_stops(0.01, (tool,)) == {tool.ids: 0.0}
+    assert ARM_MOVE.close_note(0.01, (tool,)) == (
+        "the plan keeps only 0.05 cm between left_ur_arm_wrist_1_link and the left_ur_arm tool, a tool and its own "
+        "arm, which the clearance checks for contact only; everything else keeps the usual 0.5 cm")
+    bars = (ClosePart(frozenset({"bars/B25"}), 0.035, "the robot and B25"),
+            ClosePart(frozenset({"bars/B26"}), 0.0, "the robot and B26"))
+    assert BASE_DRIVE.pair_stops(0.1, bars) == {bars[0].ids: pytest.approx(0.0175), bars[1].ids: 0.0}
+    assert BASE_DRIVE.close_note(0.1, bars) == (
+        "the plan only keeps free of contact between the robot and B26, so its clearance trips there on contact "
+        "only (and 1 more with its own); everything else keeps the usual 5 cm")
+    # * A Margin of 8 cm: everything else stops at 4 cm, a bar kept at 6 cm keeps that too.
+    assert BASE_DRIVE.close_note(0.08, bars[:1]).endswith("everything else keeps the usual 4 cm")
+    assert BASE_DRIVE.pair_stops(0.08, (ClosePart(frozenset({"bars/B27"}), 0.08, "the robot and B27"),)) == {}
