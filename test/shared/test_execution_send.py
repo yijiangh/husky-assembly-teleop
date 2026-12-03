@@ -12,7 +12,9 @@ from husky_assembly_teleop.robot_interface.robot_lease import take_lease
 from husky_assembly_teleop.shared.execution.send import (ARRIVED, ARRIVE_MARGIN, DRY_RUN, ENDED, HOLD_NOT_SENT,
                                                          REFUSED, STOPPED, TIMEOUT, motion_command, planned_command,
                                                          send_motion)
-from husky_assembly_teleop.shared.execution.retime import retime
+from husky_assembly_teleop.robot_interface.arm import JOINT_MOVE_MAX_SPEED
+from husky_assembly_teleop.shared.execution.retime import (SPLIT_ACCELERATION, executed_limits, retime,
+                                                           sampled_limits)
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 
 pytestmark = pytest.mark.safety
@@ -102,12 +104,42 @@ def test_a_planned_timing_is_sent_stretched_and_a_move_to_its_start_goes_first()
     assert np.array_equal(led.arms[0].positions[lead:], timing.positions[:, :6])
     assert not np.any(led.arms[0].velocities[lead]) and not np.any(led.arms[1].velocities[lead])
     step = command.duration / (len(timing.positions) - 1)
-    assert np.isclose(led.duration, command.duration + lead * step) and led.minimum == timing.minimum + lead * step
+    assert np.isclose(led.duration, command.duration + lead * step)
+    assert np.isclose(led.minimum, timing.minimum + lead * step / 2.0), "the fastest it could go, lead included"
     # * Columns are matched by name, as `motion_command`'s: the right arm's first, each arm still gets its own.
     order = [*range(6, 12), *range(6)]
     swapped = planned_command("a200-0806", CINDY_ARMS, [names[i] for i in order], retime(rows[:, order]), 0.0,
                               rows[0, order])
     assert np.allclose(swapped.arms[0].positions, command.arms[0].positions)
+
+
+@pytest.mark.parametrize("gap_deg", [0.001, 0.1, 2.0])
+def test_a_move_to_the_start_of_a_plan_stretched_20_times_is_stretched_with_it(gap_deg):
+    """A plan slowed 20x and arms a little off its start: the lead is the full-speed one, as slow; all in limits."""
+    names, rows = cindy_path()
+    timing = retime(rows)
+    here = rows[0].copy()
+    here[1] += np.radians(gap_deg)
+    command = planned_command("a200-0806", CINDY_ARMS, names, timing, 20.0 * timing.duration, here)
+    positions = np.hstack([motion.positions for motion in command.arms])
+    velocities = np.hstack([motion.velocities for motion in command.arms])
+    step = command.duration / (len(positions) - 1)
+    assert np.isclose(step, 20.0 * timing.duration / (len(timing.positions) - 1)), "one even spacing throughout"
+    assert np.array_equal(positions[0], here) and np.array_equal(positions[-1], rows[-1])
+    speed, acceleration = sampled_limits(positions, command.duration, velocities)
+    cubic, cubic_speed = executed_limits(positions, velocities, step)
+    assert max(speed, cubic_speed) <= JOINT_MOVE_MAX_SPEED + 1e-9
+    assert max(acceleration, float(np.max(cubic))) <= SPLIT_ACCELERATION / 400.0 + 1e-9
+
+
+def test_arms_at_the_start_within_a_hair_start_from_where_they_are_without_a_lead():
+    """Under SAME_ROW off the start: no move first, the first sample is where the arms are."""
+    names, rows = cindy_path()
+    timing = retime(rows)
+    here = rows[0] + 5e-6
+    command = planned_command("a200-0806", CINDY_ARMS, names, timing, 0.0, here)
+    assert len(command.arms[0].positions) == len(timing.positions)
+    assert np.array_equal(command.arms[0].positions[0], here[:6]) and np.array_equal(timing.positions[0], rows[0])
 
 
 @pytest.mark.parametrize("arms, names, why", [

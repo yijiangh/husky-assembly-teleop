@@ -214,6 +214,25 @@ def test_a_plan_timed_where_it_was_made_is_sent_stretched_and_not_timed_again(mo
     assert left[-1].time_from_start.sec + left[-1].time_from_start.nanosec * 1e-9 == pytest.approx(4.0)
 
 
+def test_arms_half_a_degree_off_a_timed_plans_start_move_there_first_then_run_it():
+    """The plan starts 0.5° from the arms: the first sample is the arms now, then the plan's own samples."""
+    lab = Lab()
+    request = lab.request()
+    trajectory = request.route.result.trajectory
+    rows = np.array(trajectory.positions)
+    rows[0, 1] += np.radians(0.5)
+    route = with_timing(replace(request.route, result=replace(request.route.result, trajectory=replace(
+        trajectory, positions=tuple(map(tuple, rows.tolist()))))))
+    here = np.array(trajectory.positions[0])
+    result, _held = execute(lab, replace(request, route=route))
+    assert result.status == DONE, result.reason
+    message, = lab.cindy._multi_arm.messages
+    left = np.array([point.positions for point in message.trajectory1.points])
+    lead = len(left) - len(route.timing.positions)
+    assert lead > 0 and np.allclose(left[0], here[:6], atol=1e-12)
+    assert np.allclose(left[lead:], route.timing.positions[:, :6], atol=1e-12)
+
+
 def test_a_restart_reads_the_finished_movements_back_from_the_run(tmp_path):
     """The exec event carries its keys; a new executor on the same run folder finds them finished, once read back."""
     lab = Lab()

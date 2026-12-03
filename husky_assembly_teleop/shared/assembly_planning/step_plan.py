@@ -84,7 +84,7 @@ def with_timing(route: RouteResult) -> RouteResult:
         return route
     try:
         return replace(route, timing=retime(route.result.trajectory.positions))
-    except RetimeError:
+    except Exception:  # * Not only RetimeError: a fault in the timing must not fail a plan found; Exec times it again.
         return route
 
 

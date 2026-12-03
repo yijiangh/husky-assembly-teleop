@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-import numpy as np
-
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
 from husky_assembly_teleop.shared.assembly_planning import step_plan

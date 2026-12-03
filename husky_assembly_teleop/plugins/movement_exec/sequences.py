@@ -377,6 +377,12 @@ def live_joints(job: Job, names: Sequence[str], start: Sequence[float],
                 tolerance: float = STALE_ARM) -> np.ndarray | str:
     """The arms' joints now, in `names` order; or why a path from `start` can't run from there.
 
+    Args:
+        job: The request being run.
+        names: The path's joint names.
+        start: The path's first row, radians.
+        tolerance: How far the arms may be from `start`, radians.
+
     Returns:
         np.ndarray | str: The joints, or the refusal (a joint without a state, arms over `tolerance` from `start`).
     """
