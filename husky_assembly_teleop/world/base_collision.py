@@ -88,6 +88,15 @@ def pair_margin(pair_margins: Mapping[frozenset[str], float], pair: tuple[str, s
     return min(margin, max(own)) if own else margin
 
 
+def arm_prefix(flange: str) -> str:
+    """The name prefix of the links of the arm a flange ends, e.g. "left_ur_arm_tool0" -> "left_ur_arm_".
+
+    ! A tool and its own arm's links count only on contact (`BaseCollisionWorld.self_hit`): a gripper sits within a
+      centimetre of its own wrist by design.
+    """
+    return f"{flange.rsplit('_', 1)[0]}_"
+
+
 def names_part(snapshot: Scene, part: str) -> bool:
     """Whether a planner's part id names something in `snapshot`: a robot, its link or mounted tool, or a body."""
     if part in snapshot.bodies or part in snapshot.robots:
@@ -411,7 +420,7 @@ class BaseCollisionWorld:
         for flange, links in model.tool_touches.items():
             allowed |= {frozenset((f"{flange}_tool", link)) for link in links}
         # * A tool "<arm>_tool0_tool" and the links "<arm>_..." of the arm it is on.
-        arms = {f"{flange}_tool": f"{flange.rsplit('_', 1)[0]}_" for flange in model.tool_touches}
+        arms = {f"{flange}_tool": arm_prefix(flange) for flange in model.tool_touches}
 
         def own_arm(a: str, b: str) -> bool:
             return (a in arms and b.startswith(arms[a])) or (b in arms and a.startswith(arms[b]))

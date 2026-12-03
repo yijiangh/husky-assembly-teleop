@@ -126,15 +126,20 @@ follows its plan a little off does not trip it:
   closer to keeps as much as it has there (the plan's line names it: "keeps only 0.3 cm between right_ur_arm_wrist_1_link
   and the right_ur_arm tool", "keeps only 3.5 cm from bars/B25"); a base plan through a narrow passage (Lattice's
   **Narrow margin**) also keeps less from each thing it passes there. Only those parts get a smaller clearance: half of
-  what the plan keeps between them (0.15 cm for that wrist and tool, 1.75 cm for that bar), each pair (arm) or thing
+  what the plan keeps between them (1.75 cm for that bar), each pair (arm) or thing
   (base) on its own, while everything else keeps the usual 5 mm or 5 cm. An amber **small clearance** chip names the
   closest such part and says that everything else keeps the usual one, before you commit (calibration says it in Go's
-  prompt); a pair keeping 1 cm or more (an arm 3 cm from the floor) changes nothing. A base plan also keeps the
+  prompt); a pair keeping 1 cm or more (an arm 3 cm from the floor) changes nothing, and a tool against its own arm
+  is checked for contact only anyway (the chip says so). A base plan also keeps the
   **Margin** you set, which you may lower below 10 cm to get through a tight spot: then everything's clearance is half
   of it (4 cm for an 8 cm Margin), with the same chip. The assembly planner checks contact only, so Exec's clearance
   trips on contact only, with the same chip.
 - **A part the clearance cannot find** (a body gone since planning, a robot renamed) keeps the usual clearance, never a
-  smaller one; the log says so when the clearance starts. If it really is that close, the start is refused.
+  smaller one; the log says so when the clearance starts, and the chip leaves it out. If it really is that close, the
+  start is refused.
+- ! **A part's smaller clearance holds wherever that part is during the motion.** One kept close to another robot
+  covers all of that robot, even if it moves meanwhile; nothing makes the plan stale when another robot moves. Keep the
+  other robots still while a plan with a small clearance runs.
 - **A start already too close is refused.** Nothing is sent and a red **starts too close** chip (robot_control greys
   its buttons) says what is in the way. Before the press, the chip already shows while the robot stands that close.
 - **The Clearance box**, below each set of buttons, ticked at start. Untick it to move out of a tight spot: the buttons

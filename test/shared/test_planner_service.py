@@ -622,6 +622,23 @@ def test_a_re_timed_plan_keeps_the_message_line_and_a_new_message_replaces_it():
     assert panel._message == "sent to alice"
 
 
+@pytest.mark.safety
+def test_the_commit_watch_checks_the_parts_the_plan_keeps_closer_at_their_own_stop():
+    """The watch before Commit gets the plan's pair stops, as its commit's clearance will; a new plan replaces them."""
+    stops = {frozenset({"bars/b"}): 0.001}
+    plan = Plan(1, Request("alice", 1.0), "ready", PATH, message="found")
+    api = SimpleNamespace(plan=plan, pair_stops=lambda chosen: stops if chosen is plan else {})
+    panel = Panel()
+    panel._api = api
+    ctx = SimpleNamespace(now=lambda: 0.0, log_warn=lambda _line: None, **WATCHES)
+    panel.update(ctx)
+    watch = panel.clearance._watch
+    assert (watch.serials, watch.margin, watch.pair_margins) == (("alice",), 0.005, stops)
+    api.plan = Plan(2, Request("alice", 2.0), "ready", PATH, message="found")
+    panel.update(ctx)
+    assert panel.clearance._watch is not watch and panel.clearance._watch.pair_margins == {}
+
+
 def test_a_plan_arriving_counts_as_use_once_a_re_timed_one_does_not():
     """The panel's own plan arriving touches its use, so its ghost shows after a long search; re-timed, it does not.
 

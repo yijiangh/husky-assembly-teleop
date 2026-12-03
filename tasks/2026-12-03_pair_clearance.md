@@ -37,9 +37,17 @@ Now the clearance keeps the usual stop for everything, and only the parts the pl
 - A base path whose `margin` is below the request's but whose `close` is empty (no planner output does this) gets the
   usual stop for everything: stricter.
 - The pair self-hit of a tool and its own arm still counts only on contact (unchanged), so the lab's wrist_1/tool clamp
-  changes nothing there; a self pair between links does take its own stop.
+  changes nothing there: the planner marks such clamps (`Clamp.contact_only`, `tool_arms`), their stop is 0 and the
+  chip says "checks for contact only". A self pair between links does take its own stop.
+- ! A pair's own stop holds wherever its parts are during the motion (another robot's too, if it moves); no stale
+  check looks at other robots moving. Documented, not guarded.
+- The chip leaves out a part not in the scene now (`PlannerService.close_note`), so it never claims a smaller stop the
+  clearance will not apply.
 
 ## Status
+
+Review follow-ups (GOOD verdict): contact-only texts, the `!` rule, unmatched parts out of the chip, one `cm_text`,
+tests for the monitor, `ctx.clearance`, the watches, a real planner's clamp ids, other self pairs and a held bar.
 
 Done: world, context, monitor, planner service and contract, both planners, panels' watches and hints, calibration's
 Go watch, docs (plugins.md Clearance and both planner panels, glossary), tests (`test/world/test_clearance.py`,

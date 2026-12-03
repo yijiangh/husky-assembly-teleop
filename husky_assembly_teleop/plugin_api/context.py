@@ -323,7 +323,8 @@ class PluginContext:
           and in `clearance_trips` for every plugin.
         - Checked on a worker, a tick or two behind: keep `margin` above what the robot covers meanwhile.
         - Parts a plan keeps closer have their own margin (`pair_margins`, `MoveKind.pair_stops`); one naming a part
-          not in the scene keeps `margin`, logged at the start (`unmatched_pairs`).
+          not in the scene keeps `margin`, logged at the start (`unmatched_pairs`). ! Their own margin holds wherever
+          those parts are during the motion, another robot's too if it moves.
         - Strict by default: a robot whose arm joints are not known trips it. Manual moves may name `unknown_arms`
           (or ALL_ARMS): those are checked where last seen, or stowed. A base pose must always be known.
         - Other robots must be measured too, except those in `unknown_robots`: the operator's permission, usually the

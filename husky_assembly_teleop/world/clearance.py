@@ -8,6 +8,8 @@ Optional, like freezes. Whoever puts bodies into the scene (obstacles, process, 
   half of that, each pair on its own (`Clearance.pair_margins`, `MoveKind.pair_stops`); everything else keeps the
   usual stop. A warning says so (`close_note`).
 - ! A pair whose ids name nothing in the scene keeps the usual stop: the clearance logs it (`unmatched_pairs`).
+- ! A pair's own stop holds for those parts wherever they are during the motion: a key naming another robot covers
+  its links and tools even if it moves, and no planner's stale check looks at other robots moving.
 
 - Checked against the whole tick snapshot, other robots included; allowed contacts (`Body.touches`, what a robot
   holds) are skipped.
@@ -77,11 +79,14 @@ class ClosePart:
             plan's). Link, tool, body or robot ids, a robot id standing for all its links and tools.
         kept: What the plan keeps between them, metres; 0 is contact only.
         words: The parts in words, for the texts, e.g. "left_ur_arm_wrist_1_link and the left_ur_arm tool".
+        contact_only: A tool and a link of its own arm: the clearance checks them for contact only, whatever is kept
+            (`arm_prefix`).
     """
 
     ids: frozenset[str]
     kept: float
     words: str
+    contact_only: bool = False
 
 
 @dataclass(frozen=True)
@@ -118,33 +123,43 @@ class MoveKind:
             dict[frozenset[str], float]: `ClosePart.ids` -> its clearance, metres: for `Clearance.pair_margins`.
         """
         usual = self.stop_for(plan_margin)
-        return {part.ids: self.stop_for(part.kept) for part in close if self.stop_for(part.kept) < usual}
+        stops = {part.ids: 0.0 if part.contact_only else self.stop_for(part.kept) for part in close}
+        return {ids: stop for ids, stop in stops.items() if stop < usual}
 
     def close_note(self, plan_margin: float | None, close: Sequence[ClosePart] = ()) -> str:
         """Why the clearance is below `stop` for a plan this close, all of it or some parts (`close`); "" if not.
 
         For an amber warning: names the closest part with a smaller clearance, and what everything else keeps.
         """
-        notes = []
-        if plan_margin is not None and plan_margin < self.plan:
-            notes.append(f"the plan is only checked free of contact (usual {_cm(self.plan)}), so its clearance trips "
-                         f"on contact only, not at {_cm(self.stop)}" if plan_margin <= 0 else
-                         f"the plan comes within {_cm(plan_margin)} of something (usual {_cm(self.plan)}), so its "
-                         f"clearance is {_cm(self.stop_for(plan_margin))}, not {_cm(self.stop)}")
+        notes, usual = [], self.stop_for(plan_margin)
+        if plan_margin is not None and plan_margin <= 0:
+            notes.append(f"the plan is only checked free of contact (usual {cm_text(self.plan)}), so its clearance "
+                         f"trips on contact only, not at {cm_text(self.stop)}")
+        elif plan_margin is not None and plan_margin < self.plan:
+            notes.append(f"the plan comes within {cm_text(plan_margin)} of something (usual {cm_text(self.plan)}), "
+                         f"so its clearance is {cm_text(usual)}, not {cm_text(self.stop)}")
         stops = self.pair_stops(plan_margin, close)
-        smaller = sorted((part for part in close if part.ids in stops), key=lambda part: part.kept)
+        # * A part whose clearance really is smaller first: a tool against its own arm is checked on contact anyway.
+        smaller = sorted((part for part in close if part.ids in stops),
+                         key=lambda part: (part.contact_only, stops[part.ids], part.kept))
         if smaller:
             first, more = smaller[0], len(smaller) - 1
             also = f" (and {more} more with {'its' if more == 1 else 'their'} own)" if more else ""
-            keeps = (f"only keeps free of contact between {first.words}, so its clearance trips there on contact "
-                     f"only" if first.kept <= 0 else f"keeps only {_cm(first.kept)} between {first.words}, so its "
-                     f"clearance there is {_cm(stops[first.ids])}")
-            notes.append(f"the plan {keeps}{also}; everything else keeps the usual {_cm(self.stop_for(plan_margin))}")
+            if first.contact_only:
+                keeps = (f"keeps only {cm_text(first.kept)} between {first.words}, a tool and its own arm, which the "
+                         f"clearance checks for contact only")
+            elif first.kept <= 0:
+                keeps = (f"only keeps free of contact between {first.words}, so its clearance trips there on contact "
+                         f"only")
+            else:
+                keeps = (f"keeps only {cm_text(first.kept)} between {first.words}, so its clearance there is "
+                         f"{cm_text(stops[first.ids])}")
+            notes.append(f"the plan {keeps}{also}; everything else keeps the usual {cm_text(usual)}")
         return "; ".join(notes)
 
 
-def _cm(metres: float) -> str:
-    """A distance for the texts, in cm, e.g. "0.5 cm", "0.025 cm"."""
+def cm_text(metres: float) -> str:
+    """A distance for the texts, in cm, to 0.1 mm or finer, e.g. "0.5 cm", "0.025 cm"."""
     return f"{round(metres * 100, 3):g} cm"
 
 

@@ -31,6 +31,7 @@ from ...plugin_api.plugin import HuskyPlugin
 from ...robot_interface.soft_stop import STOP_ALL_REASON, MotionRefused
 from ...ui.style import hover
 from ...world.checks import BAD, PENDING, Check
+from ...world.base_collision import names_part
 from ...world.clearance import ARM_MOVE, Clearance, ClosePart, MoveKind
 from .plan import Plan, R
 from .planner_search import PlanningWorld, Search
@@ -179,8 +180,17 @@ class PlannerService(HuskyPlugin, Generic[R]):
         return {} if plan is None else self.kind.pair_stops(self.plan_margin(plan), self.close_parts(plan))
 
     def close_note(self, plan: Plan[R] | None) -> str:
-        """Why the clearance of `plan`, or of some of its parts, is below the usual one, or "": its amber warning."""
-        return "" if plan is None else self.kind.close_note(self.plan_margin(plan), self.close_parts(plan))
+        """Why the clearance of `plan`, or of some of its parts, is below the usual one, or "": its amber warning.
+
+        A part not in the scene now is left out: its clearance keeps the usual stop (`unmatched_pairs`).
+        """
+        if plan is None:
+            return ""
+        close = self.close_parts(plan)
+        if self._ctx is not None:
+            snapshot = self._ctx.scene.snapshot
+            close = tuple(part for part in close if all(names_part(snapshot, part_id) for part_id in part.ids))
+        return self.kind.close_note(self.plan_margin(plan), close)
 
     def commit_clearance(self, ctx: PluginContext, plan: Plan[R], **options: Any) -> ContextManager[Clearance | None]:
         """The clearance `execute` runs `plan` under, or none while committed with Clearance unticked.

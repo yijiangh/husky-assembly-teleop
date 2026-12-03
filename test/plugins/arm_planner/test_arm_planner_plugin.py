@@ -276,19 +276,26 @@ def test_with_clearance_unticked_the_path_goes_out_without_one():
 
 @pytest.mark.safety
 def test_a_pair_clamped_at_the_start_keeps_its_own_clearance_and_everything_else_the_usual():
-    """The lab's Cindy plan: 0.5 mm between wrist_1 and her own tool at the start; only that pair stops at 0.25 mm."""
-    wrist, tool = f"{robot_id(SERIAL)}/{ARM}_wrist_1_link", f"tools/{SERIAL}/{ARM}"
-    margins = replace(ARM_PLAN_MARGINS, clamps=(Clamp(wrist, tool, 0.0005, 0.01),))
-    plan = Plan(1, REQUEST, "ready", path=replace(PATH, margins=margins))
+    """The lab's Cindy plan: wrist_1 0.5 mm from her own tool (checked on contact only anyway) and 2 mm from a bar.
+
+    Only those pairs stop closer; the chip names the bar first, and leaves it out once the bar is not in the scene.
+    """
+    wrist, tool, bar = f"{robot_id(SERIAL)}/{ARM}_wrist_1_link", robot_config(CINDY).model.tools[f"{ARM}_tool0"].id, \
+        "bars/B1"
+    clamps = (Clamp(wrist, tool, 0.0005, 0.01, contact_only=True), Clamp(wrist, bar, 0.002, 0.01))
+    plan = Plan(1, REQUEST, "ready", path=replace(PATH, margins=replace(ARM_PLAN_MARGINS, clamps=clamps)))
     ctx, answers, planner = _driven()[0], [], ArmPlannerPlugin()
-    assert planner.stop_distance(plan) == ARM_STOP_DISTANCE
-    assert planner.pair_stops(plan) == {frozenset((wrist, tool)): pytest.approx(0.00025)}
+    stops = {frozenset((wrist, tool)): 0.0, frozenset((wrist, bar)): pytest.approx(0.001)}
+    assert planner.stop_distance(plan) == ARM_STOP_DISTANCE and planner.pair_stops(plan) == stops
     assert planner.close_note(plan) == (
-        f"the plan keeps only 0.05 cm between {ARM}_wrist_1_link and the {ARM} tool, so its clearance there is "
-        f"0.025 cm; everything else keeps the usual 0.5 cm")
+        f"the plan keeps only 0.2 cm between {ARM}_wrist_1_link and bars/B1, so its clearance there is 0.1 cm (and 1 "
+        f"more with its own); everything else keeps the usual 0.5 cm")
+    planner._ctx = ctx
+    assert planner.close_note(plan) == (
+        f"the plan keeps only 0.05 cm between {ARM}_wrist_1_link and the {ARM} tool, a tool and its own arm, which "
+        f"the clearance checks for contact only; everything else keeps the usual 0.5 cm")
     _commit(ctx, answers, planner=planner, plan=plan)
-    assert [(clearance.margin, clearance.pair_margins) for clearance in ctx.clearances] == \
-        [(ARM_STOP_DISTANCE, {frozenset((wrist, tool)): pytest.approx(0.00025)})]
+    assert [(clearance.margin, clearance.pair_margins) for clearance in ctx.clearances] == [(ARM_STOP_DISTANCE, stops)]
     assert planner.pair_stops(ready_plan()) == {} and planner.close_note(ready_plan()) == ""
 
 

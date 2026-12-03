@@ -77,9 +77,11 @@ def test_a_move_after_go_pressed_twice_lets_the_other_robots_not_measured_be_unk
         while not predicate():
             await asyncio.sleep(0)
 
+    # * A pair the plan keeps closer: Go's watch checks it at its own stop while Go waits, as the commit will.
+    stops = {frozenset(("robots/a200-0805/ur_arm_wrist_1_link", "bars/b")): 0.001}
     planner = SimpleNamespace(request_plan=request_plan, commit=commit, close_note=lambda _plan: "",
                               stop_distance=lambda _plan: ARM_STOP_DISTANCE,
-                              pair_stops=lambda _plan: {})
+                              pair_stops=lambda _plan: stops)
     clock = SimpleNamespace(now=0.0)
     ctx = SimpleNamespace(now=lambda: clock.now, wait_until=wait_until, require={"arm_planner": planner}.__getitem__,
                           kinematics=SimpleNamespace(base_pose=lambda _serial: Pose()),
@@ -91,6 +93,7 @@ def test_a_move_after_go_pressed_twice_lets_the_other_robots_not_measured_be_unk
         move = asyncio.get_running_loop().create_task(
             ArmMotion(procedure).move_to(ctx, run, np.full(6, 0.1), "the start of take 1"))
         await asyncio.sleep(0)
+        assert (procedure.go_margin, procedure.go_pairs) == (ARM_STOP_DISTANCE, stops)
         procedure.press_go(ctx)
         await asyncio.sleep(0)
         assert committed == [] and procedure.outcome.label == "press Go again"
@@ -101,6 +104,7 @@ def test_a_move_after_go_pressed_twice_lets_the_other_robots_not_measured_be_unk
 
     asyncio.run(scenario())
     assert committed == [(7, frozenset({"robots/a200-0804"}))]
+    assert (procedure.go_margin, procedure.go_pairs) == (None, {}), "no Go waits: the watch is the arm's usual one"
 
 
 def test_a_sweeps_preview_stops_at_each_waypoint_and_moves_each_step_as_the_arm_does():
