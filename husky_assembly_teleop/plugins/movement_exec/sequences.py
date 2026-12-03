@@ -34,6 +34,7 @@ from ...robot_interface.soft_stop import MotionRefused
 from ...shared.process_scene.live_scene import SceneNotShown, showing
 from ...shared.assembly_planning.joints import arm_joint_names
 from ...shared.assembly_planning.movement import Routine
+from ...shared.assembly_planning.step_plan import planned_timing
 from ...shared.assembly_run_contract import is_live
 from ...shared.execution.basis import STALE_ARM, stale_reason
 from ...shared.execution.handoff import COMPLIANCE, JOINT, GraspSettings, handoff_text, run_handoff
@@ -42,7 +43,8 @@ from ...shared.execution.insert_forces import InsertForceSettings
 from ...shared.execution.moving import base_moving, moving_reason
 from ...shared.execution.retreat import (START_TOL, TAIL_STEP, RetreatPlan, StiffRetreatPlan, plan_retreat,
                                          plan_stiff_retreat, run_retreat, run_stiff_retreat)
-from ...shared.execution.send import ARRIVED, LARGE_TRAVEL, SendProgress, motion_command, send_motion
+from ...shared.execution.send import (ARRIVED, LARGE_TRAVEL, SendProgress, motion_command, planned_command,
+                                      send_motion)
 from ...shared.execution.send import DRY_RUN as SENT_DRY, HOLD_NOT_SENT as SENT_NOT_HELD, REFUSED as SENT_REFUSED
 from ...shared.execution.stream import CANCELLED as PART_CANCELLED, DRY_RUN as PART_DRY, REFUSED as PART_REFUSED
 from ...shared.execution.stream import HOLD_NOT_SENT as PART_NOT_HELD
@@ -363,6 +365,27 @@ def live_path_of(job: Job, names: Sequence[str], rows: Sequence[Sequence[float]]
             start, a joint without a state).
     """
     names, rows = list(names), np.array(rows, dtype=float)
+    now = live_joints(job, names, rows[0], tolerance)
+    if isinstance(now, str):
+        return now
+    # * Row 0 is where the arms are, so the trajectory starts without a jump.
+    rows[0] = now
+    return names, rows
+
+
+def live_joints(job: Job, names: Sequence[str], start: Sequence[float],
+                tolerance: float = STALE_ARM) -> np.ndarray | str:
+    """The arms' joints now, in `names` order; or why a path from `start` can't run from there.
+
+    Args:
+        job: The request being run.
+        names: The path's joint names.
+        start: The path's first row, radians.
+        tolerance: How far the arms may be from `start`, radians.
+
+    Returns:
+        np.ndarray | str: The joints, or the refusal (a joint without a state, arms over `tolerance` from `start`).
+    """
     live = {}
     for name, arm in job.robot.arms.items():
         here = arm.joint_vector()
@@ -372,13 +395,11 @@ def live_path_of(job: Job, names: Sequence[str], rows: Sequence[Sequence[float]]
     if missing:
         return f"no joint state for {', '.join(missing)}"
     now = np.array([live[name] for name in names])
-    gap = float(np.max(np.abs(now - rows[0])))
+    gap = float(np.max(np.abs(now - np.asarray(start, dtype=float))))
     if gap > tolerance:
         return (f"the arms are {math.degrees(gap):.2f}° from the plan's start (over {math.degrees(tolerance):.2f}°): "
                 f"replan")
-    # * Row 0 is where the arms are, so the trajectory starts without a jump.
-    rows[0] = now
-    return names, rows
+    return now
 
 
 def live_command_of(job: Job, names: Sequence[str], rows: Sequence[Sequence[float]],
@@ -394,12 +415,26 @@ def live_command_of(job: Job, names: Sequence[str], rows: Sequence[Sequence[floa
 
 
 def live_command(job: Job) -> MotionCommand | str:
-    """The request's plan as a command at its motion time (`live_command_of`); or why it can't be (no plan, ...)."""
+    """The request's plan as a command at its motion time, from the arms' joints now; or why it can't be (no plan, ...).
+
+    A plan timed where it was made (`RouteResult.timing`) is sent as timed, stretched (`planned_command`): nothing is
+    timed again here. One without a timing is timed now (`live_command_of`).
+    """
     route = job.request.route
     trajectory = route.result.trajectory if route is not None and route.ok else None
     if trajectory is None:
         return "no plan for this motion: Plan first"
-    return live_command_of(job, list(trajectory.joint_names), trajectory.positions, job.request.traj_time)
+    names, rows = list(trajectory.joint_names), trajectory.positions
+    timing = planned_timing(route)
+    if timing is None:
+        return live_command_of(job, names, rows, job.request.traj_time)
+    here = live_joints(job, names, rows[0])
+    if isinstance(here, str):
+        return here
+    try:
+        return planned_command(job.request.serial, list(job.robot.arms), names, timing, job.request.traj_time, here)
+    except ValueError as error:
+        return f"the plan can't be sent: {error}"
 
 
 def run_settings(job: Job) -> dict:

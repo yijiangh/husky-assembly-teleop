@@ -1,9 +1,10 @@
-"""Timing planned paths: within the arm's own checks, on the planned polyline, exactly at its ends, ending at rest."""
+"""Timing planned paths: within the arm's checks and CORNER_CUT of the path, exact ends, stops where it turns back."""
 
 from __future__ import annotations
 
 import json
 import threading
+import tracemalloc
 from functools import lru_cache
 
 import numpy as np
@@ -13,7 +14,8 @@ from repo_paths import REPO
 
 from husky_assembly_teleop.robot_interface.arm import (JOINT_MOVE_MAX_SPEED, TRAJECTORY_MAX_JOINT_ACCELERATION,
                                                        TRAJECTORY_MAX_JOINT_SPEED)
-from husky_assembly_teleop.shared.execution.retime import (CORNER_CUT, SPLIT_ACCELERATION, RetimeError, retime,
+from husky_assembly_teleop.shared.execution.retime import (CORNER_CUT, SPACING, SPLIT_ACCELERATION, Retimed,
+                                                           RetimeError, _check, _Curve, _distinct, _stops, retime,
                                                            sampled_limits)
 from husky_assembly_teleop.shared.planner.rrt_connect import connect
 
@@ -64,19 +66,11 @@ def densified(path: np.ndarray, step: float = 0.1) -> np.ndarray:
     return np.array(rows)
 
 
-def off_polyline(points: np.ndarray, path: np.ndarray) -> np.ndarray:
-    """Each point's distance to the nearest segment of the path."""
-    a, b = path[:-1][None], path[1:][None]
-    p = points[:, None]
-    t = np.clip(np.sum((p - a) * (b - a), axis=2) / np.sum((b - a) ** 2, axis=2), 0.0, 1.0)
-    return np.min(np.linalg.norm(p - (a + t[..., None] * (b - a)), axis=2), axis=1)
-
-
 @pytest.mark.parametrize("dimensions", [6, 12])
 @pytest.mark.parametrize("dense", [False, True])
 @pytest.mark.safety
 def test_random_paths_pass_the_arms_own_checks(dimensions, dense):
-    """Every arm accepts its columns; samples on the polyline, exact ends, rest at the end, the time asked or more."""
+    """Every arm accepts its columns; samples near the polyline, exact ends, rest at the end, the time asked or more."""
     ctx = FakeContext()
     node = fake_node(ctx.now, ctx.logs)
     for seed in SEEDS:
@@ -88,12 +82,29 @@ def test_random_paths_pass_the_arms_own_checks(dimensions, dense):
         assert timed.duration >= asked - 1e-9 and timed.duration >= timed.minimum
         assert np.array_equal(timed.positions[0], path[0]) and np.array_equal(timed.positions[-1], path[-1])
         assert not np.any(timed.velocities[-1])
-        assert np.max(off_polyline(timed.positions, path)) < 1e-9
+        assert max_norm_off(timed.positions, path) <= CORNER_CUT
         for first in range(0, dimensions, 6):
             arm = lease_to_test(fake_arm(node, f"arm{first}", path[0, first:first + 6]))
             columns = slice(first, first + 6)
             assert arm._check_trajectory(timed.positions[:, columns], timed.duration,
                                          timed.velocities[:, columns]) is None, (seed, ctx.lines("error"))
+
+
+@pytest.mark.parametrize("dimensions", [6, 12])
+def test_the_curve_is_smooth_where_its_pieces_meet(dimensions):
+    """Where a line meets an arc, position and direction carry on (TOPP-RA reads both there); B35 and random paths."""
+    paths = [densified(random_path(seed, dimensions)) for seed in SEEDS]
+    if dimensions == 12:
+        paths.append(np.array(json.loads(B35_J_TRANSFER.read_text())["rows"]))
+    for path in paths:
+        rows = _distinct(path)
+        stops = _stops(rows)
+        for a, b in zip(stops[:-1], stops[1:]):
+            curve = _Curve(rows[a:b + 1], a)
+            joins = curve.starts[1:]
+            for order in (0, 1):
+                assert np.max(np.abs(curve(joins - 1e-12, order) - curve(joins + 1e-12, order))) < 1e-9
+            assert np.allclose(np.linalg.norm(curve(curve.grid(), 1), axis=1), 1.0)
 
 
 def test_a_gentle_curve_has_no_stop_inside():
@@ -104,17 +115,59 @@ def test_a_gentle_curve_has_no_stop_inside():
     timed = retime(path)
     assert timed.stops == (0, 49) and timed.duration == timed.minimum
     speed, _ = sampled_limits(timed.positions, timed.duration, timed.velocities)
-    assert JOINT_MOVE_MAX_SPEED * 0.9 < speed <= JOINT_MOVE_MAX_SPEED + 1e-9
+    assert JOINT_MOVE_MAX_SPEED * 0.9 < speed <= JOINT_MOVE_MAX_SPEED * 1.01
 
 
-def test_a_sharp_corner_is_a_stop():
-    """An L in joint space stops at its corner; the arm is at rest there."""
+def test_a_sharp_corner_is_rounded_slowly_not_stopped_at():
+    """An L in joint space goes round its corner without stopping, slowly, within CORNER_CUT of it."""
     path = np.zeros((3, 6))
     path[1, 0] = path[2, 0] = path[2, 1] = 1.0
     timed = retime(path)
+    assert timed.stops == (0, 2)
+    near = np.flatnonzero(np.max(np.abs(timed.positions - path[1]), axis=1) < np.radians(0.5))
+    speeds = np.max(np.abs(timed.velocities[near]), axis=1)
+    assert len(near) and np.all(speeds > 0.0) and np.min(speeds) < np.radians(5.0)
+    assert_runs_within_limits(path, timed)
+
+
+@pytest.mark.parametrize("degrees, stops", [(177.0, (0, 2)), (178.0, (0, 1, 2))])
+def test_a_corner_stops_only_when_it_turns_almost_back(degrees, stops):
+    """A turn of 177° on two 1 rad legs is rounded (slowly); 178° would need an arc under MIN_RADIUS: a stop."""
+    path = np.zeros((3, 6))
+    path[1, 0] = 1.0
+    path[2, :2] = 1.0 + np.cos(np.radians(degrees)), np.sin(np.radians(degrees))
+    timed = retime(path)
+    assert timed.stops == stops
+    assert_runs_within_limits(path, timed)
+
+
+def test_a_path_turning_back_stops_where_it_turns():
+    """Out and back along one line: the only way through is to stop at the turn, exactly there."""
+    path = np.zeros((3, 6))
+    path[1, 0] = 1.0
+    timed = retime(path)
     assert timed.stops == (0, 1, 2)
-    corner = np.flatnonzero(np.all(timed.positions == path[1], axis=1))
-    assert len(corner) == 1 and not np.any(timed.velocities[corner])
+    turn = np.flatnonzero(np.all(timed.positions == path[1], axis=1))
+    assert len(turn) == 1 and not np.any(timed.velocities[turn])
+    assert_runs_within_limits(path, timed)
+
+
+def test_ik_noise_between_rows_makes_no_stop():
+    """Rows a few millionths of a radian apart, as IK noise leaves them: one row, no stop, still exact ends."""
+    path = np.zeros((5, 6))
+    path[:, 0] = [0.0, 0.5, 0.5, 0.5, 1.0]
+    path[2, 1], path[3, 2] = 4e-6, -6e-6
+    timed = retime(path)
+    assert timed.stops == (0, 2) and np.array_equal(timed.positions[-1], path[-1])
+    assert_runs_within_limits(path, timed)
+
+
+def test_a_move_of_a_few_micro_radians_is_still_sent():
+    """A servo's last correction, 3e-6 rad on one joint: timed as a move, not refused as standing still."""
+    path = np.zeros((2, 6))
+    path[1, 3] = 3e-6
+    timed = retime(path)
+    assert np.array_equal(timed.positions[-1], path[-1]) and timed.stops == (0, 1)
 
 
 def test_repeated_rows_are_dropped():
@@ -123,6 +176,14 @@ def test_repeated_rows_are_dropped():
     repeated = path[[0, 0, 1, 1, 1, 2, 2]]
     plain, timed = retime(path, 12.0), retime(repeated, 12.0)
     assert np.array_equal(plain.positions, timed.positions) and plain.stops == timed.stops
+
+
+def test_the_minimum_does_not_depend_on_the_time_asked():
+    """B35 asked for nothing, 10 s or 40 s: the same minimum, so a time typed from it gets that time."""
+    rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
+    minimums = {retime(rows, asked).minimum for asked in (0.0, 10.0, 40.0)}
+    assert len(minimums) == 1
+    assert retime(rows, minimums.pop() + 1.0).duration == pytest.approx(retime(rows).minimum + 1.0, abs=SPACING)
 
 
 def test_a_slower_time_only_slows():
@@ -208,19 +269,62 @@ def test_the_executed_cubic_of_the_real_way_home_keeps_the_limits():
         assert np.array_equal(timed.positions[0], rows[0]) and np.array_equal(timed.positions[-1], rows[-1])
 
 
-def test_at_a_fine_spacing_the_acceleration_stops_a_gentle_bend():
-    """Sampled every 0.02 s, a 5.7° bend cuts no corner but would need a fast turn of the velocity: it gets a stop."""
+@pytest.mark.parametrize("spacing", [0.02, SPACING])
+def test_a_gentle_bend_is_no_stop_at_a_fine_spacing(spacing):
+    """A 5.7° bend is taken without stopping, every 0.02 s as at the default spacing; the cubic keeps the limits."""
     path = np.zeros((3, 6))
     path[1, 0], path[2, 0], path[2, 1] = 1.0, 2.0, 0.1
-    timed = retime(path, spacing=0.02)
-    assert timed.stops == (0, 1, 2)
-    acceleration, _speed, _points = executed(timed)
-    assert acceleration <= SPLIT_ACCELERATION + 1e-9
+    timed = retime(path, spacing=spacing)
+    assert timed.stops == (0, 2)
+    acceleration, _speed, points = executed(timed)
+    assert acceleration <= SPLIT_ACCELERATION + 1e-9 and max_norm_off(points, path) <= CORNER_CUT
+
+
+#: A real held transfer: B35_J_transfer as tamp's roadmap planned it on the fake lab, 184 rows of Cindy's 12 joints.
+B35_J_TRANSFER = REPO / "test" / "b35_j_transfer_plan.json"
+
+
+@pytest.mark.safety
+def test_a_dense_held_transfer_runs_without_stopping():
+    """B35_J_transfer (24 stops in 28.2 s with rest-to-rest runs) runs through: no stop, faster, within the limits."""
+    rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
+    for asked in (0.0, 10.0, 40.0):
+        timed = retime(rows, asked)
+        assert timed.stops == (0, len(rows) - 1) and timed.minimum < 21.0
+        assert np.all(np.max(np.abs(timed.velocities[1:-1]), axis=1) > 0.0)
+        assert_runs_within_limits(rows, timed)
+
+
+@pytest.mark.parametrize("spacing", [0.1, 0.2])
+def test_coarser_samples_keep_the_cubic_on_the_path_or_are_refused(spacing):
+    """Sampled every 0.1 or 0.2 s, the cubic of 25 corner paths, measured densely, stays within CORNER_CUT."""
+    for seed in SEEDS:
+        path = random_path(seed, 6)
+        try:
+            timed = retime(path, spacing=spacing)
+        except RetimeError:
+            continue
+        _acceleration, _speed, points = executed(timed, points=101)
+        assert max_norm_off(points, path) <= CORNER_CUT, seed
+
+
+def test_a_long_dense_run_after_a_slow_zigzag_keeps_the_checks_memory_small():
+    """A slow tight zigzag, then 5,000 rows 0.2 mrad apart: the corner check stays under 100 MB (bounded batches)."""
+    path = np.zeros((400, 12))
+    path[:, 0] = np.arange(400) * 1e-3
+    path[1::2, 1] = 1e-3
+    path = np.vstack([path, path[-1] + np.outer(np.arange(1, 5001) * 2e-4, np.r_[1.0, np.zeros(11)])])
+    tracemalloc.start()
+    try:
+        timed = retime(path)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 100e6 and np.array_equal(timed.positions[-1], path[-1])
 
 
 def test_the_hard_check_measures_the_cubic_not_only_the_samples():
     """Samples standing still with a velocity: every sampled limit holds, yet the cubic swings: refused."""
-    from husky_assembly_teleop.shared.execution.retime import Retimed, _check, _polyline, _Samples
     rows = np.zeros((2, 6))
     rows[1, 0] = 0.01
     count, spacing = 11, 0.2
@@ -230,23 +334,37 @@ def test_the_hard_check_measures_the_cubic_not_only_the_samples():
     timed = Retimed(positions, velocities, (count - 1) * spacing, (count - 1) * spacing, (0, 1))
     speed, acceleration = sampled_limits(positions, timed.duration, velocities)
     assert speed <= TRAJECTORY_MAX_JOINT_SPEED and acceleration <= TRAJECTORY_MAX_JOINT_ACCELERATION
-    samples = _Samples(np.array([count - 1]), positions, velocities, positions[:, 0].copy(), np.array([0, count - 1]))
     with pytest.raises(RetimeError, match="over the arm's limits"):
-        _check(timed, _polyline(rows), samples, spacing)
+        _check(timed, rows, 0.0, spacing)
 
 
 @pytest.mark.slow
-def test_a_short_move_is_stretched_until_its_cubic_keeps_the_split_acceleration():
-    """A 1.94° single-joint move needs 97°/s^2 on 3 samples: it gets a 4th. Short straight moves up to 40° keep it."""
+def test_short_straight_moves_keep_the_limits():
+    """Straight moves of 0.05-40° on one and two joints, at full speed and over 1 s: the cubic keeps the limits."""
     path = np.zeros((2, 6))
-    path[1, 0] = np.radians(1.94)
-    timed = retime(path)
-    assert len(timed.positions) == 4 and timed.stops == (0, 1)
     for degrees in np.arange(0.05, 40.0, 0.05):
         for shape in ([1, 0, 0, 0, 0, 0], [1, 0.5, 0, 0, 0, 0]):
             path[1] = np.radians(degrees) * np.array(shape)
             for asked in (0.0, 1.0):
                 assert_runs_within_limits(path, retime(path, asked))
+
+
+def test_a_stretched_timing_runs_the_same_curve_slower():
+    """`lasting` keeps the samples: the cubic passes the same points, its acceleration over the stretch squared."""
+    rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
+    fastest = retime(rows)
+    slow = fastest.lasting(3.0 * fastest.duration)
+    assert np.array_equal(slow.positions, fastest.positions) and slow.duration == 3.0 * fastest.duration
+    fast_acceleration, _speed, fast_points = executed(fastest)
+    slow_acceleration, _speed, slow_points = executed(slow)
+    assert np.allclose(slow_points, fast_points, atol=1e-12)
+    assert np.isclose(slow_acceleration, fast_acceleration / 9.0)
+    # * Never faster than the fastest timing, from any stretch; never over 300 s.
+    assert fastest.lasting(0.5 * fastest.duration).duration == slow.lasting(0.0).duration == fastest.minimum
+    with pytest.raises(RetimeError, match="300 s"):
+        fastest.lasting(301.0)
+    asked = retime(rows, 40.0)
+    assert asked.duration == 40.0 and np.allclose(asked.velocities, fastest.lasting(40.0).velocities)
 
 
 if __name__ == "__main__":

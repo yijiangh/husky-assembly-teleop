@@ -68,7 +68,8 @@ python3 -m pip install --no-deps -e src/husky-assembly-teleop/external/scaffoldi
 
 # The monitor's dependencies (versions as in requirements.txt); matplotlib is for husky_assembly_tamp
 python3 -m pip install "viser==1.1.1" "yourdfpy==0.0.60" "trimesh==4.12.2" "async-timeout>=4.0" "compas_robots>=0.6" \
-    "scipy>=1.8" "pybullet>=3.2" "compas>=2.0" "matplotlib==3.10.3" "pandas>=2.0" "shapely>=2.1"
+    "scipy>=1.8" "pybullet>=3.2" "compas>=2.0" "matplotlib==3.10.3" "pandas>=2.0" "shapely>=2.1" \
+    "toppra==0.6.11"
 # Optional: the planners' and the servo's exact IK; without it they use PyBullet's IK
 python3 -m pip install "ssik>=4.1,<5" "numpy>=1.26,<2"
 # Optional: the observer's recordings in the Rerun viewer (pinned: its state timelines change between releases)

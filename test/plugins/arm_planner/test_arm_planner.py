@@ -11,7 +11,7 @@ import pytest
 from planning_fixtures import CINDY, design_scene, movement, purged_process, robot_config
 from repo_paths import DATA
 from husky_assembly_teleop.config import robot_config_from_serial
-from husky_assembly_teleop.robot_interface.arm import joint_path_move
+from husky_assembly_teleop.shared.execution.retime import retime
 from husky_assembly_teleop.world.clearance import FLOOR_PLAN_DISTANCE
 from husky_assembly_teleop.world.lab import floor_body, is_floor, platform_links
 from husky_assembly_teleop.shared.planner.rrt_connect import Corners
@@ -205,13 +205,14 @@ def test_the_fine_check_finds_a_pass_between_two_of_the_search_checks():
     assert planner_module.fine_hit([(0.0,) * 6, (0.05,) + (0.0,) * 5], check) is None
 
 
-def test_the_preview_follows_the_cosine_profile_sent():
+def test_the_preview_follows_the_profile_sent():
     """The preview speeds up and slows down as the arm will: slow at the ends, halfway at half time; it clamps."""
     goal = np.array([1.0, 0.5, 0, 0, 0, 0])
     path = ArmPath.along(NAMES, np.array([[0.0] * 6, goal]))
-    np.testing.assert_allclose(path.points, joint_path_move([[0.0] * 6, goal])[0])
+    np.testing.assert_allclose(path.points, retime([[0.0] * 6, goal]).positions)
+    assert path.timing is not None and path.timing.duration == path.duration and path.rests == 0
     np.testing.assert_allclose(path.sample(path.duration / 2), goal / 2, atol=1e-9)
-    assert path.sample(path.duration / 4)[0] < 0.2
+    assert path.sample(path.duration / 4)[0] < 0.25
     np.testing.assert_allclose(path.sample(1e9), goal)
 
 
@@ -219,7 +220,7 @@ def test_the_preview_follows_the_cosine_profile_sent():
 def test_slowing_a_path_stretches_its_times_and_divides_its_speeds():
     """The same samples, 2.5 times as long at 1/2.5 the speed; slowing again is relative to the fastest timing."""
     corners = np.array([[0.0] * 6, [1.0, 0.5, 0, 0, 0, 0], [1.5, -0.5, 0.3, 0, 0, 0]])
-    fast = ArmPath.along(NAMES, corners, [1])
+    fast = ArmPath.along(NAMES, corners)
     slow = fast.slowed(2.5)
     np.testing.assert_allclose(slow.points, fast.points)
     assert slow.duration == pytest.approx(2.5 * fast.duration) and slow.fastest == pytest.approx(fast.duration)

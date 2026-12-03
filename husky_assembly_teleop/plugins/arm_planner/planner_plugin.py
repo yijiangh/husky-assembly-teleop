@@ -73,7 +73,10 @@ def arm_command(serial: str, arm_names: str | Sequence[str], path: ArmPath) -> M
         points = path.points[:, order]
         travel = max(travel, float(np.max(np.sum(np.abs(np.diff(points, axis=0)), axis=0))))
         motions.append(ArmMotion(arm_name, points, path.velocities[:, order]))
-    return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel)
+    if path.timing is None:
+        return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel)
+    return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel,
+                         path.timing.acceleration)
 
 
 @register
