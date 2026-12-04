@@ -81,3 +81,8 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   `fix2`: 28 of 34, 43.3 min (66.6 at the start of the day); B26 fell back from back to horizontal with the new
   seeds. Speed work stopped here: what is left changes geometry or answers for little. Open: b1d9cbd..5a34607 not
   reviewed; `--processes` not re-measured after its fixes; B26; the five bars neither planner solves.
+- 2026-12-04 18:15: second review (last eight commits): GOOD; one must-fix for `--processes > 1` (a child's
+  acceptance booked without the parent's drive-in) fixed in bf5ead9, plus cf2bfa8 (a hung search is in the record)
+  and 1eaf6db. Tests 193 passed, 16 skipped. Pushed as side branches: tamp `hs/birrt-sheets` (1eaf6db), monitor
+  `hs/topp-timing`. Not merged anywhere. Next: `--processes 3` re-measured after its fixes; why B26, B35, B47 need
+  10-17 searches; the five bars neither planner solves; the drive-in split on the roadmap backend unmeasured.
