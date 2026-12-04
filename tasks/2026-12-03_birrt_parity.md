@@ -67,3 +67,9 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   other retries and the run with no class preference. Open: rounding time unbounded (B46 seed 3: 455 s), the five
   bars neither planner solves, 8 long bars with no vertical loading posture, B50/B59 loading postures at the goal,
   4b62433 not yet reviewed.
+- 2026-12-04 15:00: speed work, tamp 28482b0..2659227 (9 commits): all 34 bars keep carry, class and loading posture;
+  wall summed 66.6 -> 46.1 min (compas_fab check without the per-call deep copy, post steps on the fast check then
+  one compas_fab check of the rows, IK-label test before the listing's collision check, grid listed late, smoothing
+  ended by row count), 32.3 min with the opt-in `--processes 3` (one bar at a time). Tests 176 passed. Tables in
+  `scratchpad/speed/`. Running: a reviewer on 4b62433 and the speed commits; a time-boxed look at the drive-in, now
+  the largest phase (base lattice search, 70% in `world._hit`).
