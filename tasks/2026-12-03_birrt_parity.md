@@ -60,3 +60,10 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   Table in `scratchpad/parity/REPORT.md`. Reviewer: B37 real, no check skipped; to fix: a class given up after 4
   drive-in asks, the wanted class's fixed time share, a drive-in time-out counted as a refusal, grid poses' drive-in
   asked mid-search, room to limits not ranked; B165 has a 3.69 deg step. Retries (600 s, 3 seeds) running.
+- 2026-12-04 12:30: tamp 4b62433 fixes the review items (drive-in asked on in batches of 4, longer rounds for the
+  wanted class, time-outs kept apart and asked again, grid listed before its searches, pairs near a limit ranked
+  last, the dense-check fallback split again: B165 now 1.50 deg). Tests 160 passed. Re-run `fix1`: 28 of 34 again,
+  same bars and classes; 66.6 min. Three seeds on 5 bars: 15 of 15. B41, B43, B56 fail again at 600 s. Dropped: the
+  other retries and the run with no class preference. Open: rounding time unbounded (B46 seed 3: 455 s), the five
+  bars neither planner solves, 8 long bars with no vertical loading posture, B50/B59 loading postures at the goal,
+  4b62433 not yet reviewed.
