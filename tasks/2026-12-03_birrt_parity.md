@@ -93,3 +93,14 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   446 postures on the goal's solutions hit the robot itself. Common: nearest-node and connect look at the bar pose
   only; one whole turn offered per end; the smaller-tree-first rule starves the start tree. Faster failures:
   566d2fb (a refused end takes its goal posture out), 60d76e6 (a class given up for its drive in after 8 poses).
+- 2026-12-05 evening: tamp HEAD 5cfa01a, pushed. Faster failures (566d2fb, 60d76e6, b84e88a) and the pocket fix
+  (a9bbc15..472722e: a stuck goal tree grown out by local walks and kept per goal posture; e3a2807..2dcb89e: growth
+  ended by a row count, 150 per whole second, so the kept tree is machine-independent). Run `final2` (seed 1,
+  180 s): 30 of 34 carries (roadmap 26), 38.0 min; new: B43 (3 of 3 seeds), B41 (1 of 3 seeds at HEAD, fragile).
+  Unsolved: B53, B55, B56 (trees never reach a common bar pose), B57 (no free goal posture). Whole-turn variants
+  gained nothing, not committed. Reviewed up to 472722e (safe; determinism fixed after); e3a2807..5cfa01a not
+  reviewed. Open: B49 sits on the right shoulder_lift limit (0.0 deg, since before the pocket fix), B44 0.5 deg,
+  B41 3.6 deg: now reported (`path_least_room`), not refused; a search's wall-clock limit still decides whether it
+  connects (B43 seed 1: other path under load); joining by joint nearness would save searches on B20, B34, B35,
+  B165 (99 failed joins, 73 a whole turn apart), not solve the unsolved bars; the drive-in cap of 8 poses is a
+  measured stop; `--processes` not re-measured on real bars.
