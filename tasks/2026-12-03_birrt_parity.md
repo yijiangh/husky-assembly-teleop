@@ -86,3 +86,10 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   and 1eaf6db. Tests 193 passed, 16 skipped. Pushed as side branches: tamp `hs/birrt-sheets` (1eaf6db), monitor
   `hs/topp-timing`. Not merged anywhere. Next: `--processes 3` re-measured after its fixes; why B26, B35, B47 need
   10-17 searches; the five bars neither planner solves; the drive-in split on the roadmap backend unmeasured.
+- 2026-12-05: diagnosis of the five bars neither planner solves (`scratchpad/diag/NOTES.md`, tamp 1eaf6db):
+  B43 a 2-3 cm pocket at the goal, solved by a goal tree grown out by small local twists first (16 s) then the
+  unchanged BiRRT (4.9 s); B55 a 14 cm pocket then trees that do not join; B41, B53 (back), B56: the trees meet in
+  bar pose on joints that cannot be joined (wrist_1 one whole turn apart, or another IK solution). B53 vertical: all
+  446 postures on the goal's solutions hit the robot itself. Common: nearest-node and connect look at the bar pose
+  only; one whole turn offered per end; the smaller-tree-first rule starves the start tree. Faster failures:
+  566d2fb (a refused end takes its goal posture out), 60d76e6 (a class given up for its drive in after 8 poses).
