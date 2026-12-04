@@ -75,7 +75,7 @@ GREED = 2.5
 NARROW_MARGIN = 0.05  # m
 NARROW_WEIGHT = 2.0
 #: Each search direction stops searching FINISH_RESERVE seconds before its time is up, for the shortening, the check
-#: as followed and the planner plugin's measuring (`planner_plugin.narrowed`).
+#: as followed and the measuring after the search (`search.narrowed`).
 FINISH_RESERVE = 3.0  # s
 #: Try to finish from every FINISH_EVERY-th node taken, and from every node within FINISH_NEAR metres of the lead's
 #: start.
