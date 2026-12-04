@@ -102,7 +102,7 @@ def test_a_failed_part_does_not_stop_the_walk(purged, configs):
     by = {row.label: row for row in rows}
     assert by[TRANSFER].status == "failed" and by[TRANSFER].reason == "stand-in"
     assert rows[-1].label == "mark B21_J done"
-    note = f"start assumed: {TRANSFER} failed"
+    note = f"after {TRANSFER} failed (arms put on its authored end)"
     assert note not in by[DRIVE_B20].note and note not in by[TRANSFER].note
     assert note in by[BY_HAND].note and note in by[INSERT].note and by[INSERT].status == "solved"
     assert not any(note in row.note for row in rows[rows.index(by[INSERT]) + 1:])
@@ -117,14 +117,14 @@ def test_a_failed_part_does_not_stop_the_walk(purged, configs):
 
 
 def test_a_failed_drive_leaves_the_base_on_its_goal(purged, configs):
-    """After a failed drive the next part plans from the drive's goal, and says the start is assumed."""
+    """After a failed drive the next part plans from the drive's goal, and says so."""
     fake = FakePlanners(fail={DRIVE_B20})
     rows = run_check(purged, configs, ["B20_J"], park=False, planners=fake, log=quiet)
     drive = next(part for part in schedule_parts(purged, configs, True) if part.label == DRIVE_B20)
     scene = next(scene for _what, label, scene in fake.calls if label == TRANSFER)
     assert base_arrived(scene.robots[robot_id(serial_of(purged, "B20_J", configs))].base, drive.base)
     by = {row.label: row for row in rows}
-    assert by[DRIVE_B20].status == "failed" and f"start assumed: {DRIVE_B20} failed" in by[TRANSFER].note
+    assert by[DRIVE_B20].status == "failed" and f"after {DRIVE_B20} failed (base put on its goal)" in by[TRANSFER].note
     assert rows[-1].label == "mark B20_J done"
 
 
@@ -199,7 +199,7 @@ def test_bad_input_exits_2(purged, monkeypatch, capsys):
 
 
 def test_main_writes_one_record_per_row_and_exits_1_on_a_failure(purged, configs, monkeypatch, tmp_path, capsys):
-    """With --out: results.json holds the settings and a record per row, log.txt the lines; a failed part exits 1."""
+    """With --out: results.json, a record per row and the settings; log.txt; times.png. A failure exits 1."""
     monkeypatch.setattr(guide_check, "Planners", lambda *_args, **_options: FakePlanners(fail={TRANSFER}))
     out = tmp_path / "out"
     arguments = [str(purged.source), "--actions", "B20_J", "--park", "off", "--verbose"]
@@ -210,6 +210,7 @@ def test_main_writes_one_record_per_row_and_exits_1_on_a_failure(purged, configs
         (row.label, row.kind, row.status) for row in rows]
     assert results["settings"]["seed"] == 0 and results["settings"]["actions"] == ["B20_J"]
     log = (out / "log.txt").read_text(encoding="utf-8")
+    assert (out / "times.png").stat().st_size > 0
     printed = capsys.readouterr()
     assert TRANSFER in log and TRANSFER in printed.err and f"FAILED {TRANSFER}" in printed.out
     monkeypatch.setattr(guide_check, "Planners", lambda *_args, **_options: FakePlanners())

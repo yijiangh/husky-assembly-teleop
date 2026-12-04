@@ -29,6 +29,8 @@ from pathlib import Path
 from typing import Callable, Sequence
 
 import numpy as np
+from matplotlib.figure import Figure
+from matplotlib.lines import Line2D
 
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -39,8 +41,8 @@ from scaffolding_assembly_core.scene import Body, Scene, world_poses
 
 from ..config import RobotConfig, robot_config_from_serial
 from ..plugins.arm_planner.problem import save_problem
-from ..plugins.assembly_guide.parts import (DRIVE, PARK, REFUSED, SERVO, GuidePart, arm_arrived, base_arrived,
-                                            schedule_parts)
+from ..plugins.assembly_guide.parts import (DRIVE, INSERT, MOVE, PARK, REFUSED, RETREAT, SERVO, GuidePart,
+                                            arm_arrived, base_arrived, schedule_parts)
 from ..plugins.process.loading import load_process
 from ..shared.assembly_planning.joints import arm_joint_names
 from ..shared.assembly_planning.process_steps import LoadedProcess, loaded_process
@@ -49,14 +51,23 @@ from ..shared.movement_exec_contract import MOTION_KINDS, serial_of
 from ..shared.process_scene.scene_bodies import scene_bodies
 from ..world.kinematics import stow_joints
 from .assembly_plan_check import DATA, TAIL, BaseOffsets, _captured, perturbed, select_actions
+from .base_planner.figures import AXIS, GRID, INK, INK_2, MUTED, OTHER_COLORS, PLANNER_COLORS, SURFACE
 from .guide_check_plans import Planned, Planners
 
 #: The two sorts of start a failed part leaves assumed: the arms' joints, the base.
 ARM, BASE = "arm", "base"
+#: Where the walk puts the arms or the base after a failed part, as its later rows say.
+PUT_ON = {ARM: "arms put on its authored end", BASE: "base put on its goal"}
 #: A park's two rows.
 PARK_STOW, PARK_DRIVE = "park: stow", "park: drive"
 #: How each status reads in the progress lines and the table.
 STATUS = {"solved": "ok", "failed": "FAIL", "skipped": "skip", "not_planned": "-"}
+#: The timing plot's groups of row kinds, each in its colour (the base planner report's palette, in its order).
+PLOT_GROUPS = {"drive": ((DRIVE, PARK_DRIVE), PLANNER_COLORS["Lattice (hybrid A*)"]),
+               "arm move": ((MOVE, PARK_STOW), PLANNER_COLORS["RRT + arcs"]),
+               "insert": ((INSERT,), OTHER_COLORS[0]), "retreat": ((RETREAT,), OTHER_COLORS[1])}
+#: The shortest time the timing plot shows, seconds: its time axis is logarithmic.
+PLOT_FLOOR = 0.05
 
 
 @dataclass(frozen=True)
@@ -74,7 +85,7 @@ class Row:
         reason: Why it failed, was skipped or not planned.
         tries: How many searches it took.
         seconds: How long planning took.
-        note: What planning gave (a drive's length, ...), and "start assumed: ..." after a failed part.
+        note: What planning gave (a drive's length, ...), and "after ... failed (... put on ...)" after a failed part.
         output: What planning printed, when captured.
         offset: The random offset of where its drive ended (dx, dy metres, dyaw radians); zeros unperturbed.
         problem: A failed arm search, for `save_problem`.
@@ -210,7 +221,7 @@ class Walk:
 
     def _assumed_note(self, serial: str) -> str:
         """What a row of `serial` says while its start is assumed; "" otherwise."""
-        return "; ".join(f"start assumed: {self.assumed[serial, sort]} failed" for sort in (ARM, BASE)
+        return "; ".join(f"after {self.assumed[serial, sort]} failed ({PUT_ON[sort]})" for sort in (ARM, BASE)
                          if (serial, sort) in self.assumed)
 
     def _plan(self, blank: Row, part: GuidePart, sort: str, plan: Callable[[], Planned],
@@ -407,8 +418,77 @@ def out_folder(loaded: LoadedProcess, folder: Path) -> Path:
     return folder
 
 
+def plot_times(rows: Sequence[Row], path: Path) -> bool:
+    """Draw how long each planning call took, in the walk's order, and the time per kind of call, as a PNG.
+
+    Returns:
+        bool: False, and nothing drawn, when no row planned anything.
+    """
+    planned = [row for row in rows if row.status in ("solved", "failed")]
+    if not planned:
+        return False
+    group_of = {kind: name for name, (kinds, _color) in PLOT_GROUPS.items() for kind in kinds}
+    colors = {name: color for name, (_kinds, color) in PLOT_GROUPS.items()} | {"other": MUTED}
+    figure = Figure(figsize=(12, 7.5), layout="constrained", facecolor=SURFACE)
+    calls, kinds = figure.subplots(2, 1, height_ratios=(3, 1.3))
+    for axis in (calls, kinds):
+        axis.set_facecolor(SURFACE)
+        axis.set_axisbelow(True)
+        for side in ("top", "right"):
+            axis.spines[side].set_visible(False)
+        for side in ("left", "bottom"):
+            axis.spines[side].set_color(AXIS)
+        axis.tick_params(colors=INK_2, labelsize=8)
+    # * Top: one mark per call, × where it failed.
+    for number, row in enumerate(planned):
+        color, seconds = colors[group_of.get(row.kind, "other")], max(row.seconds, PLOT_FLOOR)
+        if row.status == "solved":
+            calls.plot(number, seconds, "o", ms=5, color=color, markeredgecolor=SURFACE, markeredgewidth=0.8, zorder=3)
+        else:
+            calls.plot(number, seconds, "x", ms=8, mew=2, color=color, zorder=4)
+    calls.set_yscale("log")
+    calls.grid(True, axis="y", color=GRID, linewidth=0.8)
+    calls.set_xlim(-1, len(planned))
+    calls.set_ylabel("planning time [s]", fontsize=9, color=INK_2)
+    firsts = {}
+    for number, row in enumerate(planned):
+        firsts.setdefault(row.action, number)
+    every = max(1, math.ceil(len(firsts) / 60))
+    shown = list(firsts.items())[::every]
+    calls.set_xticks([number for _action, number in shown], [action for action, _number in shown], rotation=90,
+                     fontsize=6)
+    calls.set_xlabel("action, at its first planning call", fontsize=9, color=INK_2)
+    calls.set_title("Planning time per call, in the guide's order", fontsize=11, color=INK, loc="left")
+    handles = [Line2D([], [], marker="o", linestyle="", ms=7, color=color, label=name)
+               for name, color in colors.items() if any(group_of.get(row.kind, "other") == name for row in planned)]
+    handles += [Line2D([], [], marker="o", linestyle="", ms=7, color=MUTED, label="solved"),
+                Line2D([], [], marker="x", linestyle="", ms=7, mew=2, color=MUTED, label="failed")]
+    calls.legend(handles=handles, loc="upper left", ncol=len(handles), frameon=False, fontsize=8, labelcolor=INK_2)
+    # * Bottom: total time per kind, failed calls hatched.
+    names = [name for name in colors if any(group_of.get(row.kind, "other") == name for row in planned)]
+    for y, name in enumerate(names):
+        mine = [row for row in planned if group_of.get(row.kind, "other") == name]
+        solved = sum(row.seconds for row in mine if row.status == "solved") / 60
+        failed = sum(row.seconds for row in mine if row.status == "failed") / 60
+        kinds.barh(y, solved, height=0.6, color=colors[name], zorder=2)
+        kinds.barh(y, failed, left=solved, height=0.6, color=SURFACE, edgecolor=colors[name], hatch="///",
+                   linewidth=0.8, zorder=2)
+        count = sum(row.status == "failed" for row in mine)
+        median = float(np.median([row.seconds for row in mine]))
+        kinds.text(solved + failed, y, f"  {len(mine)} calls, {count} failed, median {median:.1f} s", va="center",
+                   fontsize=8, color=INK_2)
+    kinds.set_yticks(range(len(names)), names, fontsize=8)
+    kinds.invert_yaxis()
+    kinds.grid(True, axis="x", color=GRID, linewidth=0.8)
+    kinds.set_xlabel("planning time [min], failed calls hatched", fontsize=9, color=INK_2)
+    kinds.set_title("Planning time per kind of call", fontsize=11, color=INK, loc="left")
+    kinds.margins(x=0.25)
+    figure.savefig(path, dpi=130, facecolor=SURFACE)
+    return True
+
+
 def write_out(folder: Path, rows: Sequence[Row], settings: dict, log_text: str) -> None:
-    """Write a check's results into `folder`: results.json, log.txt, and each failed arm search under problems/.
+    """Write a check's results into `folder`: results.json, log.txt, times.png, failed arm searches in problems/.
 
     Args:
         folder: Where to write; made if missing. ! Never inside the process folder (`out_folder`).
@@ -430,6 +510,7 @@ def write_out(folder: Path, rows: Sequence[Row], settings: dict, log_text: str) 
     (folder / "results.json").write_text(json.dumps({"settings": settings, "rows": records}, indent=1),
                                          encoding="utf-8")
     (folder / "log.txt").write_text(log_text, encoding="utf-8")
+    plot_times(rows, folder / "times.png")
 
 
 def parser() -> argparse.ArgumentParser:

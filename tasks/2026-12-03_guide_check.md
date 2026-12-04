@@ -1,32 +1,20 @@
 # Guide check: every planning call of the guide, headless (2026-12-03)
 
-Status: **written, never run**. Branch `jg/guide-check`, pushed. Built on a Windows machine without the venv, ROS or
-the core submodule: only `py_compile` passed, so the code commit breaks the tests-before-commit rule on purpose (agreed
-with JG, 3 Dec). The work goes on from a Linux machine with ROS. Steps 1 to 5 below are written; step 6 (the first
-run) and step 7 are open.
+Status: **run and merged** (4 Dec). Written on a machine without ROS; on Linux every test passed first time, no
+fixes needed: `-m base_planner` (refactor unchanged), the fake-planner walk and the real-planner drift test.
 
-## Continue here
+## First run (4 Dec, `261120_tolerance_autosolve`)
 
-Expect first-run errors; nothing below has ever been imported. In this order, so a failure points at one part:
-
-1. `python3 -m pytest -m base_planner`: the refactor (`search.py`). Must pass with no test changed.
-2. `python3 -m pytest -n 0 test/experiments/test_guide_check.py -m ""`: the walk with fake planners.
-3. `python3 -m pytest test/experiments/test_guide_check_plans.py -m ""`: the real planners and the drift test.
-4. `python3 -m husky_assembly_teleop.experiments.guide_check "$P" --actions 2 --verbose`, then the whole schedule
-   with `--out <a scratch folder>`; note the times under "Open".
-5. Step 7 of "Steps": the docs, the default set, `-m ""`, merge.
-
-Where an error is most likely:
-- **The core's signatures.** `Scene`, `Scene.put`, `Scene.remove`, `world_poses`, `link_pose`, `RobotObject`,
-  `Target.joints` and `Pose` were read from a sibling checkout of the core, not the pinned commit.
-- **Guesses in the real-planner tests**: the part labels (taken from `test_guide_pipeline.py`), that each of B20_J's
-  and B20_R's movements solves from its own design start, the drive test's start 1 m behind B20_J's base, and the
-  timeouts (600 s and 300 s).
-- **The fake-planner tests lean on the purged process**: B20_J's shown transfer has target joints, and a robot B20_J
-  does not use has a parked pose and stow joints.
-- **One mirror pool for both arm planners** (`Planners._mirrors`): each call syncs before use. If the walk's bodies
-  and `scene_for`'s do not share geometry, the mirror rebuilds bodies at each switch: slower, still correct.
-- **`_captured`** redirects file descriptor 1; the tests that plan run `main` with `--verbose`, so it is not exercised.
+- First 2 actions: 5 calls solved, 10 s.
+- Whole schedule: 428 parts in 48.5 min; 186 solved, 24 failed, 43 skipped, 178 not planned. Planning time: arm moves
+  40 min (29 of them in the 12 failed ones, 75 to 180 s each), drives 6 min (failed ones stop at about 37 s), inserts
+  and retreats about 1 s each.
+- Failures: 11 drives to an action's start and one park drive (mostly Belle and B20/B34 in the way; a few hit a mocap
+  marker as followed), the transfer and the way home of B42, B49, B52, B54, B56 and B165, and B47_J's insert.
+- B165_J alone (`--actions B165_J`) solves its drive and transfer: robots start parked, so Belle, which holds B35 at
+  that point in the full run, is out of the way. A run of actions from the middle of the schedule is not a fair test
+  while another robot holds a bar.
+- Added after the run: `times.png` with `--out`, and the note after a failed part says where the walk put the robot.
 
 ## Without ROS (not done)
 
@@ -85,7 +73,8 @@ Exit code 0 when nothing failed, 1 on a failed part, 2 on bad input (as `assembl
   the path's last row.
 - **A failed part does not stop the walk.** The world moves on as if the part had worked as the export has it (the
   drive's goal; the movement's authored end joints), and every later row of that robot until its next solved part
-  carries the note "start assumed: <part> failed". Any exception inside a part becomes a failed row with its text.
+  carries the note "after <part> failed (base put on its goal)" or "(arms put on its authored end)". Any exception
+  inside a part becomes a failed row with its text.
 - **Base variance moves where a drive ends**, not where the design has the robot: after each drive or park the base is
   set to the goal plus a random offset within ±M metres and ±DEG degrees, seeded per robot and goal (`BaseOffsets`).
   The arm plans after it then start from a base that is off, as in the lab.
@@ -130,8 +119,9 @@ Each arm call plans in the scene with stand-ins (`with_stand_ins`), on a `Mirror
   `[ 37/412] 00:04:12  B21_H  drive to B21_H's start  ok  3.2 s  lattice, 2.41 m`
 - At the end on stdout: the table (part, kind, planner, status, tries, seconds, note), counts and seconds per kind,
   then every failure again with its reason and the last 20 lines its planner printed.
-- `--out DIR`: `results.json` (one record per part, the settings, the seed), `log.txt`, and each failed arm search
-  saved with `save_problem` for `scripts/replay_arm_plan.py`. Refused inside the process folder. Nothing is written
+- `--out DIR`: `results.json` (one record per part, the settings, the seed), `log.txt`, `times.png` (planning time
+  per call in the walk's order, and per kind of call), and each failed arm search saved with `save_problem` for
+  `scripts/replay_arm_plan.py`. Refused inside the process folder. Nothing is written
   without `--out`; never point it at the Drive.
 
 ## Tests (`test/experiments/test_guide_check.py`, slow)
@@ -163,9 +153,12 @@ Real planners:
 - ? Which imports pull in `rclpy`. The base planner plugin module imports the robot interfaces; the extracted search
   should live in a module that does not (`plugins/base_planner/world.py` or a new file). `crl_husky.base_model` is
   needed for the follower model, so the workspace must be sourced, with nothing running.
-- ? How long the whole schedule takes. Arms only, 18 actions took 4 to 13 minutes. Parking adds up to two stows and two
-  drives per action. Parts are chained through the world, so the first version runs them one after the other.
-- ? Whether robots should start parked or where the design has them at the first action.
+- ? Robots start parked even when `--actions` starts mid-schedule; they should start where the design has them, a
+  robot holding a bar at its hold (B165_J above).
+- ? After a failed drive the base goes on the goal exactly; a solved drive ends on the goal moved for room
+  (`roomier_goal`, a few cm). Putting it where the search aims would make the next arm move's start fairer.
+- ? The end-of-run failure list leaves out each row's note (what blocked it), and saved problems are not named after
+  their part; `results.json` has both.
 
 ## Not in this task
 
