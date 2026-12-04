@@ -52,3 +52,11 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
 - 17:19: tamp 2d0efa6, d7124ff: the BiRRT picks its own loading posture (`motion_planner/carry_search.py`), drive-in
   and insert checked; tests and hand runs next, then the 34-bar rebuild (subagent; status in
   `scratchpad/parity/STATUS.md`).
+- 2026-12-04 10:48: the night's rebuild never ran (it waited on a leftover watcher whose own command line named the
+  benchmark); started in the morning. Sampler study done: `sheet_free` 31, `sheet` 27, uniform 23 of 100 hard runs,
+  no difference significant (p 0.22); the planner keeps uniform.
+- 11:13: 34-bar rebuild, 180 s, seed 1 (tamp 151e1c2): BiRRT 28 carries, roadmap 26; only the BiRRT: B37, B54; neither:
+  B41, B43, B53, B55, B56, B57. Classes picked: 18 vertical, 9 back, 1 horizontal. Wall time 70 min against 35 min.
+  Table in `scratchpad/parity/REPORT.md`. Reviewer: B37 real, no check skipped; to fix: a class given up after 4
+  drive-in asks, the wanted class's fixed time share, a drive-in time-out counted as a refusal, grid poses' drive-in
+  asked mid-search, room to limits not ranked; B165 has a 3.69 deg step. Retries (600 s, 3 seeds) running.
