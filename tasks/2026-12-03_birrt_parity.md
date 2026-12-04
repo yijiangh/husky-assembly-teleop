@@ -73,3 +73,11 @@ Still open with the user: vertical grip slipping along the bar, loading by hand,
   ended by row count), 32.3 min with the opt-in `--processes 3` (one bar at a time). Tests 176 passed. Tables in
   `scratchpad/speed/`. Running: a reviewer on 4b62433 and the speed commits; a time-boxed look at the drive-in, now
   the largest phase (base lattice search, 70% in `world._hit`).
+- 2026-12-04 17:15: tamp HEAD b1d9cbd (40 commits on cb49da0). Reviewer on the speed commits: no unchecked path can
+  be returned as a carry; `--processes` needed fixes. Done since: 0ec3ade drive-in hit test and floor map (exact),
+  5a34607 seeds from the pair and round, 0126b95 the parent's answer counts, d8c7bc0 child deadlines, 63a17e5
+  real-cell test of the copy-free check, 083d68c post-check fallback, 140ccf3 smoothing by rows only, b1d9cbd
+  drive-in first direction 7 s, second 2 s (tamp's own `base_planner/lattice.py`). Tests 192 passed. 34-bar run
+  `fix2`: 28 of 34, 43.3 min (66.6 at the start of the day); B26 fell back from back to horizontal with the new
+  seeds. Speed work stopped here: what is left changes geometry or answers for little. Open: b1d9cbd..5a34607 not
+  reviewed; `--processes` not re-measured after its fixes; B26; the five bars neither planner solves.
