@@ -1,0 +1,197 @@
+"""A robot with its arms out of stow is checked with the turning centre its wiggle measured, if that wiggle holds."""
+
+import math
+import threading
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+from crl_husky.base_model import load_model
+from robot_lab import RobotLab
+
+from husky_assembly_teleop.plugins.base_planner import search as search_module
+from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
+from husky_assembly_teleop.plugins.base_planner.path import steer, timed_path
+from husky_assembly_teleop.plugins.base_planner.planner_plugin import BasePlannerPlugin
+from husky_assembly_teleop.plugins.base_planner.search import narrowed
+from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
+from husky_assembly_teleop.shared.base_wiggle.store import Holding, WiggleRecord
+from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleEstimate, WiggleSettings
+from husky_assembly_teleop.shared.planner.plan import Plan
+from husky_assembly_teleop.shared.planner.planner_search import PlanResult
+from husky_assembly_teleop.ui.style import BUSY, OK
+from scaffolding_assembly_core.geometry import Pose, box_geometry
+from scaffolding_assembly_core.ids import robot_id
+from scaffolding_assembly_core.scene import Body
+from test_base_planner_panel import panel_for
+from test_base_planner_rrt import _snapshot, alice, robots, world  # noqa: F401  (fixtures)
+
+#: Cindy in a carry pose, as her real wiggles of 7 Dec 2026 read: the turning centre and the steering efficiency.
+CENTRE, EFFICIENCY = -0.128, 1.1
+X_ICR = CENTRE * EFFICIENCY
+#: A path: a quarter turn on the spot, then 1.5 m straight on.
+TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.pi / 2))
+                  + steer((0.0, -3.0, math.pi / 2), (0.0, -1.5, math.pi / 2)))
+
+
+def wiggle(serial: str = "a200-0806") -> WiggleRecord:
+    """A done wiggle of Cindy in the carry pose."""
+    found = WiggleEstimate(turning_centre=CENTRE, left=CENTRE, right=CENTRE, r2=0.9, left_offset=0.0,
+                           steering_efficiency=EFFICIENCY, x_icr=X_ICR, turned_left=1.7, turned_right=1.7, steps=20,
+                           problem="")
+    return WiggleRecord(serial, "2026-12-07T15:39:49+0100", 1796654389.0, False, WiggleSettings(), {}, "done", found)
+
+
+HOLDS = Holding(wiggle(), "", math.radians(0.4))
+MOVED = Holding(wiggle(), "the arms moved since the last wiggle (right elbow 12° off)", math.radians(12.0))
+
+
+def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch) -> SimpleNamespace:
+    """Plan a short drive for Cindy with the lattice stubbed to find TURN; `holding` from a fake base_wiggle plugin.
+
+    Returns:
+        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (true_x_icr), and the search.
+    """
+    planner, seen, measured, asked = BasePlannerPlugin(), [], [], []
+    if holding is not None:
+        lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
+            holding=lambda ctx, serial: asked.append(serial) or holding)
+    lattice = planner._algorithms[0]
+    lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN)
+
+    def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None):
+        measured.append((model["xICR"], true_x_icr))
+        return path
+
+    monkeypatch.setattr(search_module, "narrowed", narrowed_recorder)
+    lab.ctx.kinematics = SimpleNamespace(base_pose=lambda _serial: SimpleNamespace(
+        position=np.array([3.0, 1.0, 0.0]), orientation=np.array([0.0, 0.0, 0.0, 1.0])))
+    lab.cindy.base.simulation, lab.ctx.plugins["process"] = None, SimpleNamespace(selection=None)
+    search = planner.make_search(lab.ctx, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), threading.Event())
+    result = search.work()
+    message, _warn = search.accepted(result)
+    plan = Plan(1, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), "ready", result.path)
+    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, asked=asked, message=message,
+                           plan=plan, config=lab.configs[2])
+
+
+def stowed_lab() -> RobotLab:
+    """The lab with Cindy's arms in their stow pose."""
+    config = RobotLab().configs[2]
+    return RobotLab(joints={config.serial: {arm.name: list(arm.stow_joints) for arm in config.arms}})
+
+
+@pytest.mark.safety
+def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followers_own_model(monkeypatch):
+    """The search and the narrow-passage check take the wiggle's xICR as the truth; the follower stays on her model."""
+    found = search_for_cindy(RobotLab(), HOLDS, monkeypatch)
+    assert found.asked == [found.config.serial]
+    assert found.settings.true_x_icr == pytest.approx(X_ICR)
+    assert found.settings.follower_model == found.config.base_model
+    model_x = load_model(found.config.base_model)["xICR"]
+    assert found.measured == [(model_x, pytest.approx(X_ICR))]
+    assert found.planner.wiggle_used(found.plan) is HOLDS
+    assert "true xICR -14.1 cm from the wiggle" in found.message
+    recorded = found.planner._plan_record["setup"]
+    assert recorded["settings"]["true_x_icr"] == pytest.approx(X_ICR)
+    assert recorded["conditions"]["wiggle"] == {
+        "started": "2026-12-07T15:39:49+0100", "folder": None, "turning_centre": CENTRE,
+        "steering_efficiency": EFFICIENCY, "x_icr": pytest.approx(X_ICR), "arms_moved_deg": pytest.approx(0.4)}
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("case", ["no wiggle holds", "stowed with a wiggle", "base_wiggle not loaded"])
+def test_otherwise_the_path_is_checked_around_the_models_xicr_as_before(case, monkeypatch):
+    """Arms out without a wiggle that holds, arms stowed (never asked), or no base_wiggle plugin: the model's."""
+    lab = stowed_lab() if case == "stowed with a wiggle" else RobotLab()
+    holding = {"no wiggle holds": MOVED, "stowed with a wiggle": HOLDS, "base_wiggle not loaded": None}[case]
+    found = search_for_cindy(lab, holding, monkeypatch)
+    assert found.settings.true_x_icr is None and found.measured[0][1] is None
+    assert "from the wiggle" not in found.message
+    assert found.planner._plan_record["setup"]["conditions"]["wiggle"] is None
+    assert found.asked == ([] if case != "no wiggle holds" else [found.config.serial])
+    assert found.planner.wiggle_used(found.plan) is (MOVED if case == "no wiggle holds" else None)
+
+
+@pytest.mark.safety
+def test_narrowed_simulates_the_follower_on_its_model_around_the_wiggles_xicr(world, robots, alice,  # noqa: F811
+                                                                              monkeypatch):
+    """The follower simulation gets the follower's model, the true xICR at the wiggle's and 5 cm either side."""
+    world.sync(_snapshot(robots))
+    model, driven = load_model("cindy_tiles"), []
+    real = search_module.followed
+
+    def followed(poses, x_icr, follower, *speeds):
+        driven.append((round(x_icr, 4), follower["xICR"]))
+        return real(poses, x_icr, follower, *speeds)
+
+    monkeypatch.setattr(search_module, "followed", followed)
+    narrowed(world, alice, TURN, 0.10, {}, model, 0.05, None, X_ICR)
+    assert driven == [(round(X_ICR - 0.05, 4), model["xICR"]), (round(X_ICR, 4), model["xICR"]),
+                      (round(X_ICR + 0.05, 4), model["xICR"])]
+
+
+@pytest.mark.safety
+def test_a_post_clear_at_the_models_xicr_is_reached_at_the_wiggles(world, robots, alice):  # noqa: F811
+    """A post 1 m behind the turn: the path keeps its 10 cm at Cindy's model's xICR, touches it at -14 cm."""
+    post = Body("test/post", box_geometry((0.1, 0.4, 1.0)), Pose((-1.0, -3.0, 0.5)), label="post")
+    world.sync(_snapshot(robots, [post]))
+    model = load_model("cindy_tiles")
+    as_modelled = narrowed(world, alice, TURN, 0.10, {}, model, 0.05)
+    as_wiggled = narrowed(world, alice, TURN, 0.10, {}, model, 0.05, None, X_ICR)
+    assert as_modelled.margin == 0.10 and as_modelled.speed_scale is None and not as_modelled.close
+    assert as_wiggled.margin < 0.05 and as_wiggled.speed_scale.min() < 1.0
+    assert [label for _id, label, _kept in as_wiggled.close] == ["post"]
+
+
+def panel_with(found: Holding | None, holding_now: Holding | None = None) -> tuple:
+    """The panel for Cindy, her arms measured; the ready plan checked with `found`, `holding_now` holding now."""
+    config = RobotLab().configs[2]
+    robot = SimpleNamespace(unmeasured=frozenset(), base_tracked=True)
+    ctx = SimpleNamespace(config=SimpleNamespace(robots=[config]),
+                          scene=SimpleNamespace(snapshot=SimpleNamespace(robots={robot_id(config.serial): robot})))
+    panel = panel_for(None)
+    panel.serial = config.serial
+    plan = Plan(1, BasePlanRequest(config.serial, (4.0, 1.0, 0.0)), "ready", TURN)
+    panel._planner = SimpleNamespace(wiggle_used=lambda asked: found if asked is plan else None,
+                                     wiggle_holding=lambda _ctx, _serial: holding_now)
+    panel._api = SimpleNamespace(plan=plan)
+    return panel, ctx, plan
+
+
+@pytest.mark.safety
+def test_a_plan_checked_with_a_wiggle_that_holds_commits_at_once_under_a_calm_chip(monkeypatch):
+    """No second press for the arms; the chip names the wiggle, its hover the xICR used."""
+    monkeypatch.setattr("husky_assembly_teleop.plugins.base_planner.panel_plugin.from_stow", lambda *_args: 0.7)
+    panel, ctx, plan = panel_with(HOLDS)
+    assert panel.commit_warnings(ctx, plan) == []
+    shown = panel._stow_chip(ctx, "the arm 40° from stow")
+    assert "wiggled -12.8 cm" in shown and OK in shown and "true xICR -14.1 cm" in shown
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("found, hover", [
+    (MOVED, "so Commit asks twice: the arms moved since the last wiggle (right elbow 12° off). Run Base wiggle"),
+    (None, "the base would drive with it out, so Commit asks twice."),
+])
+def test_without_a_wiggle_that_holds_commit_asks_twice_under_an_amber_chip(found, hover, monkeypatch):
+    """A wiggle that does not hold says why and what to do; none asked about (no plugin) says what it always did."""
+    monkeypatch.setattr("husky_assembly_teleop.plugins.base_planner.panel_plugin.from_stow", lambda *_args: 0.7)
+    panel, ctx, plan = panel_with(found)
+    assert panel.commit_warnings(ctx, plan) == ["the arm 40° from stow"]
+    shown = panel._stow_chip(ctx, "the arm 40° from stow")
+    assert "arm not stowed" in shown and BUSY in shown and hover in shown
+
+
+@pytest.mark.safety
+def test_before_a_plan_the_chip_tells_whether_a_wiggle_holds_now(monkeypatch):
+    """No plan for the robot: the chip asks the planner whether a wiggle holds now."""
+    panel, ctx, _plan = panel_with(None, holding_now=HOLDS)
+    panel._api = SimpleNamespace(plan=None)
+    assert "wiggled -12.8 cm" in panel._stow_chip(ctx, "the arm 40° from stow")
+
+
+def test_the_panel_plugin_and_the_planner_name_base_wiggle_in_uses():
+    """Optional: without it loaded both work as before."""
+    assert "base_wiggle" in BasePlannerPlugin.uses and "base_wiggle" in BasePlannerPanel.uses
+    assert "base_wiggle" not in BasePlannerPlugin.requires + BasePlannerPanel.requires

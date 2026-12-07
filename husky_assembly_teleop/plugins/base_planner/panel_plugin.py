@@ -10,6 +10,8 @@ The last three sit in a collapsed Advanced folder, so the panel shows only targe
 - A task of the experiment's standard set (`tasks`) puts its virtual obstacles into the scene, under this panel's
   name; Load sets the target to its start (to drive there) or its target.
 - A plan refused for a start or target in collision shows the hit in the collisions panel until a newer plan.
+- Arms out of stow: an amber chip, and Commit asks twice; a calm chip and one press when the plan was checked with a
+  wiggle that holds (`BasePlannerPlugin.wiggle_used`).
 ! Drive the planner through its public API (set target, plan, cancel, results) from the panel wherever you can,
   so those paths stay ready for other users such as an executor; only debug drawing and internal state reach inside.
 """
@@ -17,6 +19,7 @@ The last three sit in a collapsed Advanced folder, so the panel shows only targe
 from __future__ import annotations
 
 import math
+import time
 from dataclasses import asdict
 from functools import partial
 from html import escape
@@ -30,6 +33,7 @@ from ...drive import drive_folder
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import register
 from ...shared.base_planner_contract import BasePlanRequest
+from ...shared.base_wiggle.store import JOINT_TOLERANCE
 from ...shared.collisions_contract import CollisionsContract
 from ...shared.process_contract import ProcessContract
 from ...shared.planner.planner_panel import PLAN_TAB, PlannerPanel, unknown_robots_chip
@@ -40,8 +44,8 @@ from ...ui.css import group_buttons
 from ...ui.pose_input import PlanarPoseInput, yaw_from_xyzw
 from ...ui.pybullet_window import add_pybullet_window_toggle
 from ...ui.robot_buttons import RobotButtons
-from ...ui.style import (BUSY, FAIL, GAP, NONE, OK, SECTION_CTRL, block, check_chip, chip, chip_line, section,
-                         values)
+from ...ui.style import (BUSY, FAIL, GAP, NONE, OK, SECTION_CTRL, block, check_chip, chip, chip_line, hover,
+                         section, values)
 from ...robot_interface.base import live_report
 from ...world.clearance import ALL_ARMS, BASE_PLAN_DISTANCE, STOP_DISTANCE
 from ...world.kinematics import STOW_TOLERANCE, from_stow
@@ -71,6 +75,8 @@ class BasePlannerPanel(PlannerPanel):
     tab_path = (PLAN_TAB, "Base")
     icon = viser.Icon.CAR
     requires = ("base_planner", "process", "collisions")
+    # * Whether a wiggle holds for the chosen robot, for its chip before a plan.
+    uses = ("base_wiggle",)
     #: Its own ghost kind (`ui.ghost.KIND_COLORS`), in the one target blue.
     target_kind = "base_target"
     #: The chosen robot's arms are watched where last seen when unknown, as robot_control's D-pad; not against itself,
@@ -125,7 +131,8 @@ class BasePlannerPanel(PlannerPanel):
                                               "previews; Clear drops the plan. A sent path keeps driving: Stop all "
                                               "stops it.",
                                     commit_hint="Send the path to the onboard follower; it drives at once if Vel "
-                                                "runs. With an arm out of its stow pose, press it twice too.",
+                                                "runs. With an arm out of its stow pose and no wiggle that holds, "
+                                                "press it twice too.",
                                     clearance_hint=f"Soft stop a sent path once the robot comes within "
                                                    f"{STOP_DISTANCE * 100:g} cm of anything (half the Margin below "
                                                    f"{BASE_PLAN_DISTANCE * 100:g} cm), and within half of what the "
@@ -305,11 +312,13 @@ class BasePlannerPanel(PlannerPanel):
         return "the target changed since planning" if differs(self._target.pose, plan.request.goal) else ""
 
     def commit_warnings(self, ctx: PluginContext, plan: Plan[BasePlanRequest]) -> list[str]:
-        """An arm out of its stow pose: the base would drive with it out; or arms not measured, checked as last seen.
+        """An arm out of its stow pose, the plan not checked with a wiggle that holds; or arms not measured.
 
         Not asked with the base untracked: Commit is refused then.
         """
         out = self._out_of_stow(ctx, plan.request.serial)
+        if out and (wiggle := self._planner.wiggle_used(plan)) is not None and wiggle.holds:
+            out = ""
         unknown = self._unknown_arms(ctx, plan.request.serial)
         arms = f"{unknown} not measured: checked where last seen, else stowed" if unknown else ""
         return [warning for warning in (out, arms) if warning]
@@ -421,8 +430,7 @@ class BasePlannerPanel(PlannerPanel):
                      "mocap tracks the base: plans start from its live pose" if tracked
                      else "plans from where it was last seen; a commit needs the base tracked by mocap")
         if out := self._out_of_stow(ctx, self.serial):
-            chips += chip("arm not stowed", BUSY, f"{out}: the base would drive with it out, so Commit asks twice.\n"
-                                                  "Stow it in Plan › Arm (Load Stow).")
+            chips += self._stow_chip(ctx, out)
         # * The chosen robot's run chip replaces "sent", and stays while the next plan is made.
         plan = self._api.plan
         if plan is None or plan.state != "sent":
@@ -431,6 +439,24 @@ class BasePlannerPanel(PlannerPanel):
             chips += check_chip(run)
         return chip_line(chips + self.clearance_chips()
                          + unknown_robots_chip(ctx.scene.snapshot, [robot_id(self.serial)]))
+
+    def _stow_chip(self, ctx: PluginContext, out: str) -> str:
+        """The arms out of stow: calm when the plan (else the next one) is checked with a wiggle that holds."""
+        plan = self._api.plan
+        if plan is not None and plan.path is not None and plan.request.serial == self.serial:
+            wiggle = self._planner.wiggle_used(plan)
+        else:
+            wiggle = self._planner.wiggle_holding(ctx, self.serial)
+        if wiggle is not None and wiggle.holds:
+            found, age = wiggle.wiggle.estimate, (time.time() - wiggle.wiggle.time) / 3600
+            return chip(f"wiggled {found.turning_centre * 100:+.1f} cm", OK,
+                        f"{out}; wiggled {age:.1f} h ago, arms within {math.degrees(JOINT_TOLERANCE):g}°: checked with "
+                        f"true xICR {found.x_icr * 100:+.1f} cm; the follower keeps its model")
+        if wiggle is None:
+            return chip("arm not stowed", BUSY, f"{out}: the base would drive with it out, so Commit asks twice.\n"
+                                                "Stow it in Plan › Arm (Load Stow).")
+        return chip("arm not stowed", BUSY, hover(f"{out}, so Commit asks twice: {wiggle.problem}. Run Base wiggle, or "
+                                                  f"stow it (Plan › Arm, Load Stow)."))
 
     def _details_html(self) -> str:
         """Numbers of the target and the plan, and the last message, in a fixed number of rows."""

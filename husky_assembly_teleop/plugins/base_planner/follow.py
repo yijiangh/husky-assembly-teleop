@@ -30,9 +30,14 @@ def thinned(trace: np.ndarray, position_step: float, yaw_step: float) -> np.ndar
     return np.array(kept)
 
 
-def xicr_range(x_model: float, spread: float) -> tuple[float, float]:
-    """The lowest and highest xICR a path is checked for: `spread` metres either side of the follower model's."""
-    return x_model - spread, x_model + spread
+def xicr_range(centre: float, spread: float) -> tuple[float, float]:
+    """The lowest and highest xICR a path is checked for: `spread` metres either side of the true `centre`."""
+    return centre - spread, centre + spread
+
+
+def true_xicr(x_model: float, measured: float | None) -> float:
+    """The robot's true xICR a path is checked around: `measured` (a wiggle's), else the follower model's `x_model`."""
+    return x_model if measured is None else measured
 
 
 def model_groups(poses, model: dict, linear_speed: float, angular_speed: float,

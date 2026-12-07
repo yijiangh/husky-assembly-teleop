@@ -36,7 +36,7 @@ from scipy.sparse.csgraph import dijkstra
 from ....config import robot_name, short_serial
 from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....world.collision_hit import CollisionHit
-from ..follow import XICR_SPREAD, followed, thinned, xicr_range
+from ..follow import XICR_SPREAD, followed, thinned, true_xicr, xicr_range
 from ..path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer,
                     timed_path)
 from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
@@ -172,7 +172,7 @@ class Settings:
     """The lattice search's settings for one search.
 
     Attributes:
-        x_icr_spread: How far the robot's true xICR may be from the follower model's, either way, metres.
+        x_icr_spread: How far the robot's true xICR may be from `true_x_icr`, either way, metres.
         follower_model: The robot model the onboard follower runs with (`model:=`), as in crl_husky config/base_models;
             "" for the planned robot's own, which the planner plugin fills in (FOLLOWER_MODEL without a robot).
         lead: Straight drive onto the target, metres, from where the robot has room; 0 for none.
@@ -180,6 +180,8 @@ class Settings:
         margin: Keep at least this far from everything else, metres.
         curves: Whether the path may drive curves; else it turns on the spot only.
         narrow_margin: Where nothing keeps `margin`, keep at least this far, metres; at most `margin`.
+        true_x_icr: The robot's true xICR, metres, as a wiggle measured it; None for the follower model's. The
+            planner plugin fills it in for arms out of stow. The search still plans the follower model's centre.
     """
 
     x_icr_spread: float = XICR_SPREAD
@@ -189,6 +191,7 @@ class Settings:
     margin: float = COLLISION_MARGIN
     curves: bool = True
     narrow_margin: float = NARROW_MARGIN
+    true_x_icr: float | None = None
 
 
 class Lattice(Algorithm):
@@ -307,13 +310,14 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     except (FileNotFoundError, ValueError) as error:
         return failed(f"follower model: {error}")
     x_model = model["xICR"]
-    # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading.
-    ahead = -x_model
-    low_icr, high_icr = xicr_range(x_model, settings.x_icr_spread)
+    # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading. Check around
+    # * the true one, the model's unless a wiggle measured it.
+    ahead, x_true = -x_model, true_xicr(x_model, settings.true_x_icr)
+    low_icr, high_icr = xicr_range(x_true, settings.x_icr_spread)
     icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
-    # The search checks the ends of the range only; the path as followed is checked at the ends and the model's.
+    # The search checks the ends of the range only; the path as followed is checked at the ends and the true one.
     ends = (low_icr, high_icr) if high_icr > low_icr else (low_icr,)
-    simulated = sorted({low_icr, x_model, high_icr})
+    simulated = sorted({low_icr, x_true, high_icr})
     # How far the true turning centre may be from the follower's: a turn may leave the base this far off the path per
     # unit of chord turned.
     swing = max(abs(x_model - low_icr), abs(x_model - high_icr))
@@ -399,7 +403,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     def draw_traces() -> None:
         """Draw the traces of the last path checked as followed, each xICR in its own layer."""
         for icr, trace in traces:
-            layer = FOLLOWED_LOW if icr < x_model - 1e-9 else FOLLOWED_HIGH if icr > x_model + 1e-9 else FOLLOWED
+            layer = FOLLOWED_LOW if icr < x_true - 1e-9 else FOLLOWED_HIGH if icr > x_true + 1e-9 else FOLLOWED
             debug.path(layer[0], trace, layer[1])
 
     def tried(text: str) -> None:
@@ -425,7 +429,9 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     def found(poses, direct: bool = False) -> PlanResult[BasePath]:
         draw_traces()
         lap(f"found: {len(poses)} waypoints, followed clear with xICR {', '.join(f'{icr:+.3f}' for icr in simulated)}"
-            f" m, follower model {settings.follower_model} (xICR {x_model:+.3f} m); {len(done)} poses checked in all")
+            f" m, follower model {settings.follower_model} (xICR {x_model:+.3f} m"
+            f"{'' if settings.true_x_icr is None else f', true {x_true:+.3f} m from a wiggle'}); "
+            f"{len(done)} poses checked in all")
         return PlanResult(timed_path(poses), seconds=time.time() - started, direct=direct)
 
     def room_along(back) -> tuple[float | None, str]:

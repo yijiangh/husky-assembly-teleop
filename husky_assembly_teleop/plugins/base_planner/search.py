@@ -24,7 +24,7 @@ from ...shared.planner.planner_search import PlanResult, unmeasured
 from ...world.stand_ins import with_stand_ins
 from .algorithms import Algorithm, Debug
 from .algorithms.base import FOLLOWER_MODEL
-from .follow import followed, thinned, xicr_range
+from .follow import followed, thinned, true_xicr, xicr_range
 from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
 from .world import CLEARANCE_STEP, PlanningWorld
 
@@ -79,7 +79,7 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
         start: (x, y, yaw) where it is.
         goal: (x, y, yaw) where it should end up.
         algorithm: The algorithm to search with.
-        settings: Its settings, `follower_model` filled in.
+        settings: Its settings, `follower_model` filled in, and `true_x_icr` if a wiggle measured it.
         abort: Set from another thread to end the search early.
         debug: Where the search records its inner workings.
 
@@ -100,7 +100,8 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
         result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
     if result.path is not None:
         model = load_model(settings.follower_model or FOLLOWER_MODEL)
-        slowed_path = narrowed(world, own, result.path, settings.margin, close, model, settings.x_icr_spread, abort)
+        slowed_path = narrowed(world, own, result.path, settings.margin, close, model, settings.x_icr_spread, abort,
+                               settings.true_x_icr)
         result = (replace(result, path=slowed_path) if slowed_path is not None
                   else PlanResult(None, "cancelled", result.seconds))
     if result.path is None and stand_ins.warnings:
@@ -178,12 +179,13 @@ def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[t
 
 
 def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
-             spread: float, abort: threading.Event | None = None) -> BasePath | None:
+             spread: float, abort: threading.Event | None = None, true_x_icr: float | None = None) -> BasePath | None:
     """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
 
-    Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower
-    drives it at the model's xICR and both ends of the range `spread` (`follow.followed`), each traced pose counting for
-    the nearest waypoint: where the robot really drifts, it slows down too. Worker thread, world synced.
+    Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower,
+    assuming its model, drives it with the true xICR and both ends of the range `spread` (`follow.followed`), each
+    traced pose counting for the nearest waypoint: where the robot really drifts, it slows down too. Worker thread,
+    world synced.
     ! Every object closer than `margin` anywhere measured is in `close`: each keeps its own, smaller clearance on the
       drive, the rest the usual one (`BasePlannerPlugin.close_parts`).
 
@@ -194,8 +196,9 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
         margin: The request's margin, metres.
         kept: Ids of the objects the start or target is already closer to, with the margins kept from them.
         model: The follower model the path was planned with (`crl_husky.base_model.load_model`).
-        spread: How far the true xICR may be from the model's, either way, metres.
+        spread: How far the true xICR may be from `true_x_icr`, either way, metres.
         abort: Ends the measuring early, returning None; None: never.
+        true_x_icr: The robot's true xICR (a wiggle's), metres; None for the model's.
 
     Returns:
         BasePath | None: The path slowed, with its margin and close list; None if aborted.
@@ -217,8 +220,8 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
             at_points[i:i + 2] = np.minimum(at_points[i:i + 2], least)
             # * Every object this leg passes closer than `margin`, not only the nearest at its closest pose.
             note(poses)
-    x_model = model["xICR"]
-    for icr in sorted({*xicr_range(x_model, spread), x_model}):
+    x_true = true_xicr(model["xICR"], true_x_icr)
+    for icr in sorted({*xicr_range(x_true, spread), x_true}):
         trace, _ = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
         poses = thinned(trace, NARROW_STEP, NARROW_STEP)
         for pose, index in zip(poses, trace_indices(points, poses)):

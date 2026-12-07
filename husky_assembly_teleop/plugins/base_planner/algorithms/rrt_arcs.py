@@ -19,7 +19,7 @@ from crl_husky.base_model import load_model
 
 from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....shared.planner.rrt_connect import connect
-from ..follow import XICR_SPREAD, xicr_range
+from ..follow import XICR_SPREAD, true_xicr, xicr_range
 from ..path import (ARC_STEP, BasePath, densify, driven, move_margins, round_corners, steer, steer_cost, steer_points,
                     timed_path)
 from ..world import COLLISION_MARGIN, PlanningWorld
@@ -49,12 +49,14 @@ class Settings:
     """The RRT's settings for one search.
 
     Attributes:
-        x_icr_spread: How far the robot's true xICR may be from the follower model's, either way, metres.
+        x_icr_spread: How far the robot's true xICR may be from `true_x_icr`, either way, metres.
         follower_model: The robot model the onboard follower runs with (`model:=`), as in crl_husky config/base_models;
             "" for the planned robot's own, which the planner plugin fills in (FOLLOWER_MODEL without a robot).
         lead: Straight drive off the start and onto the target, metres; 0 for none.
         arcs: Whether corners become arcs.
         margin: Keep at least this far from everything else, metres.
+        true_x_icr: The robot's true xICR, metres, as a wiggle measured it; None for the follower model's. The
+            planner plugin fills it in for arms out of stow.
     """
 
     x_icr_spread: float = XICR_SPREAD
@@ -62,6 +64,7 @@ class Settings:
     lead: float = LEAD
     arcs: bool = True
     margin: float = COLLISION_MARGIN
+    true_x_icr: float | None = None
 
 
 class RrtArcs(Algorithm):
@@ -133,7 +136,7 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
         x_model = load_model(settings.follower_model or FOLLOWER_MODEL)["xICR"]
     except (FileNotFoundError, ValueError) as error:
         return PlanResult(None, f"follower model: {error}", time.time() - started)
-    low_icr, high_icr = xicr_range(x_model, settings.x_icr_spread)
+    low_icr, high_icr = xicr_range(true_xicr(x_model, settings.true_x_icr), settings.x_icr_spread)
     icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
     # The worst case, for the search: the farthest the turning centre may be from base_footprint.
     farthest = max(abs(low_icr), abs(high_icr))

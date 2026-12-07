@@ -5,6 +5,8 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
+- A robot with its arms out of stow is checked with the turning centre its newest wiggle measured, if that holds
+  (`BaseWiggleContract`); the follower still assumes its own model. Without base_wiggle loaded, its model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's
@@ -32,6 +34,7 @@ from ...plugin_api.trace import Trace
 from ...robot_interface.base import BaseInterface
 from ...robot_interface.soft_stop import MotionRefused
 from ...shared.base_planner_contract import BasePlanRequest
+from ...shared.base_wiggle.store import Holding
 from ...shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ...shared.planner.plan import Plan
 from ...shared.planner.planner_search import Search, WAIT_MARGIN, unmeasured, with_guesses
@@ -55,6 +58,7 @@ from .search import (ARRIVAL_SLACK, GOAL_GIVE, GOAL_SHIFT, GOAL_STEP, GOAL_TURN,
 from .world import PlanningWorld
 
 if TYPE_CHECKING:
+    from ...shared.base_wiggle_contract import BaseWiggleContract
     from ...shared.process_contract import ProcessContract
 
 #: The plan goes stale once the base moves this far from its planned start.
@@ -124,6 +128,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     kind = BASE_DRIVE
     # * For the selected process step, recorded with each attempt and needed for a process task to count.
     requires = ("process",)
+    # * A robot's turning centre with its arms out of stow, if wiggled.
+    uses = ("base_wiggle",)
 
     def __init__(self):
         """No plan and nothing sent yet."""
@@ -141,6 +147,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._plan_record: dict | None = None
         # The ready plan's path and the joints it was planned with, for `stale_reason`; `forget` drops them.
         self._start_joints: tuple[BasePath, dict[str, float]] | None = None
+        # The ready plan's path and the wiggle asked about for it (`wiggle_used`); `forget` drops them.
+        self._wiggle: tuple[BasePath, Holding | None] | None = None
         # Where attempts are recorded; None if the Drive folder is missing.
         self._recordings = None
 
@@ -172,6 +180,11 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         # * Without a follower model chosen, plan with the one the robot's follower assumes.
         settings = replace(settings, follower_model=settings.follower_model or config.base_model)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
+        # * Arms out of stow: checked around the turning centre the newest wiggle measured, if it holds. The follower
+        # * is still simulated with its own model, which is what it drives with.
+        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
+        if wiggle is not None and wiggle.holds:
+            settings = replace(settings, true_x_icr=wiggle.wiggle.estimate.x_icr)
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -182,7 +195,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         setup = {"experiment": folder_name(request.experiment, DEFAULT_EXPERIMENT), "task": task, "robot": serial,
                  "environment": environment, "started": started_at(),
                  "conditions": {"task_origin": list(TASK_ORIGIN), "process_step": self._process_index(ctx),
-                                "arm_from_stow": math.degrees(away),
+                                "arm_from_stow": math.degrees(away), "wiggle": _wiggle_record(wiggle),
                                 "speed_caps": {"linear": MAX_LINEAR_SPEED, "angular": MAX_ANGULAR_SPEED}},
                  "algorithm": algorithm.label, "settings": asdict(settings), "start": list(start),
                  "goal": list(goal), "guessed": guessed}
@@ -235,11 +248,14 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         def accepted(result: PlanResult) -> tuple[str, bool]:
             self._plan_record = {"folder": folder, "setup": setup, "seconds": result.seconds}
             self._start_joints = (result.path, dict(snapshot.robots[robot_id(serial)].joints))
+            self._wiggle = (result.path, wiggle)
             path, how = result.path, algorithm.label + (" (straight)" if result.direct else "")
             stand_ins = f" ({unmeasured(others)})" if others else ""
             shift = f"; {moved[0]}" if moved else ""
+            wiggled = (f"; true xICR {settings.true_x_icr * 100:+.1f} cm from the wiggle"
+                       if wiggle is not None and wiggle.holds else "")
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
-                    f"{stand_ins}{shift}{close_note(path, settings.margin)}"), \
+                    f"{stand_ins}{shift}{wiggled}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,
@@ -264,10 +280,29 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._debug = None
         self._plan_record = None
         self._start_joints = None
+        self._wiggle = None
 
     def commit_refused(self, plan: Plan[BasePlanRequest], message: str) -> None:
         """A commit refused before `execute` ran (e.g. another plugin holds the lease): its run chip says refused."""
         self._refused(self._ctx, plan.request.serial, message)
+
+    def wiggle_used(self, plan: Plan[BasePlanRequest]) -> Holding | None:
+        """The wiggle asked about when `plan` was made: it was checked with its turning centre if it held.
+
+        None if none was asked about: the arms were stowed, or base_wiggle is not loaded.
+        """
+        return self._wiggle[1] if self._wiggle is not None and self._wiggle[0] is plan.path else None
+
+    def wiggle_holding(self, ctx: PluginContext, serial: str) -> Holding | None:
+        """Whether `serial`'s newest wiggle holds now, for its arms as they are; None without the base_wiggle plugin.
+
+        ! `ctx`'s plugin must name base_wiggle in its `uses`.
+        """
+        try:
+            wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        except KeyError:
+            return None
+        return wiggles.holding(ctx, serial)
 
     def run_check(self, ctx: PluginContext, serial: str) -> Check | None:
         """The run chip of `serial`'s last commit: how it ended, else how the follower does; None before a commit."""
@@ -480,6 +515,16 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     def _environment(self, ctx: PluginContext, serial: str) -> str:
         """Whether `serial`'s base is simulated ("sim": its simulator announces itself) or real ("real")."""
         return "sim" if ctx.world.robots[serial].base.simulation is not None else "real"
+
+
+def _wiggle_record(wiggle: Holding | None) -> dict | None:
+    """What a plan records of the wiggle it was checked with: its time, folder and estimate; None if none held."""
+    if wiggle is None or not wiggle.holds:
+        return None
+    measured, found = wiggle.wiggle, wiggle.wiggle.estimate
+    return {"started": measured.started, "folder": None if measured.folder is None else measured.folder.name,
+            "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
+            "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved)}
 
 
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:
