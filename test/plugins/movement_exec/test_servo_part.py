@@ -908,6 +908,7 @@ def test_a_plan_made_before_a_servo_pass_is_refused_at_exec():
     result = execute(lab, stale)
     assert result.status == REFUSED and result.reason == "the arms moved since this plan was made: replan"
     assert lab.published() == 1
+    settle(lab)
     fresh = execute(lab, request, False)  # * the motion runs on Exec; Cancel at the bar's prompt
     assert fresh.status == CANCELLED and fresh.done == (3,)
 

@@ -1,8 +1,9 @@
 """
 Send one motion to a robot's arms and watch it until it arrives, stops short, times out or is cancelled.
 
-`motion_command` times a planned path (`retime`) and splits it per arm by joint name; `send_motion` sends it, both arms
-of a two-arm robot together, then waits until the time is up and every arm is at its end.
+`motion_command` times a path (`retime`) and splits it per arm by joint name; `planned_command` does the same with a
+plan's own timing, stretched; `send_motion` sends it, both arms of a two-arm robot together, then waits until the time
+is up and every arm is at its end.
 
 - Every ending but arriving holds every arm of the robot (`HuskyRobotInterface.hold`: both arms of a two-arm robot
   braked together by its arm relay): a timeout, a stop short of the end, something else moving (`watch`), the caller's
@@ -19,7 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
@@ -30,7 +31,7 @@ from ...robot_interface.arm import JOINT_STATE_MAX_AGE
 from ...robot_interface.refusal import newest_reason
 from ...robot_interface.soft_stop import MotionRefused
 from ..assembly_planning.joints import arm_joint_names
-from .retime import retime
+from .retime import SAME_ROW, TARGET_ACCELERATION, Retimed, retime
 from .retime import constant_speed as even_speed
 
 if TYPE_CHECKING:
@@ -79,6 +80,7 @@ class MotionCommand:
         minimum: The shortest duration the arms' limits allow.
         requested: The duration asked for.
         travel: The furthest any joint travels along the path, radians.
+        acceleration: The acceleration limit the timing kept, rad/s^2 (`Retimed.acceleration`).
     """
 
     serial: str
@@ -87,12 +89,13 @@ class MotionCommand:
     minimum: float
     requested: float
     travel: float
+    acceleration: float = TARGET_ACCELERATION
 
     def as_record(self) -> dict:
         """The command as JSON values: what is sent, sample by sample."""
         return {"serial": self.serial, "arms": [motion.arm for motion in self.arms], "duration": self.duration,
                 "minimum": self.minimum, "requested": self.requested, "travel": self.travel,
-                "samples": len(self.arms[0].positions),
+                "acceleration": self.acceleration, "samples": len(self.arms[0].positions),
                 "positions": {motion.arm: motion.positions.tolist() for motion in self.arms},
                 "velocities": {motion.arm: motion.velocities.tolist() for motion in self.arms}}
 
@@ -167,8 +170,8 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
         joint_names: The path's columns.
         rows: The path (N x len(joint_names)), radians; the first row is where the arms are.
         traj_time: Seconds asked for; the arms' limits may need longer (`retime`).
-        constant_speed: Run the whole path at one speed over `traj_time` (`retime.constant_speed`), not on the
-            cosine profile: a retreat's screw-out keeps the screws' rate.
+        constant_speed: Run the whole path at one speed over `traj_time` (`retime.constant_speed`), not as fast as
+            the limits allow: a retreat's screw-out keeps the screws' rate.
 
     Returns:
         MotionCommand: The command.
@@ -177,8 +180,65 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
         ValueError: If a joint belongs to none of the arms, an arm is only partly in the path, or the path can't be
             timed (`RetimeError`).
     """
-    names = list(joint_names)
     rows = np.asarray(rows, dtype=float)
+    moving, columns = _arm_columns(serial, arm_names, joint_names, rows)
+    ordered = rows[:, columns]
+    timed = even_speed(ordered, traj_time) if constant_speed else retime(ordered, traj_time)
+    return _command(serial, moving, timed, traj_time, ordered)
+
+
+def planned_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[str], timing: Retimed,
+                    traj_time: float, here: Sequence[float]) -> MotionCommand:
+    """A plan's own timing as a command: stretched to `traj_time` (`Retimed.lasting`), split per arm by joint name.
+
+    Where the arms are not at the plan's start, a move there goes first, timed alone at full speed at the timing's
+    sample spacing; the two, resting where they meet, are stretched together to `traj_time`. The whole command is thus
+    a full-speed timing stretched, which every check of the timing covers. ! The caller bounds how far `here` may be
+    from the start (`STALE_ARM`).
+
+    Args:
+        serial: The robot.
+        arm_names: Its configured arms, in its arm order.
+        joint_names: The timing's columns.
+        timing: The plan's timing (`RouteResult.timing`), in `joint_names` order; taken at full speed.
+        traj_time: Seconds asked for, the move to the start included; never faster than the arms' limits allow.
+        here: Where the arms are now, radians, in `joint_names` order.
+
+    Returns:
+        MotionCommand: The command.
+
+    Raises:
+        ValueError: As `motion_command`, or if the move to the start can't be timed (`RetimeError`).
+    """
+    moving, columns = _arm_columns(serial, arm_names, joint_names, timing.positions)
+    fastest = timing.lasting(0.0)
+    here = np.asarray(here, dtype=float)
+    start = fastest.positions[0]
+    if np.max(np.abs(here - start)) > SAME_ROW:
+        lead = retime(np.vstack([here, start]), spacing=fastest.duration / (len(fastest.positions) - 1))
+        seconds = lead.duration + fastest.duration
+        fastest = replace(fastest, positions=np.vstack([lead.positions, fastest.positions[1:]]),
+                          velocities=np.vstack([lead.velocities, fastest.velocities[1:]]), duration=seconds,
+                          minimum=seconds, acceleration=min(lead.acceleration, fastest.acceleration))
+    else:
+        # * Row 0 is where the arms are, so the trajectory starts without a jump.
+        positions = fastest.positions.copy()
+        positions[0] = here
+        fastest = replace(fastest, positions=positions)
+    timed = fastest.lasting(traj_time)
+    timed = replace(timed, positions=timed.positions[:, columns], velocities=timed.velocities[:, columns])
+    return _command(serial, moving, timed, traj_time, timed.positions)
+
+
+def _arm_columns(serial: str, arm_names: Sequence[str], joint_names: Sequence[str],
+                 rows: np.ndarray) -> tuple[list[str], list[int]]:
+    """The arms a path moves, in the robot's arm order, and its columns in their joint order.
+
+    Raises:
+        ValueError: If the names repeat or don't match the rows, a joint belongs to none of the arms, or an arm is
+            only partly in the path.
+    """
+    names = list(joint_names)
     if len(set(names)) != len(names) or rows.ndim != 2 or rows.shape[1] != len(names):
         raise ValueError(f"the path's {rows.shape} values do not match its {len(names)} distinct joint names")
     moving, columns = [], []
@@ -193,12 +253,15 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
     stray = sorted(set(names) - {name for arm in moving for name in arm_joint_names(arm)})
     if stray or not moving:
         raise ValueError(f"the path's joints {stray or names} belong to no arm of {serial} ({', '.join(arm_names)})")
-    ordered = rows[:, columns]
-    timed = even_speed(ordered, traj_time) if constant_speed else retime(ordered, traj_time)
-    travel = float(np.max(np.sum(np.abs(np.diff(ordered, axis=0)), axis=0)))
+    return moving, columns
+
+
+def _command(serial: str, moving: Sequence[str], timed: Retimed, traj_time: float, rows: np.ndarray) -> MotionCommand:
+    """A timing in arm order, split per arm, with the largest joint travel of `rows`."""
+    travel = float(np.max(np.sum(np.abs(np.diff(rows, axis=0)), axis=0)))
     arms = tuple(ArmMotion(arm, timed.positions[:, 6 * k:6 * k + 6], timed.velocities[:, 6 * k:6 * k + 6])
                  for k, arm in enumerate(moving))
-    return MotionCommand(serial, arms, timed.duration, timed.minimum, float(traj_time), travel)
+    return MotionCommand(serial, arms, timed.duration, timed.minimum, float(traj_time), travel, timed.acceleration)
 
 
 async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: MotionCommand, *,

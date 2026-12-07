@@ -139,7 +139,10 @@ class PlannerPanel(HuskyPlugin):
         return frozenset()
 
     def commit_margin(self, ctx: PluginContext) -> float:
-        """The margin a commit's clearance keeps, metres (`PlannerContract.stop_distance`), for the watch."""
+        """The margin a commit's clearance keeps, metres (`PlannerContract.stop_distance`), for the watch.
+
+        The parts the plan keeps closer are watched at their own (`PlannerContract.pair_stops`).
+        """
         return self._api.stop_distance(self._chosen_plan())
 
     def clearance_chips(self) -> str:
@@ -375,12 +378,14 @@ class PlannerPanel(HuskyPlugin):
         if self._playing and plan is not None and plan.path is not None:
             self._t = min(self._t + elapsed, plan.path.duration)
             self._playing = self._t < plan.path.duration
+            self._used.keep()  # * the ghosts stay while the preview plays
         moved = self.target_change(ctx, plan) if plan is not None and plan.state == "ready" else ""
         if moved and moved != self._target_moved:
             self._say(moved)
         self._target_moved = moved
         self._confirm.draw(now)
-        self.clearance.watch(ctx, self.serial, self.commit_margin(ctx), **self.watch_options)
+        self.clearance.watch(ctx, self.serial, self.commit_margin(ctx), self._api.pair_stops(self._chosen_plan()),
+                             **self.watch_options)
 
     # --- --- --- --- --- DRAW HELPERS --- --- --- --- ---
 

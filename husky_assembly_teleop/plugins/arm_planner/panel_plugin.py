@@ -121,8 +121,8 @@ class ArmPlannerPanel(PlannerPanel):
                                                    f"{ARM_STOP_DISTANCE * 100:g} cm of anything, itself included; a "
                                                    f"start that close is refused. Plans keep "
                                                    f"{ARM_PLAN_MARGINS.describe()}, or as much as the start and target "
-                                                   f"have; under 1 cm the clearance is half that (an amber chip says "
-                                                   f"so). "
+                                                   f"have; a pair kept under 1 cm stops at half that, everything else "
+                                                   f"still at {ARM_STOP_DISTANCE * 100:g} cm (an amber chip says so). "
                                                    f"Untick to move out of a tight spot.",
                                     before_commit=lambda gui: self._add_slowdown(ctx, gui))
             # ! Keep changing content BELOW the buttons, so nothing moves under the cursor.

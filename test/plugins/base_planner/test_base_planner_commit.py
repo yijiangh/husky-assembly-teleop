@@ -140,11 +140,11 @@ class CommitCtx:
 
     @contextmanager
     def clearance(self, serials, margin=STOP_DISTANCE, unknown_arms=(), unknown_robots=(), refuse_first=False,
-                  check_self=True):
+                  check_self=True, pair_margins=None):
         """Never trip, checked clear at once; keep it, and the arms it lets be unknown."""
         self.unknown_arms = unknown_arms
         self.clearances.append(Clearance(tuple(serials), margin, refuse_first=refuse_first, check_self=check_self,
-                                         checked=True))
+                                         pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
 
@@ -415,10 +415,10 @@ class FakeClock:
 
     @contextmanager
     def clearance(self, serials, margin=STOP_DISTANCE, unknown_arms=(), unknown_robots=(), refuse_first=False,
-                  check_self=True):
+                  check_self=True, pair_margins=None):
         """Keep the clearance asked for, checked clear at once; a test trips it: its problem set, the run cancelled."""
         self.clearances.append(Clearance(tuple(serials), margin, refuse_first=refuse_first, check_self=check_self,
-                                         checked=True))
+                                         pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
     async def wait_until(self, predicate, timeout_s=None, description=""):
@@ -526,8 +526,9 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
     A new commit to this robot only ends the old run: its own path replaces the old one on the follower. The run
     chip is red for a trip (its own clearance, or a soft stop for another reason), grey for Cancel and Stop all.
     """
-    # * Planned keeping only 2 cm (its start or target that close to something): the clearance is half of that.
-    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=COLLISION_MARGIN)
+    # * Planned keeping only 2 cm from a bar (its start or target that close): its clearance is half of that.
+    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=COLLISION_MARGIN,
+                   close=(("bars/B25", "B25", COLLISION_MARGIN),))
     follower = FollowerState(controller="pure_pursuit", state="following", reason="", path_id=7, timed=False,
                              piece=0, piece_count=1, turning=False, progress=0.0, reference=np.zeros(3),
                              lookahead=np.full(2, np.nan), cross_track_error=0.0, along_track_error=np.nan,
@@ -569,10 +570,11 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
 
     asyncio.run(scenario())
     assert stops == ([] if how == "replaced" else [how])
-    # * Planned closer than BASE_PLAN_DISTANCE, the clearance is half the plan's margin, so following the path a
-    #   little off does not trip it; not against itself, the arms stand still.
-    assert [(clearance.serials, clearance.margin, clearance.check_self) for clearance in ctx.clearances] == \
-        [((SERIAL,), COLLISION_MARGIN / 2, False)]
+    # * Planned closer than BASE_PLAN_DISTANCE to the bar, its clearance is half of that, so following the path a
+    #   little off does not trip it; everything else keeps STOP_DISTANCE. Not against itself: the arms stand still.
+    assert [(clearance.serials, clearance.margin, clearance.check_self, clearance.pair_margins)
+            for clearance in ctx.clearances] == \
+        [((SERIAL,), STOP_DISTANCE, False, {frozenset({"bars/B25"}): COLLISION_MARGIN / 2})]
     if how == "clearance":
         assert ctx.logs[-1].endswith(f"soft stopped: robot {SERIAL} came within 10 cm of wall")
     if chip is None:  # * replaced: the newer commit's run takes the chip's place

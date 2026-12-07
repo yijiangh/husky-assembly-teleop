@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+import time
 
 import numpy as np
 import pybullet as p
@@ -11,13 +12,15 @@ import pytest
 from planning_fixtures import CINDY, design_scene, movement, purged_process, robot_config
 from repo_paths import DATA
 from husky_assembly_teleop.config import robot_config_from_serial
-from husky_assembly_teleop.robot_interface.arm import joint_path_move
-from husky_assembly_teleop.world.clearance import FLOOR_PLAN_DISTANCE
+from husky_assembly_teleop.shared.execution.retime import retime
+from husky_assembly_teleop.world.clearance import (ARM_MOVE, ARM_STOP_DISTANCE, FLOOR_PLAN_DISTANCE, ClearanceChecker,
+                                                   unmatched_pairs)
 from husky_assembly_teleop.world.lab import floor_body, is_floor, platform_links
 from husky_assembly_teleop.shared.planner.rrt_connect import Corners
 from husky_assembly_teleop.plugins.arm_planner import planner as planner_module
 from husky_assembly_teleop.plugins.arm_planner.problem import Problem, load_problem, save_problem
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION, tool_arms
+from husky_assembly_teleop.world.base_collision import arm_prefix
 from husky_assembly_teleop.plugins.arm_planner.planner import (ArmPath, _extend, joint_limits, path_hit, plan_arm,
                                                                plan_arms)
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
@@ -174,6 +177,56 @@ def test_a_path_keeps_1_cm_or_as_much_as_a_closer_target_has(world, config, gap)
     assert result.path.slowed(2.0).margin == margin
 
 
+@pytest.mark.slow
+@pytest.mark.slow
+@pytest.mark.parametrize("serial", ["0804", "0805", "0806"])
+def test_each_tool_is_on_the_arm_the_self_check_puts_it_on(world, serial):
+    """`tool_arms` (the planner's contact-only pairs) and `self_hit` (`arm_prefix` of each flange) agree, every robot.
+
+    ! A tool marked on another arm than the self-check's would get a stop of 0 for a pair the self-check holds to 5 mm.
+    """
+    config = robot_config_from_serial(serial, DATA)
+    joints = {name: value for arm in config.arms for name, value in zip(arm_joint_names(arm.name), arm.stow_joints)}
+    robot = RobotObject(robot_id(serial), config.model, Pose(), joints)
+    scene = Scene(bodies={}, world_poses={}, robots={robot.id: robot})
+    mirror = world.sync(scene, serial)
+    assert set(config.model.tools) <= set(config.model.tool_touches)
+    assert tool_arms(mirror) == {tool.id: link_id(robot_id(serial), arm_prefix(flange))
+                                 for flange, tool in config.model.tools.items()}
+
+
+@pytest.mark.parametrize("gap", [0.002, 0.0])
+def test_a_planned_clamp_names_the_pair_the_clearance_world_finds_and_lets_it_through(world, config, gap):
+    """A box 2 mm from the target, or touching: the target trips the usual 5 mm, but not the plan's own pair stops.
+
+    Every pair names parts the clearance's scene has; the planner knows which arm each tool is on.
+    """
+    start, goal = start_and_goal(config)
+    near = box_near(world, config, goal, gap)
+    mirror, scene = synced(world, snapshot(config, start, (near,)))
+    assert tool_arms(mirror) == {config.model.tools[f"{ARM}_tool0"].id: f"{robot_id(ALICE)}/{ARM}_"}
+    result = plan_arm(mirror, scene, ARM, goal, threading.Event())
+    assert result.path is not None, result.reason
+    margins = result.path.margins
+    stops = ARM_MOVE.pair_stops(margins.unclamped, margins.close_parts())
+    at_goal = snapshot(config, goal, (near,))
+    assert stops and unmatched_pairs(at_goal, stops) == []
+    checker = ClearanceChecker()
+    try:
+        def found(pair_margins: dict) -> list:
+            assert checker.check(at_goal, [("move", robot_id(ALICE), ARM_STOP_DISTANCE, frozenset(), frozenset(), True,
+                                            pair_margins)])
+            while (answer := checker.finished()) is None:
+                time.sleep(0.01)
+            return answer
+
+        (_key, why, hit), = found({})
+        assert why == "came within 0.5 cm of the box" and frozenset(hit.contacts[0].pair) in stops
+        assert found(stops) == []
+    finally:
+        checker.close()
+
+
 def test_only_the_pair_already_close_keeps_less(world, config):
     """A box 5 mm from the target keeps that little; another, 7 mm from the arm halfway, still keeps 1 cm."""
     start, goal = start_and_goal(config)
@@ -205,13 +258,14 @@ def test_the_fine_check_finds_a_pass_between_two_of_the_search_checks():
     assert planner_module.fine_hit([(0.0,) * 6, (0.05,) + (0.0,) * 5], check) is None
 
 
-def test_the_preview_follows_the_cosine_profile_sent():
+def test_the_preview_follows_the_profile_sent():
     """The preview speeds up and slows down as the arm will: slow at the ends, halfway at half time; it clamps."""
     goal = np.array([1.0, 0.5, 0, 0, 0, 0])
     path = ArmPath.along(NAMES, np.array([[0.0] * 6, goal]))
-    np.testing.assert_allclose(path.points, joint_path_move([[0.0] * 6, goal])[0])
+    np.testing.assert_allclose(path.points, retime([[0.0] * 6, goal]).positions)
+    assert path.timing is not None and path.timing.duration == path.duration and path.rests == 0
     np.testing.assert_allclose(path.sample(path.duration / 2), goal / 2, atol=1e-9)
-    assert path.sample(path.duration / 4)[0] < 0.2
+    assert path.sample(path.duration / 4)[0] < 0.25
     np.testing.assert_allclose(path.sample(1e9), goal)
 
 
@@ -219,7 +273,7 @@ def test_the_preview_follows_the_cosine_profile_sent():
 def test_slowing_a_path_stretches_its_times_and_divides_its_speeds():
     """The same samples, 2.5 times as long at 1/2.5 the speed; slowing again is relative to the fastest timing."""
     corners = np.array([[0.0] * 6, [1.0, 0.5, 0, 0, 0, 0], [1.5, -0.5, 0.3, 0, 0, 0]])
-    fast = ArmPath.along(NAMES, corners, [1])
+    fast = ArmPath.along(NAMES, corners)
     slow = fast.slowed(2.5)
     np.testing.assert_allclose(slow.points, fast.points)
     assert slow.duration == pytest.approx(2.5 * fast.duration) and slow.fastest == pytest.approx(fast.duration)

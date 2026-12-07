@@ -4,10 +4,10 @@ The SERVO part: the arms brought onto the authored targets pass by pass, the rob
 It runs after a transfer, a support robot's approach or a ground bar's insert, for two arms or one. Each pass: the
 checks of every part again (process and action unchanged, others still, the robot live), a plan on the motion planner
 (`request_servo_step`), the operator's Confirm on the first pass (plain) and on any later one travelling over
-CONFIRM_TRAVEL (a warning), the move, a settle, a reading. With "Servo by bar" the loop steers on the mocap bar once a
-usable fit comes (`bar_reading`), else on tool0: a first reading without a usable fit asks the operator first (lab
-2026-10-29: Motive streamed no bar, and the loop chased tool0 for eight passes unasked). Done = converged, already on
-target, or nothing left to plan; every other end leaves the step pending.
+CONFIRM_TRAVEL (a warning), the move, a settle, a reading; the first reading follows a settle too. With "Servo by
+bar" the loop steers on the mocap bar once a usable fit comes (`bar_reading`), else on tool0: a first reading without a
+usable fit asks the operator first (lab 2026-10-29: Motive streamed no bar, and the loop chased tool0 for eight passes
+unasked). Done = converged, already on target, or nothing left to plan; every other end leaves the step pending.
 
 The console gets the old monitor's lines: the pass banner with what it aims at, the plan, each reading's tool0, tracking
 and load lines, and one `### SERVOING ...` line saying how it ended; the panel line and the Exec plots chip say which
@@ -162,6 +162,10 @@ class ServoLoop:
         if plan.layout is not None and plan.holder is not None:
             self.phase_is("reading 0: waiting for the bar's markers")
         await self._wait_for_markers()
+        # * As after each pass: the motion before it counts as arrived within 0.5°, while the arms still close the last
+        #   fraction of a degree; a reading then would plan a correction that is gone by the time it is sent.
+        self.phase_is(f"reading 0: settling {SETTLE:.0f} s")
+        await self.ctx.sleep(SETTLE)
         robot = self._live()
         if robot is None:
             run.ended(REFUSED, "refused", f"{job.who} {NOT_LIVE}")

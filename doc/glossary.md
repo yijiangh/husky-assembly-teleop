@@ -51,7 +51,7 @@ robotics or UI words are not listed. Paths are relative to `husky_assembly_teleo
   (`WorldMoved`). Not the panels' Live/Paused button, not a frozen dataclass. `world/freeze.py`.
 - **clearance / trip / watch / path clearance**: a clearance soft stops a robot a task drives once it comes within
   its margin of anything, always below what its plans keep (arms plan 1 cm, 5 cm from the floor, stop at 5 mm; bases plan 10 cm, stop at
-  5 cm; a plan keeping less stops at half of it, `stop_for`); a trip is one firing; a watch is checked the same way
+  5 cm; a part a plan keeps closer stops at half of that, on its own, `pair_stops`); a trip is one firing; a watch is checked the same way
   but only reports. The Clearance box turns it on or off. The base planner's path clearance is instead a recorded
   distance. [plugins.md, Clearance](lab/plugins.md#clearance), `world/clearance.py`.
 - **hold**: the arm command "stop and stay" (no lease needed); a robot's hold (`HuskyRobotInterface.hold`) has the

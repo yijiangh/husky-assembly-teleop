@@ -19,7 +19,7 @@ Once per PC, on Ubuntu 22.04 with ROS 2 Humble. All commands run in the workspac
 `venv/` and `install/`.
 
 **1. Clone** this repo with its submodules into `src/`, and next to it
-[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/ros2` at 1956556 or later (ETH
+[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/ros2` at baa426c or later (ETH
 GitLab: ask the lab for access). crl-husky provides the robot configs, the onboard launch files with the safety sync,
 and `crl_husky_msgs`. The Cartesian controllers are needed only to simulate the arms; the robots carry their own.
 
@@ -68,7 +68,8 @@ python3 -m pip install --no-deps -e src/husky-assembly-teleop/external/scaffoldi
 
 # The monitor's dependencies (versions as in requirements.txt); matplotlib is for husky_assembly_tamp
 python3 -m pip install "viser==1.1.1" "yourdfpy==0.0.60" "trimesh==4.12.2" "async-timeout>=4.0" "compas_robots>=0.6" \
-    "scipy>=1.8" "pybullet>=3.2" "compas>=2.0" "matplotlib==3.10.3" "pandas>=2.0" "shapely>=2.1"
+    "scipy>=1.8" "pybullet>=3.2" "compas>=2.0" "matplotlib==3.10.3" "pandas>=2.0" "shapely>=2.1" \
+    "toppra==0.6.11"
 # Optional: the planners' and the servo's exact IK; without it they use PyBullet's IK
 python3 -m pip install "ssik>=4.1,<5" "numpy>=1.26,<2"
 # Optional: the observer's recordings in the Rerun viewer (pinned: its state timelines change between releases)
