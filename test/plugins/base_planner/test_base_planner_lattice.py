@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 from crl_husky.base_model import load_model
 
+from husky_assembly_teleop.plugins.base_planner import search as search_module
 from husky_assembly_teleop.plugins.base_planner.algorithms import Debug, lattice
 from husky_assembly_teleop.plugins.base_planner.algorithms.base import FOLLOWER_MODEL
 from crl_husky.pure_pursuit import PurePursuit, PurePursuitParams
@@ -20,7 +21,8 @@ from husky_assembly_teleop.plugins.base_planner.path import (MAX_ANGULAR_SPEED, 
                                                              timed_path)
 from husky_assembly_teleop.plugins.base_planner.tasks import PASSAGE_ANGLE, WHEELS, Task, along, passage, to_lab
 from husky_assembly_teleop.plugins.base_planner.planner_plugin import (GOAL_SHIFT, GOAL_TURN, BasePlannerPlugin,
-                                                                       kept_margin, narrowed, roomier_goal)
+                                                                       kept_margin, narrowed, roomier_goal,
+                                                                       search_base)
 from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.world.clearance import STOP_DISTANCE
@@ -521,6 +523,41 @@ def test_a_tight_target_moves_a_little_to_more_room(world, robots, alice):  # no
     assert math.dist(moved[:2], goal[:2]) <= GOAL_SHIFT + 1e-9 and abs(moved[2] - goal[2]) <= GOAL_TURN + 1e-9
     assert world.nearest(alice, moved, 0.10)[0] > world.nearest(alice, goal, 0.10)[0] + 0.005
     assert roomier_goal(world, alice, (-1.0, 0.0, 0.0), 0.10) == ((-1.0, 0.0, 0.0), "")
+
+
+@pytest.mark.slow
+def test_a_target_moves_for_room_only_when_no_path_reaches_it_as_asked(world, robots, alice,  # noqa: F811
+                                                                       monkeypatch):
+    """The search plans to the target as asked; one with little room is tried moved only after that found no path."""
+    goal, serial = (0.0, -2.0, 0.0), robots[0].serial
+    post = _box_at_gap(world, robots, alice, "post", goal, 0.03, (0.0, 1.0))
+    snapshot = _snapshot(robots, [post])
+    asked = []
+
+    class Refusing:
+        def plan(self, world, own, start, goal, abort, settings, debug):
+            asked.append(tuple(goal))
+            return lattice.PlanResult(None, f"refused {len(asked)}", 0.1)
+
+    found = search_base(world, snapshot, serial, (0.0, -3.0, 0.0), goal, Refusing(), Settings(margin=0.10),
+                        threading.Event(), Debug())
+    # * As asked first, then moved; both refused: the goal and the reason of the one asked for stay.
+    assert asked[0] == goal and len(asked) == 2 and asked[1] != goal
+    assert (found.goal, found.moved, found.result.reason) == (goal, "", "refused 1")
+
+    class Finding:
+        def plan(self, world, own, start, goal, abort, settings, debug):
+            asked.append(tuple(goal))
+            return lattice.PlanResult("a path", "found", 0.1)
+
+    # * The path is not measured here: the fake's is no path.
+    monkeypatch.setattr(search_module, "planned_model", lambda settings: None)
+    monkeypatch.setattr(search_module, "narrowed", lambda world, own, path, *rest: (path, ""))
+    asked.clear()
+    reached = search_base(world, snapshot, serial, (0.0, -3.0, 0.0), goal, Finding(), Settings(margin=0.10),
+                          threading.Event(), Debug())
+    assert asked == [goal]
+    assert reached.result.path is not None and (reached.goal, reached.moved) == (goal, "")
 
 
 def test_a_search_back_from_the_target_costs_moves_as_driven():
