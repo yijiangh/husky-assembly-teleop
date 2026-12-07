@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from ament_index_python.packages import get_package_share_directory
+from crl_husky.base_model import load_model
 
 from ..follow import XICR_SPREAD
 from ....world.clearance import BASE_PLAN_DISTANCE, STOP_DISTANCE
@@ -157,6 +158,24 @@ def add_follower_settings(gui: viser.GuiApi) -> tuple:
             gui.add_dropdown("Follower model", options=[ROBOTS_MODEL] + follower_models(), initial_value=ROBOTS_MODEL,
                              hint="Follower model the path is checked with. robot's = its base_model in model.yaml; "
                                   "the others come from crl_husky config/base_models."))
+
+
+def planned_model(settings) -> dict:
+    """The follower's robot model a search plans with: `follower_model` loaded, the wiggle's values in it if set.
+
+    Args:
+        settings: An algorithm's settings: `follower_model`, and `follower_wiggle` if it has one.
+
+    Returns:
+        dict: As crl_husky `load_model`; with `follower_wiggle`, its xICR and steering efficiency replaced.
+
+    Raises:
+        FileNotFoundError: If there is no such model.
+        ValueError: If its file is not one.
+    """
+    model = load_model(settings.follower_model or FOLLOWER_MODEL)
+    wiggle = getattr(settings, "follower_wiggle", None)
+    return model if wiggle is None else {**model, "xICR": float(wiggle[0]), "steering_efficiency": float(wiggle[1])}
 
 
 def follower_model(widget_value: str) -> str:

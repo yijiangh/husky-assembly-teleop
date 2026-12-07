@@ -5,8 +5,10 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
-- A robot with its arms out of stow is checked with the turning centre its newest wiggle measured, if that holds
-  (`BaseWiggleContract`); the follower still assumes its own model. Without base_wiggle loaded, its model's.
+- A robot with its arms out of stow uses its newest wiggle, if that holds (`BaseWiggleContract`): a follower that
+  takes a model with a path drives with the wiggle's xICR and steering efficiency (planned so, sent with the path);
+  else it keeps its own model and the path is checked around the wiggle's turning centre. Without base_wiggle
+  loaded, the model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's
@@ -18,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
+import time
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable
 
@@ -48,6 +51,7 @@ from ...world.kinematics import STOW_TOLERANCE, from_stow
 from scaffolding_assembly_core.ids import robot_id
 from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, slowed
 from .algorithms import ALGORITHMS, Algorithm, Debug
+from .algorithms.base import planned_model
 from ...shared.recordings.runs import load_description, save_recording, write_description
 from .recording import RECORDING_FOLDER, attempt_folder, save_plan
 from .tasks import BY_NAME, TASK_ORIGIN
@@ -75,6 +79,9 @@ SETTLE = 2.0
 
 #: The experiment name for an empty one.
 DEFAULT_EXPERIMENT = "default"
+#: How a plan made with a wiggle drives, for its plan line, run chip and record (`wiggle_mode`).
+WIGGLE_MODEL = "the follower drives with the wiggle's model"
+OWN_MODEL = "the follower keeps its own model (it takes none with a path)"
 #: An attempt counts for its task when it starts this close to the task's start and aims at the task's target.
 TASK_POSITION = 0.10           # m
 TASK_YAW = math.radians(10.0)  # rad
@@ -93,9 +100,13 @@ def send_to_onboard_follower(base: BaseInterface, path: BasePath) -> int:
         int: The path's id, as in the follower's reports.
 
     Raises:
-        ValueError: If the path holds a value that is not finite; nothing is sent.
+        ValueError: If the path holds a value that is not finite, or it was planned with a robot model for the follower
+            (`BasePath.follower_model`) and the follower takes none now; nothing is sent.
     """
-    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, path.speed_scale)
+    if path.follower_model is not None and not base.takes_model:
+        raise ValueError("planned for a follower that takes the wiggle's model, but it takes none now: plan again")
+    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, path.speed_scale,
+                          model=path.follower_model)
 
 
 @dataclass(eq=False)
@@ -180,11 +191,18 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         # * Without a follower model chosen, plan with the one the robot's follower assumes.
         settings = replace(settings, follower_model=settings.follower_model or config.base_model)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
-        # * Arms out of stow: checked around the turning centre the newest wiggle measured, if it holds. The follower
-        # * is still simulated with its own model, which is what it drives with.
+        # * Arms out of stow, the newest wiggle holding: a follower that takes a model with a path drives with the
+        # * wiggle's xICR and steering efficiency, and is simulated so; else it keeps its own model, and the path is
+        # * checked around the wiggle's turning centre.
         wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
+        follower_model = None
         if wiggle is not None and wiggle.holds:
-            settings = replace(settings, true_x_icr=wiggle.wiggle.estimate.x_icr)
+            estimate = wiggle.wiggle.estimate
+            if getattr(ctx.world.robots[serial].base, "takes_model", False):
+                settings = replace(settings, follower_wiggle=(estimate.x_icr, estimate.steering_efficiency))
+                follower_model = _sent_model(settings, wiggle.wiggle.time)
+            else:
+                settings = replace(settings, true_x_icr=estimate.x_icr)
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -195,7 +213,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         setup = {"experiment": folder_name(request.experiment, DEFAULT_EXPERIMENT), "task": task, "robot": serial,
                  "environment": environment, "started": started_at(),
                  "conditions": {"task_origin": list(TASK_ORIGIN), "process_step": self._process_index(ctx),
-                                "arm_from_stow": math.degrees(away), "wiggle": _wiggle_record(wiggle),
+                                "arm_from_stow": math.degrees(away),
+                                "wiggle": _wiggle_record(wiggle, follower_model),
                                 "speed_caps": {"linear": MAX_LINEAR_SPEED, "angular": MAX_ANGULAR_SPEED}},
                  "algorithm": algorithm.label, "settings": asdict(settings), "start": list(start),
                  "goal": list(goal), "guessed": guessed}
@@ -224,6 +243,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 world = self._world
                 found = search_base(world, snapshot, serial, start, goal, algorithm, settings, abort, debug)
                 result = found.result
+                if result.path is not None and follower_model is not None:
+                    result = replace(result, path=replace(result.path, follower_model=follower_model))
                 others[:] = setup["stand_ins"] = list(found.stand_ins)
                 moved[:] = [found.moved] if found.moved else []
                 setup["goal_planned"] = list(found.goal)
@@ -252,8 +273,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             path, how = result.path, algorithm.label + (" (straight)" if result.direct else "")
             stand_ins = f" ({unmeasured(others)})" if others else ""
             shift = f"; {moved[0]}" if moved else ""
-            wiggled = (f"; true xICR {settings.true_x_icr * 100:+.1f} cm from the wiggle"
-                       if wiggle is not None and wiggle.holds else "")
+            wiggled = (f"; xICR {wiggle.wiggle.estimate.x_icr * 100:+.1f} cm from the wiggle, "
+                       f"{wiggle_mode(path)}" if wiggle is not None and wiggle.holds else "")
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
                     f"{stand_ins}{shift}{wiggled}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
@@ -360,7 +381,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                                                sent_at, rec)
                 scaled_as = getattr(robot.base, "scaled_as", "")
                 line = (f"base path {sent_id} sent to {serial}: {path.length:.2f} m, {len(path.points)} waypoints"
-                        + (f", slowed {scaled_as}" if scaled_as else ""))
+                        + (f", slowed {scaled_as}" if scaled_as else "")
+                        + (f", model {path.follower_model['name']}" if path.follower_model is not None else ""))
                 # * An old follower drives the whole path at the slowest scale: it takes that long.
                 whole = path.speed_scale is not None and scaled_as.startswith("whole path")
                 (ctx.log_warn if whole else ctx.log_info)(line)
@@ -517,14 +539,38 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         return "sim" if ctx.world.robots[serial].base.simulation is not None else "real"
 
 
-def _wiggle_record(wiggle: Holding | None) -> dict | None:
-    """What a plan records of the wiggle it was checked with: its time, folder and estimate; None if none held."""
+def wiggle_mode(path: BasePath) -> str:
+    """How a path planned with a wiggle drives: WIGGLE_MODEL if it goes out with the wiggle's model, else OWN_MODEL."""
+    return WIGGLE_MODEL if path.follower_model is not None else OWN_MODEL
+
+
+def _sent_model(settings, wiggled: float) -> dict | None:
+    """The robot model a wiggled path goes out with (`BaseInterface.send_path`); None if it cannot be loaded.
+
+    The search then fails on the same model and says why.
+    """
+    try:
+        model = planned_model(settings)
+    except (FileNotFoundError, ValueError):
+        return None
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(wiggled)) if math.isfinite(wiggled) else "of unknown time"
+    return {"name": f"{settings.follower_model}, wiggle {when}", "x_icr": model["xICR"],
+            "speed_efficiency": model["speed_efficiency"], "steering_efficiency": model["steering_efficiency"],
+            "cmd_delay_sec": model["cmd_delay_sec"]}
+
+
+def _wiggle_record(wiggle: Holding | None, follower_model: dict | None) -> dict | None:
+    """What a plan records of the wiggle it was checked with: its time, folder, estimate, and how the follower drives.
+
+    None if none held.
+    """
     if wiggle is None or not wiggle.holds:
         return None
     measured, found = wiggle.wiggle, wiggle.wiggle.estimate
     return {"started": measured.started, "folder": None if measured.folder is None else measured.folder.name,
             "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
-            "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved)}
+            "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved),
+            "mode": OWN_MODEL if follower_model is None else WIGGLE_MODEL, "model_sent": follower_model}
 
 
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:

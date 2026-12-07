@@ -28,7 +28,6 @@ import time
 from dataclasses import dataclass, replace
 
 import numpy as np
-from crl_husky.base_model import load_model
 from scipy.signal import fftconvolve
 from scipy.sparse import coo_matrix
 from scipy.sparse.csgraph import dijkstra
@@ -40,8 +39,8 @@ from ..follow import XICR_SPREAD, followed, thinned, true_xicr, xicr_range
 from ..path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer,
                     timed_path)
 from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
-from .base import (FOLLOWER_MODEL, LEAD, POSITION_STEP, XICR_STEP, Algorithm, Debug, add_follower_settings,
-                   follower_model, yaw_step)
+from .base import (LEAD, POSITION_STEP, XICR_STEP, Algorithm, Debug, add_follower_settings, follower_model,
+                   planned_model, yaw_step)
 
 #: Search grid: the first pose to reach a cell and heading bin keeps it. Cell size, metres (also of the cost map's fine
 #: maps), and heading bin, radians.
@@ -181,7 +180,10 @@ class Settings:
         curves: Whether the path may drive curves; else it turns on the spot only.
         narrow_margin: Where nothing keeps `margin`, keep at least this far, metres; at most `margin`.
         true_x_icr: The robot's true xICR, metres, as a wiggle measured it; None for the follower model's. The
-            planner plugin fills it in for arms out of stow. The search still plans the follower model's centre.
+            planner plugin fills it in for arms out of stow when the follower takes no model. The search still plans
+            the follower model's centre.
+        follower_wiggle: (xICR m, steering efficiency) a wiggle measured, put into the follower model: the follower
+            drives with them (the path goes out with that model); None for the model as it is.
     """
 
     x_icr_spread: float = XICR_SPREAD
@@ -192,6 +194,7 @@ class Settings:
     curves: bool = True
     narrow_margin: float = NARROW_MARGIN
     true_x_icr: float | None = None
+    follower_wiggle: tuple[float, float] | None = None
 
 
 class Lattice(Algorithm):
@@ -306,7 +309,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         return PlanResult(None, "cancelled" if abort.is_set() else reason, time.time() - started, hit=hit)
 
     try:
-        model = load_model(settings.follower_model or FOLLOWER_MODEL)
+        model = planned_model(settings)
     except (FileNotFoundError, ValueError) as error:
         return failed(f"follower model: {error}")
     x_model = model["xICR"]
@@ -429,7 +432,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     def found(poses, direct: bool = False) -> PlanResult[BasePath]:
         draw_traces()
         lap(f"found: {len(poses)} waypoints, followed clear with xICR {', '.join(f'{icr:+.3f}' for icr in simulated)}"
-            f" m, follower model {settings.follower_model} (xICR {x_model:+.3f} m"
+            f" m, follower model {settings.follower_model}{'' if settings.follower_wiggle is None else ' as wiggled'}"
+            f" (xICR {x_model:+.3f} m"
             f"{'' if settings.true_x_icr is None else f', true {x_true:+.3f} m from a wiggle'}); "
             f"{len(done)} poses checked in all")
         return PlanResult(timed_path(poses), seconds=time.time() - started, direct=direct)

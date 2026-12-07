@@ -1,7 +1,10 @@
-"""A robot with its arms out of stow is checked with the turning centre its wiggle measured, if that wiggle holds."""
+"""Arms out of stow, a wiggle that holds: the path is checked with it, or the follower drives with its model."""
 
 import math
 import threading
+import time
+from dataclasses import replace
+from html import unescape
 from types import SimpleNamespace
 
 import numpy as np
@@ -12,7 +15,7 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.plugins.base_planner import search as search_module
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
 from husky_assembly_teleop.plugins.base_planner.path import steer, timed_path
-from husky_assembly_teleop.plugins.base_planner.planner_plugin import BasePlannerPlugin
+from husky_assembly_teleop.plugins.base_planner.planner_plugin import OWN_MODEL, WIGGLE_MODEL, BasePlannerPlugin
 from husky_assembly_teleop.plugins.base_planner.search import narrowed
 from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
 from husky_assembly_teleop.shared.base_wiggle.store import Holding, WiggleRecord
@@ -50,9 +53,10 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch) -> Sim
     """Plan a short drive for Cindy with the lattice stubbed to find TURN; `holding` from a fake base_wiggle plugin.
 
     Returns:
-        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (true_x_icr), and the search.
+        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; and the
+            model), and the search.
     """
-    planner, seen, measured, asked = BasePlannerPlugin(), [], [], []
+    planner, seen, measured, models, asked = BasePlannerPlugin(), [], [], [], []
     if holding is not None:
         lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
             holding=lambda ctx, serial: asked.append(serial) or holding)
@@ -61,6 +65,7 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch) -> Sim
 
     def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None):
         measured.append((model["xICR"], true_x_icr))
+        models.append(model)
         return path
 
     monkeypatch.setattr(search_module, "narrowed", narrowed_recorder)
@@ -71,8 +76,8 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch) -> Sim
     result = search.work()
     message, _warn = search.accepted(result)
     plan = Plan(1, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), "ready", result.path)
-    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, asked=asked, message=message,
-                           plan=plan, config=lab.configs[2])
+    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, models=models, asked=asked,
+                           message=message, plan=plan, config=lab.configs[2])
 
 
 def stowed_lab() -> RobotLab:
@@ -90,13 +95,37 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     assert found.settings.follower_model == found.config.base_model
     model_x = load_model(found.config.base_model)["xICR"]
     assert found.measured == [(model_x, pytest.approx(X_ICR))]
-    assert found.planner.wiggle_used(found.plan) is HOLDS
-    assert "true xICR -14.1 cm from the wiggle" in found.message
+    assert found.planner.wiggle_used(found.plan) is HOLDS and found.plan.path.follower_model is None
+    assert f"xICR -14.1 cm from the wiggle, {OWN_MODEL}" in found.message
     recorded = found.planner._plan_record["setup"]
     assert recorded["settings"]["true_x_icr"] == pytest.approx(X_ICR)
+    assert recorded["settings"]["follower_wiggle"] is None
     assert recorded["conditions"]["wiggle"] == {
         "started": "2026-12-07T15:39:49+0100", "folder": None, "turning_centre": CENTRE,
-        "steering_efficiency": EFFICIENCY, "x_icr": pytest.approx(X_ICR), "arms_moved_deg": pytest.approx(0.4)}
+        "steering_efficiency": EFFICIENCY, "x_icr": pytest.approx(X_ICR), "arms_moved_deg": pytest.approx(0.4),
+        "mode": OWN_MODEL, "model_sent": None}
+
+
+@pytest.mark.safety
+def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monkeypatch):
+    """Cindy's own model with the wiggle's xICR and steering efficiency: planned, simulated as the follower's, sent."""
+    lab = RobotLab()
+    lab.cindy.base.takes_model = True
+    found = search_for_cindy(lab, HOLDS, monkeypatch)
+    own = load_model(found.config.base_model)
+    assert found.settings.follower_wiggle == (pytest.approx(X_ICR), EFFICIENCY) and found.settings.true_x_icr is None
+    assert found.measured == [(pytest.approx(X_ICR), None)]
+    planned = found.models[0]
+    assert planned["steering_efficiency"] == EFFICIENCY
+    assert (planned["speed_efficiency"], planned["cmd_delay_sec"]) == (own["speed_efficiency"], own["cmd_delay_sec"])
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(HOLDS.wiggle.time))
+    sent = {"name": f"{found.config.base_model}, wiggle {when}", "x_icr": pytest.approx(X_ICR),
+            "speed_efficiency": own["speed_efficiency"], "steering_efficiency": EFFICIENCY,
+            "cmd_delay_sec": own["cmd_delay_sec"]}
+    assert found.plan.path.follower_model == sent
+    assert f"xICR -14.1 cm from the wiggle, {WIGGLE_MODEL}" in found.message
+    recorded = found.planner._plan_record["setup"]["conditions"]["wiggle"]
+    assert recorded["mode"] == WIGGLE_MODEL and recorded["model_sent"] == sent
 
 
 @pytest.mark.safety
@@ -107,6 +136,7 @@ def test_otherwise_the_path_is_checked_around_the_models_xicr_as_before(case, mo
     holding = {"no wiggle holds": MOVED, "stowed with a wiggle": HOLDS, "base_wiggle not loaded": None}[case]
     found = search_for_cindy(lab, holding, monkeypatch)
     assert found.settings.true_x_icr is None and found.measured[0][1] is None
+    assert found.settings.follower_wiggle is None and found.plan.path.follower_model is None
     assert "from the wiggle" not in found.message
     assert found.planner._plan_record["setup"]["conditions"]["wiggle"] is None
     assert found.asked == ([] if case != "no wiggle holds" else [found.config.serial])
@@ -149,7 +179,8 @@ def panel_with(found: Holding | None, holding_now: Holding | None = None) -> tup
     config = RobotLab().configs[2]
     robot = SimpleNamespace(unmeasured=frozenset(), base_tracked=True)
     ctx = SimpleNamespace(config=SimpleNamespace(robots=[config]),
-                          scene=SimpleNamespace(snapshot=SimpleNamespace(robots={robot_id(config.serial): robot})))
+                          scene=SimpleNamespace(snapshot=SimpleNamespace(robots={robot_id(config.serial): robot})),
+                          world=SimpleNamespace(robots={config.serial: SimpleNamespace(base=SimpleNamespace())}))
     panel = panel_for(None)
     panel.serial = config.serial
     plan = Plan(1, BasePlanRequest(config.serial, (4.0, 1.0, 0.0)), "ready", TURN)
@@ -166,7 +197,10 @@ def test_a_plan_checked_with_a_wiggle_that_holds_commits_at_once_under_a_calm_ch
     panel, ctx, plan = panel_with(HOLDS)
     assert panel.commit_warnings(ctx, plan) == []
     shown = panel._stow_chip(ctx, "the arm 40° from stow")
-    assert "wiggled -12.8 cm" in shown and OK in shown and "true xICR -14.1 cm" in shown
+    assert "wiggled -12.8 cm" in shown and OK in shown and f"its xICR -14.1 cm; {OWN_MODEL}" in shown
+    panel._api = SimpleNamespace(plan=replace(plan, path=replace(TURN, follower_model={"name": "cindy"})))
+    panel._planner.wiggle_used = lambda _plan: HOLDS
+    assert "the follower drives with the wiggle" in unescape(panel._stow_chip(ctx, "the arm 40° from stow"))
 
 
 @pytest.mark.safety
@@ -188,7 +222,10 @@ def test_before_a_plan_the_chip_tells_whether_a_wiggle_holds_now(monkeypatch):
     """No plan for the robot: the chip asks the planner whether a wiggle holds now."""
     panel, ctx, _plan = panel_with(None, holding_now=HOLDS)
     panel._api = SimpleNamespace(plan=None)
-    assert "wiggled -12.8 cm" in panel._stow_chip(ctx, "the arm 40° from stow")
+    shown = panel._stow_chip(ctx, "the arm 40° from stow")
+    assert "wiggled -12.8 cm" in shown and OWN_MODEL in shown
+    ctx.world.robots[panel.serial].base.takes_model = True
+    assert "the follower drives with the wiggle" in unescape(panel._stow_chip(ctx, "the arm 40° from stow"))
 
 
 def test_the_panel_plugin_and_the_planner_name_base_wiggle_in_uses():

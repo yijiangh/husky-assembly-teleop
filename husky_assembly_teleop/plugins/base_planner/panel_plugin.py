@@ -11,7 +11,8 @@ The last three sit in a collapsed Advanced folder, so the panel shows only targe
   name; Load sets the target to its start (to drive there) or its target.
 - A plan refused for a start or target in collision shows the hit in the collisions panel until a newer plan.
 - Arms out of stow: an amber chip, and Commit asks twice; a calm chip and one press when the plan was checked with a
-  wiggle that holds (`BasePlannerPlugin.wiggle_used`).
+  wiggle that holds (`BasePlannerPlugin.wiggle_used`); its hover says whether the follower drives with the wiggle's
+  model.
 ! Drive the planner through its public API (set target, plan, cancel, results) from the panel wherever you can,
   so those paths stay ready for other users such as an executor; only debug drawing and internal state reach inside.
 """
@@ -55,7 +56,8 @@ from scaffolding_assembly_core.ids import robot_id
 from .algorithms import ALGORITHMS, Algorithm
 from .algorithms.base import add_margin_setting
 from .debug_view import DebugView
-from .planner_plugin import DEFAULT_EXPERIMENT, BasePlannerPlugin, Run, differs, floor_pose
+from .planner_plugin import (DEFAULT_EXPERIMENT, OWN_MODEL, WIGGLE_MODEL, BasePlannerPlugin, Run, differs, floor_pose,
+                             wiggle_mode)
 from .recording import RECORDING_FOLDER
 from .tasks import BY_NAME, TASKS
 
@@ -443,15 +445,16 @@ class BasePlannerPanel(PlannerPanel):
     def _stow_chip(self, ctx: PluginContext, out: str) -> str:
         """The arms out of stow: calm when the plan (else the next one) is checked with a wiggle that holds."""
         plan = self._api.plan
-        if plan is not None and plan.path is not None and plan.request.serial == self.serial:
-            wiggle = self._planner.wiggle_used(plan)
-        else:
-            wiggle = self._planner.wiggle_holding(ctx, self.serial)
+        planned = plan is not None and plan.path is not None and plan.request.serial == self.serial
+        wiggle = self._planner.wiggle_used(plan) if planned else self._planner.wiggle_holding(ctx, self.serial)
         if wiggle is not None and wiggle.holds:
+            # * The plan's mode, else the next plan's: whether the follower takes a model now.
+            mode = (wiggle_mode(plan.path) if planned else
+                    WIGGLE_MODEL if getattr(ctx.world.robots[self.serial].base, "takes_model", False) else OWN_MODEL)
             found, age = wiggle.wiggle.estimate, (time.time() - wiggle.wiggle.time) / 3600
             return chip(f"wiggled {found.turning_centre * 100:+.1f} cm", OK,
                         f"{out}; wiggled {age:.1f} h ago, arms within {math.degrees(JOINT_TOLERANCE):g}°: checked with "
-                        f"true xICR {found.x_icr * 100:+.1f} cm; the follower keeps its model")
+                        f"its xICR {found.x_icr * 100:+.1f} cm; {mode}")
         if wiggle is None:
             return chip("arm not stowed", BUSY, f"{out}: the base would drive with it out, so Commit asks twice.\n"
                                                 "Stow it in Plan › Arm (Load Stow).")

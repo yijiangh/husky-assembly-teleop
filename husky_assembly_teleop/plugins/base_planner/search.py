@@ -16,14 +16,13 @@ from dataclasses import dataclass, replace
 from typing import Any
 
 import numpy as np
-from crl_husky.base_model import load_model
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.scene import Scene
 
 from ...shared.planner.planner_search import PlanResult, unmeasured
 from ...world.stand_ins import with_stand_ins
 from .algorithms import Algorithm, Debug
-from .algorithms.base import FOLLOWER_MODEL
+from .algorithms.base import planned_model
 from .follow import followed, thinned, true_xicr, xicr_range
 from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
 from .world import CLEARANCE_STEP, PlanningWorld
@@ -79,7 +78,7 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
         start: (x, y, yaw) where it is.
         goal: (x, y, yaw) where it should end up.
         algorithm: The algorithm to search with.
-        settings: Its settings, `follower_model` filled in, and `true_x_icr` if a wiggle measured it.
+        settings: Its settings, `follower_model` filled in, and `true_x_icr` or `follower_wiggle` from a wiggle.
         abort: Set from another thread to end the search early.
         debug: Where the search records its inner workings.
 
@@ -99,7 +98,7 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
     with world.keeping(own, narrow, close):
         result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
     if result.path is not None:
-        model = load_model(settings.follower_model or FOLLOWER_MODEL)
+        model = planned_model(settings)
         slowed_path = narrowed(world, own, result.path, settings.margin, close, model, settings.x_icr_spread, abort,
                                settings.true_x_icr)
         result = (replace(result, path=slowed_path) if slowed_path is not None

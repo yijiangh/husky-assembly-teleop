@@ -51,11 +51,14 @@ class BasePath(TimedPath):
         close: The objects it keeps less from, as (id, label, metres), closest first: those its start or target is
             already that close to, and those a narrow passage passes. Everything else keeps the request's margin.
         speed_scale: Speed scale per waypoint for the follower (`speed_scales`), None for full speed all along.
+        follower_model: The robot model the follower drives it with, as `BaseInterface.send_path` takes it (a wiggle's,
+            `BasePlannerPlugin.make_search`); None for the follower's own.
     """
 
     margin: float | None = None
     close: tuple[tuple[str, str, float], ...] = ()
     speed_scale: np.ndarray | None = None
+    follower_model: dict | None = None
 
     @property
     def length(self) -> float:
