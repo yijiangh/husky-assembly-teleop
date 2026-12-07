@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import math
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -12,9 +13,10 @@ import pytest
 from husky_assembly_teleop.robot_interface.base import FollowerState
 from husky_assembly_teleop.robot_interface.mocap_state import POSE_TIMEOUT
 from husky_assembly_teleop.shared.base_wiggle import run as run_module
-from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, SLACK, WiggleRun, run_wiggle
+from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, WiggleRun, checked_angle, run_wiggle
 from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleSettings, command_at
 from husky_assembly_teleop.world.clearance import BASE_DRIVE, Clearance, ClearanceRefused
+from scaffolding_assembly_core.ids import robot_id
 
 pytestmark = pytest.mark.safety
 
@@ -90,6 +92,38 @@ def test_a_robot_turning_about_its_tracked_point_measures_zero(wiggle_lab):
     run, _ = run_with(lab)
     assert run.outcome == "done" and run.estimate.turning_centre == pytest.approx(0.0, abs=0.002)
     assert math.remainder(lab.driver.pose[2] - 0.3, 2 * math.pi) == pytest.approx(0.0, abs=math.radians(2.0))
+
+
+def test_a_robot_turning_15_percent_fast_is_not_aborted(wiggle_lab):
+    """Turning 15 % faster than commanded, as Cindy does ~10 % in a carry pose: the wiggle ends done."""
+    lab = wiggle_lab(centre=-0.13, efficiency=1.15)
+    run, _ = run_with(lab)
+    assert run.outcome == "done" and run.estimate.steering_efficiency == pytest.approx(1.15, abs=0.02)
+
+
+def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
+    """The poses the sweep checks reach `checked_angle` each way from the start heading, the abort's limit."""
+    checked = []
+
+    class World:
+        def sync(self, scene):
+            self.scene = scene
+
+        def path_hit(self, own, poses, margin):
+            checked.append(poses)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(run_module, "BaseCollisionWorld", World)
+    monkeypatch.setattr(run_module, "clearance_problem", lambda robot: "")
+    monkeypatch.setattr(run_module, "with_stand_ins", lambda scene, own: SimpleNamespace(scene=scene))
+    robot = SimpleNamespace(base=SimpleNamespace(position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0)))
+    snapshot = SimpleNamespace(robots={robot_id(SERIAL): robot})
+    settings = WiggleSettings(angle=math.radians(60.0))
+    assert run_module.sweep_problem(snapshot, SERIAL, settings) == ""
+    yaw = checked[0][:, 2]
+    assert yaw.max() == pytest.approx(checked_angle(settings)) and yaw.min() == pytest.approx(-checked_angle(settings))
 
 
 @pytest.mark.parametrize("cause, outcome", [("estop", "aborted: the e-stop is engaged"),
@@ -202,16 +236,16 @@ def test_a_caller_holding_the_lease_keeps_it(wiggle_lab):
 
 
 def test_turning_lost_early_is_not_made_up_past_the_checked_sweep(wiggle_lab):
-    """The base ignores the first left turn: the right turn is stopped once past the angle and SLACK, not at -90°."""
+    """The base ignores the first left turn: the right turn is stopped once past the checked angle, not at -90°."""
     lab = wiggle_lab()
     settings = WiggleSettings()
-    limit = settings.angle + SLACK
+    limit = checked_angle(settings)
 
     def at(seconds: float) -> None:
         lab.driver.deaf = seconds < 4.0
 
     run, _ = run_with(lab, at)
-    assert run.outcome.startswith("aborted: turned -5")
+    assert run.outcome.startswith("aborted: turned -6")
     assert run.outcome.endswith(f"from the start, past the checked ±{math.degrees(limit):.0f}°")
     assert lab.driver.pose[2] - 0.3 > -limit - settings.rate * 0.1 - 1e-9, "at most one tick past the limit"
     assert twists(lab)[-1] == (0.0, 0.0) and run.estimate is None

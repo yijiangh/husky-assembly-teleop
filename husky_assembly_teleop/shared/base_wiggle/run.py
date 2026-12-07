@@ -43,8 +43,9 @@ if TYPE_CHECKING:
 
 #: Seconds recorded after the last command, so the ramp-down is in the record.
 RAMP_DOWN = 1.0
-#: The sweep is checked this much further each way than the angle; a run that turns past it is stopped (radians).
-SLACK = math.radians(10.0)
+#: The sweep is checked further each way than the angle, by this share of it and this angle (radians): room for a
+#: robot that turns up to ~15 % faster than commanded. A run that turns past it is stopped (`checked_angle`).
+SLACK_SHARE, SLACK = 0.2, math.radians(5.0)
 #: The farthest a Husky's turning centre is taken to lie from its tracked point, metres.
 MAX_CENTRE = 0.2
 #: Recorded wiggles, under the Drive root, a folder per robot; ! create it in Drive, it is never created here.
@@ -144,7 +145,7 @@ async def run_wiggle(ctx: PluginContext, run: WiggleRun, unknown_robots: Collect
 
 
 def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str:
-    """Why the robot may not turn where it stands, or "": what it comes too close to turning ideally, SLACK further.
+    """Why the robot may not turn where it stands, or "": what it comes too close to turning to `checked_angle`.
 
     The whole robot counts, arms and what it holds included; its arms must be measured, other robots not measured
     count as their stand-ins. The margin is the clearance's stop plus how far the tracked point may wander about a
@@ -158,7 +159,7 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
         return f"robot {short_serial(serial)} cannot be checked: {problem}"
     scene = with_stand_ins(snapshot, {own}).scene
     robot = scene.robots[own]
-    checked = replace(settings, angle=settings.angle + SLACK)
+    checked = replace(settings, angle=checked_angle(settings))
     margin = BASE_DRIVE.stop + 2 * MAX_CENTRE * math.sin(checked.angle / 2)
     anchor = (robot.base.position[0], robot.base.position[1], yaw_from_xyzw(robot.base.orientation))
     _, poses = ideal_poses(checked, anchor)
@@ -170,6 +171,11 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
     finally:
         world.close()
     return "" if hit is None else f"the turn comes within {margin * 100:.0f} cm of {hit.name(hit.pairs[0][1])}"
+
+
+def checked_angle(settings: WiggleSettings) -> float:
+    """How far the turn may go each way from the start heading, radians: the angle, SLACK_SHARE of it, and SLACK."""
+    return settings.angle * (1.0 + SLACK_SHARE) + SLACK
 
 
 def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz") -> Path:
@@ -188,13 +194,13 @@ def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz") -> Path
 async def _drive(ctx: PluginContext, base: BaseInterface, settings: WiggleSettings) -> str:
     """Send the schedule's command every tick until its end: "done", or why it ended early.
 
-    Open loop, but the measured heading may not leave the sweep checked (the angle and SLACK each way): turning lost
-    early on, e.g. to a stall, is not made up, so the later legs would carry the robot past it.
+    Open loop, but the measured heading may not leave the sweep checked (`checked_angle` each way): turning lost early
+    on, e.g. to a stall, is not made up, so the later legs would carry the robot past it.
 
     Raises:
         MotionRefused: If the robot is soft stopped or its lease lost.
     """
-    start, limit = ctx.now(), settings.angle + SLACK
+    start, limit = ctx.now(), checked_angle(settings)
     turned, previous = 0.0, None
     while (elapsed := ctx.now() - start) < settings.duration:
         if base.state.estopped:

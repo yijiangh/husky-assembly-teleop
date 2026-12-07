@@ -25,7 +25,7 @@ from scaffolding_assembly_core.robot import RobotObject
 from scaffolding_assembly_core.scene import Attachment, Body, Scene
 
 SERIAL = "a200-0806"
-TOO_CLOSE = "the turn comes within 23 cm of wall"
+TOO_CLOSE = "the turn comes within 25 cm of wall"
 
 
 def open_panel(lab, tmp_path, monkeypatch, *answers):

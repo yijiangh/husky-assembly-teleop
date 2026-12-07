@@ -1,17 +1,25 @@
 """The calibration wiggle: its schedule, the ideal poses, and the estimate from poses simulated with the base model."""
 
+import json
 import math
 
 import numpy as np
 import pytest
 from crl_husky.base_model import A200_LIMITS, BaseModel
 
+from husky_assembly_teleop.drive import drive_root
+from husky_assembly_teleop.shared.base_wiggle.run import RECORDING_FOLDER, checked_angle
 from husky_assembly_teleop.shared.base_wiggle.wiggle import (COMMAND_TIMEOUT, WiggleSettings, command_at, estimate,
                                                              ideal_poses)
+from husky_assembly_teleop.shared.recordings.runs import load_recording
 
 SETTINGS = WiggleSettings()
 #: Simulation and MoCap rate, Hz.
 RATE = 100
+#: Cindy's real wiggles of 7 Dec 2026 on the Drive, under RECORDING_FOLDER/a200-0806: arms stowed, then in a carry pose.
+STOWED = ("20261207_152151", "20261207_152434", "20261207_152453", "20261207_152511", "20261207_153206",
+          "20261207_153218", "20261207_153230")
+CARRY = ("20261207_153949", "20261207_154003", "20261207_154015", "20261207_154540")
 
 
 def _simulate(model: BaseModel, settings: WiggleSettings = SETTINGS, delay: float = 0.0, stall: tuple = (),
@@ -85,6 +93,22 @@ def test_the_estimate_ignores_the_command_delay_and_the_platforms_ramps():
     assert result.problem == ""
 
 
+def test_the_steering_efficiency_is_the_steady_turn_not_the_start_up():
+    """Through the A200's ramps and Cindy's 0.08 s delay at 30°/s, legs of 1.5 s: the efficiency within 0.5 %."""
+    model = BaseModel(x_icr=-0.10, steering_efficiency=1.1, **A200_LIMITS)
+    result = estimate(*_simulate(model, WiggleSettings(rate=math.radians(30.0)), delay=0.08))
+    assert result.steering_efficiency == pytest.approx(1.1, abs=0.005)
+    assert result.x_icr == pytest.approx(-0.10, abs=0.002)
+
+
+def test_legs_too_short_for_a_steady_turn_give_no_xicr_and_say_so():
+    """5° at 30°/s: each leg ends before a command has held long enough."""
+    result = estimate(*_simulate(BaseModel(x_icr=-0.10), WiggleSettings(angle=math.radians(5.0),
+                                                                        rate=math.radians(30.0))))
+    assert math.isnan(result.steering_efficiency) and math.isnan(result.x_icr)
+    assert result.problem == "no steady turn (legs too short): no steering efficiency or xICR"
+
+
 def test_mocap_noise_leaves_the_turning_centre_within_5_mm():
     """0.3 mm position and 0.05° yaw noise at 100 Hz, with the platform's ramps."""
     times, poses, sent_at, sent = _simulate(BaseModel(x_icr=-0.10, steering_efficiency=0.95, **A200_LIMITS))
@@ -144,13 +168,13 @@ def test_a_stall_in_the_middle_of_a_leg_does_not_bias_the_turning_centre():
     assert result.steering_efficiency == pytest.approx(1.0, abs=0.01)
 
 
-def test_turning_centres_that_differ_by_direction_ask_to_repeat():
-    """3 cm apart left and right: each found, and the problem says repeat."""
-    result = estimate(*_simulate(BaseModel(x_icr=-0.08), left_model=BaseModel(x_icr=-0.05)))
+def test_turning_centres_that_differ_by_direction_more_than_3_cm_raise_a_doubt():
+    """4 cm apart left and right: each found, and the problem says by how much; 2 cm apart, as a real robot: none."""
+    result = estimate(*_simulate(BaseModel(x_icr=-0.09), left_model=BaseModel(x_icr=-0.05)))
     assert result.left == pytest.approx(-0.05, abs=1e-3)
-    assert result.right == pytest.approx(-0.08, abs=1e-3)
-    assert "repeat" in result.problem
-    assert "repeat" in result.text
+    assert result.right == pytest.approx(-0.09, abs=1e-3)
+    assert result.problem == "left and right differ by 4.0 cm" and result.problem in result.text
+    assert estimate(*_simulate(BaseModel(x_icr=-0.07), left_model=BaseModel(x_icr=-0.05))).problem == ""
 
 
 def test_a_robot_that_hardly_turns_one_way_is_a_problem():
@@ -177,3 +201,34 @@ def test_the_panel_line_names_the_values_in_cm():
     """As the panel shows it."""
     result = estimate(*_simulate(BaseModel(x_icr=-0.019, steering_efficiency=0.95)))
     assert result.text == "turning centre -2.0 cm (left -2.0, right -2.0), xICR -1.9 cm, left offset 0.0 cm"
+
+
+def _real_runs(names) -> list:
+    """(description, estimate from its recording) of Cindy's real wiggles named; skips without them on the Drive."""
+    root = drive_root()
+    folder = None if root is None else root / RECORDING_FOLDER / "a200-0806"
+    if folder is None or not folder.is_dir():
+        pytest.skip(f"needs HUSKY_DRIVE_ROOT with {RECORDING_FOLDER}/a200-0806")
+    out = []
+    for name in names:
+        run = folder / f"{name}_wiggle_real"
+        recording = load_recording(run)
+        out.append((json.loads((run / "experiment.json").read_text()),
+                    estimate(recording["mocap.stamp"], recording["mocap.floor_pose"], recording["twist.t"],
+                             recording["twist.command"][:, 1])))
+    return out
+
+
+@pytest.mark.parametrize("names, centre, efficiency", [(STOWED, (0.003, 0.014), (0.965, 0.985)),
+                                                       (CARRY, (-0.132, -0.124), (1.09, 1.12))])
+def test_cindys_real_wiggles_turn_steadily_and_raise_no_doubt(names, centre, efficiency):
+    """Arms stowed and in a carry pose: turning centre, steady efficiency, no doubt, heading within the checked angle.
+
+    In the carry pose Cindy turns ~10 % faster than commanded.
+    """
+    for description, found in _real_runs(names):
+        assert centre[0] < found.turning_centre < centre[1]
+        assert efficiency[0] < found.steering_efficiency < efficiency[1]
+        assert found.problem == ""
+        assert max(found.turned_left, found.turned_right) / 2 < checked_angle(WiggleSettings(
+            **description["settings"]))

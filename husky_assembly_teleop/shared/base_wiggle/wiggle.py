@@ -2,8 +2,8 @@
 The wiggle's schedule of commands and its estimate of the turning centre from MoCap. Plain numpy, no ROS.
 
 The robot stands, turns left by the angle, stands, turns right by twice the angle, stands, and turns left back, with
-v = 0 throughout. The estimate uses the recorded poses alone, so the command delay and stalls do not enter it; the
-commands only give the angle commanded, for the steering efficiency.
+v = 0 throughout. The turning centre comes from the recorded poses alone, so the command delay and stalls do not enter
+it; the commands only give the turn rate commanded, for the steering efficiency.
 
 Signs follow `crl_husky.base_model`: a turning centre or xICR is how far the tracked point lies ahead of the point
 the robot turns about, negative when it lies behind; left is positive ω.
@@ -25,8 +25,11 @@ STEP = 0.5
 TURNING = 0.05
 #: A direction that turned less than this share of its commanded angle gives a problem.
 MIN_TURN_SHARE = 0.5
-#: Turning centres left and right further apart than this (m) give a problem: repeat the wiggle.
-AGREE = 0.01
+#: The steering efficiency counts the steps one command held through and for this many seconds before: the steady
+#: turn, after each leg's start-up (a command delay of 0.08 s and the A200's ramp to 30°/s take 0.6 s).
+STEADY = 0.7
+#: Turning centres left and right further apart than this (m) give a doubt. A real robot reads 1-2 cm apart every run.
+AGREE = 0.03
 #: Seconds a twist acts without a newer one: crl-husky's simulator then stops the base (`husky_sim`,
 #: `cmd_timeout_sec`), as the platform drops a stale command.
 COMMAND_TIMEOUT = 0.5
@@ -109,7 +112,7 @@ class WiggleEstimate:
         left_offset: How far the turning centre lies to the left of the tracked point, metres: forward travel per
             radian turned, signed by the turn, so a steady forward creep both ways cancels in it. The model has no term
             for it.
-        steering_efficiency: Angle turned per angle commanded.
+        steering_efficiency: Turn rate per turn rate commanded while turning steadily (`STEADY`).
         x_icr: The turning centre × steering efficiency, as crl-husky's model files define xICR, metres.
         turned_left: Angle turned left, radians.
         turned_right: Angle turned right, radians.
@@ -152,7 +155,7 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
         times, poses = np.empty(0), np.empty((0, 3))
     kept = np.isfinite(times) & np.all(np.isfinite(poses), axis=1)
     times, poses = times[kept], poses[kept]
-    forward, sideways, turn = _steps(times, poses)
+    forward, sideways, turn, seconds = _steps(times, poses)
     chord = 2 * np.sin(turn / 2)  # * Exact for an arc about a fixed point; about the angle turned for short steps.
     left, right = turn > 0, turn < 0
     turned_left, turned_right = float(turn[left].sum()), float(-turn[right].sum())
@@ -160,8 +163,7 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
     centre = _slope(chord, sideways)
     residual = sideways - centre * chord
     r2 = 1 - float(residual @ residual / (sideways @ sideways)) if sideways @ sideways > 0 else math.nan
-    commanded = commanded_left + commanded_right
-    efficiency = (turned_left + turned_right) / commanded if commanded > 0 and len(turn) else math.nan
+    efficiency = _steady(*seconds, turn, command_times, command_w)
     result = dict(turning_centre=centre, left=_slope(chord[left], sideways[left]),
                   right=_slope(chord[right], sideways[right]), r2=r2, left_offset=_slope(chord, forward),
                   steering_efficiency=efficiency, x_icr=centre * efficiency, turned_left=turned_left,
@@ -172,21 +174,22 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
         if len(turn) and (turned == 0 or turned < MIN_TURN_SHARE * wanted):
             problems.append(f"too little turning {name}: {math.degrees(turned):.0f}° of "
                             f"{math.degrees(wanted):.0f}° commanded")
+    if len(turn) and math.isnan(efficiency):
+        problems.append("no steady turn (legs too short): no steering efficiency or xICR")
     if gap > COMMAND_TIMEOUT:
         problems.append(f"commands {gap:.1f} s apart: steering efficiency and xICR are not reliable")
     if abs(result["left"] - result["right"]) > AGREE:
-        problems.append(f"left and right differ by {100 * abs(result['left'] - result['right']):.1f} cm: "
-                        "repeat the wiggle")
+        problems.append(f"left and right differ by {100 * abs(result['left'] - result['right']):.1f} cm")
     return WiggleEstimate(**result, problem="; ".join(problems))
 
 
-def _steps(times: np.ndarray, poses: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Forward and sideways travel (m) at each step's middle heading and the angle turned (rad), over turning steps.
+def _steps(times: np.ndarray, poses: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """Per turning step: forward and sideways travel (m) at its middle heading, angle turned (rad), start and end (s).
 
-    Steps last about STEP seconds; those that turn slower than TURNING are left out.
+    Steps last about STEP seconds; those that turn slower than TURNING are left out. The times come as a 2 x n array.
     """
     if len(times) < 2:
-        return np.empty(0), np.empty(0), np.empty(0)
+        return np.empty(0), np.empty(0), np.empty(0), np.empty((2, 0))
     index = np.unique(np.searchsorted(times, np.arange(times[0], times[-1], STEP)))
     start, end = index[:-1], index[1:]
     yaw = np.unwrap(poses[:, 2])
@@ -196,7 +199,26 @@ def _steps(times: np.ndarray, poses: np.ndarray) -> tuple[np.ndarray, np.ndarray
     forward = np.cos(heading) * dx + np.sin(heading) * dy
     sideways = -np.sin(heading) * dx + np.cos(heading) * dy
     turning = np.abs(turn) > TURNING * (times[end] - times[start])
-    return forward[turning], sideways[turning], turn[turning]
+    return forward[turning], sideways[turning], turn[turning], np.stack([times[start], times[end]])[:, turning]
+
+
+def _steady(start: np.ndarray, end: np.ndarray, turn: np.ndarray, command_times, command_w) -> float:
+    """Turn rate per rate commanded: the median over the steps one command held through, from STEADY before them on.
+
+    A command holds until the next one, at most COMMAND_TIMEOUT. NaN without such a step.
+    """
+    sent, w = np.asarray(command_times, dtype=float).reshape(-1), np.asarray(command_w, dtype=float).reshape(-1)
+    if not len(sent) or len(sent) != len(w):
+        return math.nan
+    ratios = []
+    for t0, t1, angle in zip(start, end, turn):
+        first, last = np.searchsorted(sent, t0 - STEADY, "right") - 1, np.searchsorted(sent, t1, "right")
+        if first < 0:
+            continue
+        held, gaps = w[first:last], np.diff(np.append(sent[first:last], t1))
+        if held[0] != 0.0 and np.all(held == held[0]) and gaps.max() <= COMMAND_TIMEOUT:
+            ratios.append(angle / (t1 - t0) / held[0])
+    return float(np.median(ratios)) if ratios else math.nan
 
 
 def _commanded(times: np.ndarray, command_times, command_w) -> tuple[float, float, float]:
