@@ -171,7 +171,7 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
     try:
         # * Everything but the floor and the process's ground at the full margin, then those too at the stop.
         standing = {body_id: body for body_id, body in scene.bodies.items()
-                    if not (is_floor(body_id) or body_id.startswith(GROUND_PREFIX))}
+                    if not (is_floor(body_id) or body.label.startswith(GROUND_PREFIX))}
         for checked_scene, kept in ((replace(scene, bodies=standing), margin), (scene, BASE_DRIVE.stop)):
             world.sync(checked_scene)
             hit = world.path_hit(own, poses, kept)

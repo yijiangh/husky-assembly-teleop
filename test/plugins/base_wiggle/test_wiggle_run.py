@@ -122,8 +122,9 @@ def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
     monkeypatch.setattr(run_module, "clearance_problem", lambda robot: "")
     monkeypatch.setattr(run_module, "with_stand_ins", lambda scene, own: SimpleNamespace(scene=scene))
     robot = SimpleNamespace(base=SimpleNamespace(position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0)))
-    floor = SimpleNamespace(id=floor_id("obstacles"))
-    ground = SimpleNamespace(id="ground/WG0")
+    floor = SimpleNamespace(id=floor_id("obstacles"), label="floor")
+    # * A process body's scene id has the process plugin's prefix; its label is its id in the process.
+    ground = SimpleNamespace(id="process/ground/WG0", label="ground/WG0")
     snapshot = Scene(tick=0, time=0.0, bodies={floor.id: floor, ground.id: ground}, world_poses={},
                      robots={robot_id(SERIAL): robot})
     settings = WiggleSettings(angle=math.radians(60.0))
