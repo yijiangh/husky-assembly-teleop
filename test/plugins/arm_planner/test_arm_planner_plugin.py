@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import replace
@@ -27,7 +28,7 @@ from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_name
 from husky_assembly_teleop.plugins.arm_planner.planner_plugin import ArmPlannerPlugin
 from husky_assembly_teleop.shared.arm_planner_contract import MAX_SLOWDOWN, ArmPlanRequest
 from husky_assembly_teleop.shared.execution.send import ARRIVED_TOLERANCE
-from husky_assembly_teleop.shared.planner.planner_search import PlanResult
+from husky_assembly_teleop.shared.planner.planner_search import WAIT_MARGIN, PlanResult
 from husky_assembly_teleop.shared.planner.plan import Plan, PlannerContract
 from husky_assembly_teleop.ui.style import FAIL, NONE, OK
 from husky_assembly_teleop.world.checks import BAD, GOOD, PENDING, WARN, Check
@@ -115,7 +116,7 @@ def make_planner(ctx: FakeCtx) -> ArmPlannerPlugin:
 def found_path(monkeypatch):
     """Every search finds PATH."""
     monkeypatch.setattr(arm_plugin, "plan_arms",
-                        lambda world, mirror, arms, goal, abort: PlanResult(PATH, seconds=0.1))
+                        lambda world, mirror, arms, goal, abort, limit: PlanResult(PATH, seconds=0.1))
 
 
 def run(planner: ArmPlannerPlugin, ctx: FakeCtx, scenario):
@@ -554,6 +555,20 @@ def test_the_slow_down_row_re_times_the_plan_and_new_plans_take_its_slowdown():
     assert panel._slowdown == 1.0, "chosen before the plan is ready: the plan takes it once it is"
 
 
+def test_the_time_limit_row_gives_every_later_search_more_time(monkeypatch):
+    """Chosen on the panel, the limit reaches the search and the wait for it, and the planning line says so."""
+    limits = []
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort, limit:
+                        limits.append(limit) or PlanResult(PATH, seconds=0.1))
+    ctx = FakeCtx()
+    planner = make_planner(ctx)
+    make_panel(planner)._set_time_limit("300")
+    search = planner.make_search(ctx, REQUEST, threading.Event())
+    search.work()
+    assert limits == [300.0] and "(up to 5 min)" in search.message
+    assert search.time_limit == 300.0 + WAIT_MARGIN + arm_plugin.LOAD_ALLOWANCE
+
+
 def test_make_request_takes_the_sliders():
     """The request carries the chosen robot and arm and the slider values in radians."""
     request = make_panel(ArmPlannerPlugin()).make_request(None)
@@ -775,7 +790,7 @@ def test_a_plan_refused_for_a_collision_shows_its_hit_until_the_next_plan(monkey
     """A target in collision lists its hit in the collisions panel, ticked; the next plan found removes it."""
     hit = SimpleNamespace(where="target", message="target is in collision: a with b")
     results = iter([PlanResult(None, hit.message, hit=hit), PlanResult(PATH, seconds=0.1)])
-    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort: next(results))
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort, limit: next(results))
     ctx = FakeCtx()
     planner = make_planner(ctx)
     panel = make_panel(planner)
@@ -901,7 +916,7 @@ def test_another_plugins_plan_sets_the_panels_arms_and_targets():
 
 def failed_plan(monkeypatch, saved) -> tuple[Plan, list[str]]:
     """Plan REQUEST with a search that fails with a detail, `saved` for `save_problem`: the plan and warnings."""
-    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, scene, arms, goal, abort: PlanResult(
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, scene, arms, goal, abort, limit: PlanResult(
         None, "no path found in 60 s", 60.0, detail="9 of 10 poses checked were blocked"))
     if saved is not None:
         monkeypatch.setattr(arm_plugin, "save_problem", saved)

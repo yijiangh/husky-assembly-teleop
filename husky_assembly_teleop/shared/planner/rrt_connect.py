@@ -44,7 +44,8 @@ class Corners:
 def connect(start: State, goal: State, distance: Callable[[State, State], float], sample: Callable[[], State],
             extend: Callable[[State, State], Sequence[State]], collides: Callable[[State], bool],
             abort: threading.Event, time_limit: float = TIME_LIMIT, attempts: int = 1,
-            improve_time: float = 0.0, draw_fn: Callable | None = None, straight: bool = True) -> Corners:
+            improve_time: float = 0.0, draw_fn: Callable | None = None, straight: bool = True,
+            max_iterations: int = MAX_ITERATIONS) -> Corners:
     """Find a collision-free path from `start` to `goal`, trying the straight move first.
 
     Args:
@@ -61,6 +62,7 @@ def connect(start: State, goal: State, distance: Callable[[State, State], float]
         improve_time: Seconds after which no further search starts once a path is found.
         draw_fn: birrt's hook for each sample and node (`SearchTree.draw_fn`), or None.
         straight: Whether to try the straight move first; False when it was refused already.
+        max_iterations: Tries per RRT-Connect attempt; the search ends at this or `time_limit`, whichever comes first.
 
     Returns:
         Corners: The path's corners, or why there is none ("cancelled" when aborted).
@@ -81,7 +83,7 @@ def connect(start: State, goal: State, distance: Callable[[State, State], float]
             if elapsed >= time_limit or (best is not None and elapsed >= improve_time):
                 break
             path = birrt(start, goal, distance, sample, extend, collision_fn, max_time=time_limit - elapsed,
-                         max_iterations=MAX_ITERATIONS, restarts=RESTARTS, smooth=SMOOTHING, draw_fn=draw_fn)
+                         max_iterations=max_iterations, restarts=RESTARTS, smooth=SMOOTHING, draw_fn=draw_fn)
             if path is None:
                 break
             # birrt returns every small step, maybe without the start: keep the corners, ending exactly at the goal.
@@ -101,7 +103,7 @@ def connect(start: State, goal: State, distance: Callable[[State, State], float]
     if best is None:
         spent = time.time() - started
         return Corners(None, f"no path found in {time_limit:.0f} s" if spent >= time_limit else
-                       f"no path found: the search gave up after {MAX_ITERATIONS * (RESTARTS + 1)} tries "
+                       f"no path found: the search gave up after {max_iterations * (RESTARTS + 1)} tries "
                        f"({spent:.0f} s)")
     return Corners(best)
 

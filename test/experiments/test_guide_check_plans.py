@@ -7,6 +7,7 @@ The drift test: `Planners.motion` must pick the planners the guide picks in God 
 from __future__ import annotations
 
 import math
+from types import SimpleNamespace
 
 import pytest
 from planning_fixtures import ALICE, BELLE, CINDY, design_scene, purged_process, robot_config, step
@@ -14,6 +15,7 @@ from planning_fixtures import ALICE, BELLE, CINDY, design_scene, purged_process,
 from husky_assembly_teleop.experiments import guide_check_plans
 from husky_assembly_teleop.experiments.assembly_plan_check import perturbed
 from husky_assembly_teleop.experiments.guide_check_plans import Planners
+from husky_assembly_teleop.experiments.guide_check_views import draw_view
 from husky_assembly_teleop.plugins.assembly_guide.parts import GuidePart, floor_pose, schedule_parts
 from husky_assembly_teleop.plugins.base_planner.search import GOAL_SHIFT, GOAL_TURN
 from husky_assembly_teleop.shared.assembly_planning.steps import as_run
@@ -22,7 +24,8 @@ from husky_assembly_teleop.shared.process_scene.scene_bodies import scene_bodies
 from husky_assembly_teleop.world.kinematics import stow_joints
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.kinematics import link_pose
-from scaffolding_assembly_core.scene import Scene, world_poses
+from scaffolding_assembly_core.geometry import Pose, box_geometry
+from scaffolding_assembly_core.scene import Body, Scene, world_poses
 
 #: The parts of B20_J and B20_R that plan a motion, by label, and what their planner's name starts with in the guide.
 GUIDE_PLANNERS = {"B20_J_transfer: transfer, empty tools": "arm_planner.rrt_connect", "B20_J_insert: insert": "tamp.",
@@ -112,3 +115,25 @@ def test_a_planner_that_raises_gives_a_failed_answer(lab, monkeypatch):
     planned = planners.motion(guide_scene(loaded, configs, part), part, serial_of(loaded, part.action, configs))
     assert planned.status == "failed" and "the search broke" in planned.reason
     assert planned.joints is None
+
+
+@pytest.mark.timeout(300)
+def test_failed_parts_keep_what_they_saw_and_draw_it(lab, monkeypatch, tmp_path):
+    """A drive onto a box and a blocked arm move fail with a view of their world, and each draws into a PNG."""
+    loaded, configs, parts, planners = lab
+    drive, transfer = parts["drive to B20_J's start"], parts["B20_J_transfer: transfer, empty tools"]
+    serial = serial_of(loaded, drive.action, configs)
+    scene = guide_scene(loaded, configs, transfer)
+    goal = (drive.base[0] + 1.0, drive.base[1], drive.base[2])
+    box = Body("obstacles/box", box_geometry((0.6, 0.6, 1.0)), Pose((goal[0], goal[1], 0.5)))
+    scene.put(box)
+    scene.world_poses[box.id] = box.placement
+    driven = planners.drive(scene, drive, serial, goal)
+    assert driven.status == "failed" and driven.view is not None and driven.view.robot == robot_id(serial)
+    monkeypatch.setattr(guide_check_plans, "plan_arms",
+                        lambda *_args: SimpleNamespace(path=None, reason="blocked", detail=""))
+    moved = planners.motion(guide_scene(loaded, configs, transfer), transfer, serial)
+    assert moved.status == "failed" and moved.view is not None and moved.view.goal_joints
+    for name, planned in (("drive.png", driven), ("move.png", moved)):
+        draw_view(planned.view, name, planned.reason, tmp_path / name)
+        assert (tmp_path / name).stat().st_size > 10_000

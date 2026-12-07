@@ -567,17 +567,35 @@ def test_a_lift_past_pointing_down_is_refused_without_a_search(world, monkeypatc
                                     "deg, outside -270 to 90 deg (the upper arm would point down into the platform")
 
 
-def test_a_failed_search_says_what_blocked_it(world, config, monkeypatch):
+def test_a_failed_search_says_what_blocked_it(world, config):
     """No time to search around a box: the detail names the box as the blocker and the joint that turns most."""
     start, goal = start_and_goal(config)
     box = Body("t/box", box_geometry((0.15, 0.15, 0.15)), tool_at(world, config, (start + goal) / 2), label="the box")
     mirror, scene = synced(world, snapshot(config, start, (box,)))
-    monkeypatch.setattr(planner_module, "TIME_LIMIT", 0.0)
-    result = plan_arm(mirror, scene, ARM, goal, threading.Event())
+    result = plan_arms(mirror, scene, (ARM,), goal, threading.Event(), 0.0)
     assert result.path is None and result.reason == "no path found in 0 s"
     assert " poses checked were blocked, mostly " in result.detail and "t/box 100 %" in result.detail
     assert result.detail.endswith("biggest turns: ur_arm_shoulder_pan_joint -180°, ur_arm_shoulder_lift_joint +0°, "
                                   "ur_arm_elbow_joint +0°")
+
+
+def test_a_longer_time_limit_also_allows_more_tries(world, config, monkeypatch):
+    """Twice the default time: the search may run twice as long and try twice as often (else the tries end it first)."""
+    start, goal = start_and_goal(config)
+    box = Body("t/box", box_geometry((0.15, 0.15, 0.15)), tool_at(world, config, (start + goal) / 2), label="the box")
+    mirror, scene = synced(world, snapshot(config, start, (box,)))
+    asked = []
+
+    def connect(*_args, time_limit, max_iterations, **_kwargs):
+        asked.append((time_limit, max_iterations))
+        return Corners(None, "no path")
+
+    monkeypatch.setattr(planner_module, "connect", connect)
+    plan_arm(mirror, scene, ARM, goal, threading.Event())
+    plan_arms(mirror, scene, (ARM,), goal, threading.Event(), 2 * planner_module.TIME_LIMIT)
+    (default, default_tries), (longer, more_tries) = asked
+    assert default <= planner_module.TIME_LIMIT < longer <= 2 * planner_module.TIME_LIMIT
+    assert default_tries == planner_module.MAX_ITERATIONS and more_tries == 2 * default_tries
 
 
 def test_a_saved_problem_loads_with_its_own_copy_of_each_urdf(world, config, tmp_path):

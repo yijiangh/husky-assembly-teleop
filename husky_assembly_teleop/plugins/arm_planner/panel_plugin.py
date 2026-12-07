@@ -41,6 +41,8 @@ from ...world.clearance import ARM_STOP_DISTANCE
 
 #: The Slow down row's choices: the plan at its fastest timing, up to MAX_SLOWDOWN times as long.
 SLOWDOWNS = tuple(f"×{factor}" for factor in range(1, int(MAX_SLOWDOWN) + 1))
+#: The Time limit row's choices, seconds each search may take, and their labels; the first is the planner's default.
+TIME_LIMITS, TIME_LABELS = ("60", "120", "300", "600"), ("1 min", "2 min", "5 min", "10 min")
 #: The Arm row's choice that plans every arm of a two-arm robot in one search; its label.
 BOTH, BOTH_LABEL = "both", "Both"
 #: Load's step buttons: the step's joints as the process gives them, or its tool0 frame solved by IK at the live base.
@@ -130,6 +132,10 @@ class ArmPlannerPanel(PlannerPanel):
 
             # Everything beyond plan and commit, folded away until wanted (as in the base planner's panel).
             with gui.add_folder("Advanced", expand_by_default=False):
+                ChoiceRow(ctx, gui, "Time limit", TIME_LIMITS, TIME_LIMITS[0],
+                          "How long each search may take, then more tries in proportion: give a stuck search more "
+                          "time. Every arm search uses it, the assembly guide's too, until the monitor restarts.",
+                          on_choose=self._set_time_limit, labels=TIME_LABELS, height=None)
                 gui.add_html(section("debug", NONE))
                 # * Watch the search in the chosen robot's planning world.
                 # ! The one reach into the planner (the concrete plugin, not its API): the window runs on the
@@ -186,6 +192,11 @@ class ArmPlannerPanel(PlannerPanel):
             on_choose=lambda label: self._set_slowdown(float(label[1:])), height=None)
 
     # --- --- --- --- --- COMMANDS (intents, on the main thread) --- --- --- --- ---
+
+    def _set_time_limit(self, seconds: str) -> None:
+        """Let every later arm search take `seconds`."""
+        self._used.touch()
+        self._planner.time_limit = float(seconds)
 
     def _set_slowdown(self, factor: float) -> None:
         """Take `factor` times the fastest timing: the ready plan now (the preview keeps its place), and the next."""
