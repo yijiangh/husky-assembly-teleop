@@ -53,6 +53,7 @@ from ..world.kinematics import stow_joints
 from .assembly_plan_check import DATA, TAIL, BaseOffsets, _captured, perturbed, select_actions
 from .base_planner.figures import AXIS, GRID, INK, INK_2, MUTED, OTHER_COLORS, PLANNER_COLORS, SURFACE
 from .guide_check_plans import Planned, Planners
+from .guide_check_views import draw_view, view_file
 
 #: The two sorts of start a failed part leaves assumed: the arms' joints, the base.
 ARM, BASE = "arm", "base"
@@ -89,6 +90,7 @@ class Row:
         output: What planning printed, when captured.
         offset: The random offset of where its drive ended (dx, dy metres, dyaw radians); zeros unperturbed.
         problem: A failed arm search, for `save_problem`.
+        view: What a failed call saw, to draw from above (`draw_view`).
     """
 
     index: int
@@ -105,6 +107,7 @@ class Row:
     output: str = ""
     offset: tuple[float, float, float] = (0.0, 0.0, 0.0)
     problem: object | None = None
+    view: object | None = None
 
 
 def floor_base(goal: tuple[float, float, float], height: float = 0.0) -> Pose:
@@ -261,7 +264,7 @@ class Walk:
         row = replace(blank, kind=kind or blank.kind, status=planned.status, planner=planned.planner,
                       reason=planned.reason, tries=planned.tries, seconds=planned.seconds,
                       note="; ".join(text for text in (planned.note, note) if text), output="".join(output),
-                      problem=planned.problem)
+                      problem=planned.problem, view=planned.view)
         return row, planned
 
     def _park(self, blank: Row, part: GuidePart) -> list[Row]:
@@ -490,7 +493,10 @@ def plot_times(rows: Sequence[Row], path: Path) -> bool:
 
 
 def write_out(folder: Path, rows: Sequence[Row], settings: dict, log_text: str) -> None:
-    """Write a check's results into `folder`: results.json, log.txt, times.png, failed arm searches in problems/.
+    """Write a check's results into `folder`: results.json, log.txt, times.png, problems/ and failures/.
+
+    problems/ holds the failed arm searches (`save_problem`), failures/ each failed part drawn from above
+    (`draw_view`).
 
     Args:
         folder: Where to write; made if missing. ! Never inside the process folder (`out_folder`).
@@ -507,8 +513,18 @@ def write_out(folder: Path, rows: Sequence[Row], settings: dict, log_text: str) 
                 saved = str(save_problem(row.problem, folder / "problems"))
             except (OSError, pickle.PicklingError) as error:
                 print(f"{row.label}: its failed search was not saved: {error}", file=sys.stderr)
-        record = asdict(replace(row, problem=None, output=row.output if row.status == "failed" else ""))
-        records.append({**record, "problem": saved})
+        drawn = None
+        if row.view is not None:
+            drawn = folder / "failures" / view_file(row.index, row.label)
+            drawn.parent.mkdir(exist_ok=True)
+            try:
+                text = "\n".join(line for line in (row.reason, row.note) if line)
+                draw_view(row.view, f"{row.label} [{row.kind}], {row.robot}", text, drawn)
+            except Exception as error:  # ! a drawing that fails must not lose the results
+                print(f"{row.label}: not drawn: {error!r}", file=sys.stderr)
+                drawn = None
+        record = asdict(replace(row, problem=None, view=None, output=row.output if row.status == "failed" else ""))
+        records.append({**record, "problem": saved, "view": None if drawn is None else str(drawn)})
     (folder / "results.json").write_text(json.dumps({"settings": settings, "rows": records}, indent=1),
                                          encoding="utf-8")
     (folder / "log.txt").write_text(log_text, encoding="utf-8")
