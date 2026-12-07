@@ -73,18 +73,17 @@ class PlanningWorld(BaseCollisionWorld):
         """Every object robot `own` (or what it holds) is closer than `margin` to at any of `poses`, and how close.
 
         Returns:
-            dict[str, float]: Object id -> the least distance, metres, as PyBullet measures it; 0 where it touches.
+            dict[str, float]: Object id -> the least distance, metres, as PyBullet measures it, allowed contacts left
+            out (`_contact`); 0 where it touches.
         """
         found: dict[str, float] = {}
-        client = self.mirror.client_id
         for pose in poses:
             self._place(own, pose)
             candidates = self._candidates(own, pose, margin)
             for part in self._parts(own):
                 for other in self.mirror.collisions(part, margin, candidates):
-                    points = [point for own_body in self.mirror.body_ids(part) for body in self.mirror.body_ids(other)
-                              for point in p.getClosestPoints(own_body, body, margin, physicsClientId=client)]
-                    nearest = max(0.0, min((point[8] for point in points), default=0.0))
+                    contact = self._contact((part, other), margin)
+                    nearest = 0.0 if contact is None else max(0.0, contact.depth)
                     found[other] = min(found.get(other, margin), nearest)
         return found
 

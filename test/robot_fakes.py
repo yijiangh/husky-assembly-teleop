@@ -1,4 +1,8 @@
-"""Robot interfaces without ROS: a node with a settable clock and a log, publishers that keep what they send."""
+"""Robot interfaces without ROS: a node with a settable clock and a log, publishers that keep what they send.
+
+Service and action clients keep every call and goal, for the test to answer (`Future`, `GoalSent`); a `Timer` fires
+when the test ticks it.
+"""
 
 from __future__ import annotations
 
@@ -130,6 +134,82 @@ class Client:
         """Keep the call and return its future."""
         self.calls.append(Future(request))
         return self.calls[-1]
+
+
+class GoalSent:
+    """A goal sent through a fake `ActionClient`, and its goal handle: the test takes or rejects it, then ends it.
+
+    Attributes:
+        goal: The goal message.
+        accepted: Whether the server took it; None until `accept` or `reject`.
+    """
+
+    def __init__(self, goal, feedback_callback):
+        """Not answered yet."""
+        self.goal, self.accepted, self._on_feedback = goal, None, feedback_callback
+        self.answer, self._result = Future(goal), Future(goal)
+
+    def accept(self) -> None:
+        """The server takes the goal."""
+        self.accepted = True
+        self.answer.answer(self)
+
+    def reject(self) -> None:
+        """The server does not take the goal."""
+        self.accepted = False
+        self.answer.answer(self)
+
+    def get_result_async(self) -> Future:
+        """The future `finish` answers."""
+        return self._result
+
+    def feedback(self, feedback) -> None:
+        """The server sends `feedback`."""
+        self._on_feedback(SimpleNamespace(feedback=feedback))
+
+    def finish(self, result) -> None:
+        """The goal ends with `result`."""
+        self._result.answer(SimpleNamespace(result=result))
+
+
+class ActionClient:
+    """An action client that keeps every goal (`GoalSent`); `ready` says whether the server is up."""
+
+    def __init__(self, ready: bool = True):
+        """No goals yet."""
+        self.ready, self.goals = ready, []
+
+    def server_is_ready(self) -> bool:
+        """Whether the server is up."""
+        return self.ready
+
+    def send_goal_async(self, goal, feedback_callback=None) -> Future:
+        """Keep the goal and return the future its `accept` or `reject` answers."""
+        self.goals.append(GoalSent(goal, feedback_callback))
+        return self.goals[-1].answer
+
+
+class Timer:
+    """A timer that calls back every `period` seconds of `clock` while it runs, when the test calls `tick`."""
+
+    def __init__(self, period: float, callback, clock):
+        """Running from now, as a ROS timer."""
+        self.period, self._callback, self._clock = period, callback, clock
+        self.reset()
+
+    def reset(self) -> None:
+        """Run, the next call a period from now."""
+        self.running, self._since = True, self._clock()
+
+    def cancel(self) -> None:
+        """Stop calling back until `reset`."""
+        self.running = False
+
+    def tick(self) -> None:
+        """Call back if it runs and a period has passed."""
+        if self.running and self._clock() - self._since >= self.period - 1e-9:
+            self._since = self._clock()
+            self._callback()
 
 
 class Log:

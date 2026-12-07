@@ -5,6 +5,10 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
+- A robot with its arms out of stow uses its newest wiggle, if that holds (`BaseWiggleContract`): a follower that
+  takes a model with a path drives with the wiggle's xICR and steering efficiency (planned so, sent with the path);
+  else it keeps its own model and the path is checked around the wiggle's turning centre. Without base_wiggle
+  loaded, the model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's
@@ -16,6 +20,7 @@ from __future__ import annotations
 import asyncio
 import math
 import threading
+import time
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Callable
@@ -33,6 +38,7 @@ from ...plugin_api.trace import Trace
 from ...robot_interface.base import BaseInterface
 from ...robot_interface.soft_stop import MotionRefused
 from ...shared.base_planner_contract import BasePlanRequest
+from ...shared.base_wiggle.store import Holding
 from ...shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ...shared.planner.plan import Plan
 from ...shared.planner.planner_search import Search, WAIT_MARGIN, unmeasured, with_guesses
@@ -40,23 +46,25 @@ from ...shared.planner.planner_service import PlannerService
 from ...ui.pose_input import yaw_from_xyzw
 from ...ui.style import hover
 from ...world.checks import BAD, GOOD, WARN, Check
-from ...world.clearance import ALL_ARMS, BASE_DRIVE, BASE_PLAN_DISTANCE
+from ...world.clearance import ALL_ARMS, BASE_DRIVE, BASE_PLAN_DISTANCE, ClosePart
 from ...world.follower import path_check
 from ...world.freeze import take_basis
 from ...world.kinematics import STOW_TOLERANCE, from_stow
-from ...world.stand_ins import with_stand_ins
 from scaffolding_assembly_core.ids import robot_id
-from crl_husky.base_model import load_model
-from .algorithms.base import FOLLOWER_MODEL
-from .follow import followed, thinned, xicr_range
-from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
+from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, slowed
 from .algorithms import ALGORITHMS, Algorithm, Debug
+from .algorithms.base import planned_model
 from ...shared.recordings.runs import load_description, save_recording, write_description
 from .recording import RECORDING_FOLDER, attempt_folder, save_plan
 from .tasks import BY_NAME, TASK_ORIGIN
-from .world import CLEARANCE_STEP, PlanningWorld
+# * The search and its steps live in `search`; their names stay importable from here.
+from .search import (ARRIVAL_SLACK, GOAL_GIVE, GOAL_SHIFT, GOAL_STEP, GOAL_TURN,  # noqa: F401
+                     GOAL_TURN_STEP, NARROW_STEP, TRACE_AHEAD, TRACE_TURN, end_margins, kept_margin,
+                     narrowed, roomier_goal, search_base, trace_indices)
+from .world import PlanningWorld
 
 if TYPE_CHECKING:
+    from ...shared.base_wiggle_contract import BaseWiggleContract
     from ...shared.process_contract import ProcessContract
 
 #: The plan goes stale once the base moves this far from its planned start.
@@ -64,23 +72,6 @@ STALE_POSITION = 0.05              # m
 STALE_YAW = math.radians(3.0)      # rad
 #: The plan is for the arms as they are: it goes stale once a joint moves this far from where it was planned.
 STALE_JOINT = math.radians(2.0)    # rad
-
-#: Narrow passages: clearance along the path, as planned and as followed, is measured every NARROW_STEP metres (and
-#: radians). A traced pose counts for the waypoint nearest it in position and heading (TRACE_TURN metres per radian)
-#: within TRACE_AHEAD of progress (metres driven plus TRACE_TURN per radian turned) beyond the last one matched.
-NARROW_STEP = 0.05
-TRACE_TURN = 0.3   # m/rad
-TRACE_AHEAD = 0.5  # m
-#: A target with less room than the margin may move up to GOAL_SHIFT metres and GOAL_TURN radians, in GOAL_STEP and
-#: GOAL_TURN_STEP steps, to the nearest pose with nearly the most room there (within GOAL_GIVE of it): the arms'
-#: live IK takes up a few centimetres, and the guide counts a drive within 6 cm and 6 degrees as arrived.
-GOAL_SHIFT, GOAL_STEP = 0.04, 0.02            # m
-GOAL_TURN, GOAL_TURN_STEP = math.radians(4.0), math.radians(2.0)
-GOAL_GIVE = 0.01                              # m
-
-#: With a narrow margin, what the start or target is closer to than it keeps ARRIVAL_SLACK less than the end has (room
-#: for the follower to arrive a little off), but never less than half of it.
-ARRIVAL_SLACK = 0.01  # m
 
 #: A run ends after the planned duration times RUN_FACTOR plus RUN_MARGIN seconds, done or not; the recording then
 #: goes on for SETTLE seconds, while the robot comes to a stop.
@@ -90,6 +81,9 @@ SETTLE = 2.0
 
 #: The experiment name for an empty one.
 DEFAULT_EXPERIMENT = "default"
+#: How a plan made with a wiggle drives, for its plan line, run chip and record (`wiggle_mode`).
+WIGGLE_MODEL = "the follower drives with the wiggle's model"
+OWN_MODEL = "the follower keeps its own model (it takes none with a path)"
 #: An attempt counts for its task when it starts this close to the task's start and aims at the task's target.
 TASK_POSITION = 0.10           # m
 TASK_YAW = math.radians(10.0)  # rad
@@ -108,9 +102,13 @@ def send_to_onboard_follower(base: BaseInterface, path: BasePath) -> int:
         int: The path's id, as in the follower's reports.
 
     Raises:
-        ValueError: If the path holds a value that is not finite; nothing is sent.
+        ValueError: If the path holds a value that is not finite, or it was planned with a robot model for the follower
+            (`BasePath.follower_model`) and the follower takes none now; nothing is sent.
     """
-    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, path.speed_scale)
+    if path.follower_model is not None and not base.takes_model:
+        raise ValueError("planned for a follower that takes the wiggle's model, but it takes none now: plan again")
+    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, path.speed_scale,
+                          model=path.follower_model)
 
 
 @dataclass(eq=False)
@@ -143,6 +141,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     kind = BASE_DRIVE
     # * For the selected process step, recorded with each attempt and needed for a process task to count.
     requires = ("process",)
+    # * A robot's turning centre with its arms out of stow, if wiggled.
+    uses = ("base_wiggle",)
 
     def __init__(self):
         """No plan and nothing sent yet."""
@@ -160,6 +160,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._plan_record: dict | None = None
         # The ready plan's path and the joints it was planned with, for `stale_reason`; `forget` drops them.
         self._start_joints: tuple[BasePath, dict[str, float]] | None = None
+        # The ready plan's path and the wiggle asked about for it (`wiggle_used`); `forget` drops them.
+        self._wiggle: tuple[BasePath, Holding | None] | None = None
         # Where attempts are recorded; None if the Drive folder is missing.
         self._recordings = None
 
@@ -188,9 +190,25 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         # * The robot is planned as it is: its arms, and what it holds.
         snapshot, guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
         config = next(robot for robot in ctx.config.robots if robot.serial == serial)
-        # * Without a follower model chosen, plan with the one the robot's follower assumes.
-        settings = replace(settings, follower_model=settings.follower_model or config.base_model)
+        # * Without a follower model chosen, plan with the one the robot's follower assumes. A wiggle's values come
+        # * only from here (below), never with the request (e.g. replayed settings): what is sent must match.
+        settings = replace(settings, follower_model=settings.follower_model or config.base_model, true_x_icr=None,
+                           follower_wiggle=None)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
+        # * Arms out of stow, the newest wiggle holding: a follower that takes a model with a path drives with the
+        # * wiggle's xICR and steering efficiency, and is simulated so; else it keeps its own model, and the path is
+        # * checked around the wiggle's turning centre.
+        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
+        follower_model = None
+        if wiggle is not None and wiggle.holds:
+            estimate = wiggle.wiggle.estimate
+            if getattr(ctx.world.robots[serial].base, "takes_model", False):
+                settings = replace(settings, follower_wiggle=(estimate.x_icr, estimate.steering_efficiency))
+                follower_model = _sent_model(settings, wiggle.wiggle.time)
+            else:
+                # * The simulated base turns with the follower model's steering efficiency, not the wiggle's: at that
+                # * efficiency, the wiggle's turning centre is this xICR.
+                settings = replace(settings, true_x_icr=estimate.turning_centre * _steering_efficiency(settings))
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -202,6 +220,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                  "environment": environment, "started": started_at(),
                  "conditions": {"task_origin": list(TASK_ORIGIN), "process_step": self._process_index(ctx),
                                 "arm_from_stow": math.degrees(away),
+                                "wiggle": _wiggle_record(wiggle, follower_model, settings),
                                 "speed_caps": {"linear": MAX_LINEAR_SPEED, "angular": MAX_ANGULAR_SPEED}},
                  "algorithm": algorithm.label, "settings": asdict(settings), "start": list(start),
                  "goal": list(goal), "guessed": guessed}
@@ -213,7 +232,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 ctx.log_error(f"base planner: attempt not recorded: {error}")
         # The worker's error saving the attempt, for the main thread to log.
         not_saved: list[str] = []
-        # The other robots not measured and their stand-ins, from the worker (`with_stand_ins`).
+        # The other robots not measured and their stand-ins, from the worker (`search_base`).
         others: list[str] = []
         # How the target moved for room, from the worker (`roomier_goal`); empty if it did not.
         moved: list[str] = []
@@ -227,30 +246,15 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 why = f"{short_serial(serial)} can't be planned for: {'; '.join(problems)}"
                 result, world = PlanResult(None, why, 0.0), None
             else:
-                stand_ins = with_stand_ins(snapshot, {robot_id(serial)})
-                others[:] = setup["stand_ins"] = list(stand_ins.warnings)
-                self._world.sync(stand_ins.scene)
-                own, world = robot_id(serial), self._world
-                # * A target with little room moves a little to where there is more (`roomier_goal`).
-                goal_here, note = roomier_goal(world, own, goal, settings.margin)
-                moved[:] = [note] if note else []
-                setup["goal_planned"] = list(goal_here)
-                # * Narrow passages may come as close as the narrow margin (lattice); only what the start or target
-                #   is already closer to keeps less (`end_margins`).
-                narrow = min(settings.margin, getattr(settings, "narrow_margin", settings.margin))
-                close = end_margins(world.close_objects(own, (start, goal_here), narrow), narrow < settings.margin)
-                setup["close"] = {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
-                with world.keeping(own, narrow, close):
-                    result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
-                if result.path is not None:
-                    kept = {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
-                    model = load_model(settings.follower_model or FOLLOWER_MODEL)
-                    slowed_path = narrowed(world, own, result.path, settings.margin, kept, model, settings.x_icr_spread,
-                                           abort)
-                    result = (replace(result, path=slowed_path) if slowed_path is not None
-                              else PlanResult(None, "cancelled", result.seconds))
-                if result.path is None and others:
-                    result = replace(result, reason=f"{result.reason} ({unmeasured(others)})")
+                world = self._world
+                found = search_base(world, snapshot, serial, start, goal, algorithm, settings, abort, debug)
+                result = found.result
+                if result.path is not None and follower_model is not None:
+                    result = replace(result, path=replace(result.path, follower_model=follower_model))
+                others[:] = setup["stand_ins"] = list(found.stand_ins)
+                moved[:] = [found.moved] if found.moved else []
+                setup["goal_planned"] = list(found.goal)
+                setup["close"] = dict(found.close)
                 detail[:] = [result.detail] if result.path is None and result.detail else []
             if folder is not None:
                 try:
@@ -271,11 +275,14 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         def accepted(result: PlanResult) -> tuple[str, bool]:
             self._plan_record = {"folder": folder, "setup": setup, "seconds": result.seconds}
             self._start_joints = (result.path, dict(snapshot.robots[robot_id(serial)].joints))
+            self._wiggle = (result.path, wiggle)
             path, how = result.path, algorithm.label + (" (straight)" if result.direct else "")
             stand_ins = f" ({unmeasured(others)})" if others else ""
             shift = f"; {moved[0]}" if moved else ""
+            wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}"
+                       if wiggle is not None and wiggle.holds else "")
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
-                    f"{stand_ins}{shift}{close_note(path, settings.margin)}"), \
+                    f"{stand_ins}{shift}{wiggled}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,
@@ -300,10 +307,29 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._debug = None
         self._plan_record = None
         self._start_joints = None
+        self._wiggle = None
 
     def commit_refused(self, plan: Plan[BasePlanRequest], message: str) -> None:
         """A commit refused before `execute` ran (e.g. another plugin holds the lease): its run chip says refused."""
         self._refused(self._ctx, plan.request.serial, message)
+
+    def wiggle_used(self, plan: Plan[BasePlanRequest]) -> Holding | None:
+        """The wiggle asked about when `plan` was made: it was checked with its turning centre if it held.
+
+        None if none was asked about: the arms were stowed, or base_wiggle is not loaded.
+        """
+        return self._wiggle[1] if self._wiggle is not None and self._wiggle[0] is plan.path else None
+
+    def wiggle_holding(self, ctx: PluginContext, serial: str) -> Holding | None:
+        """Whether `serial`'s newest wiggle holds now, for its arms as they are; None without the base_wiggle plugin.
+
+        ! `ctx`'s plugin must name base_wiggle in its `uses`.
+        """
+        try:
+            wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        except KeyError:
+            return None
+        return wiggles.holding(ctx, serial)
 
     def run_check(self, ctx: PluginContext, serial: str) -> Check | None:
         """The run chip of `serial`'s last commit: how it ended, else how the follower does; None before a commit."""
@@ -319,9 +345,10 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         """Send the plan to the follower, then record the robot until the follower is done; save it if recorded.
 
         Recording and, committed with Clearance ticked, a clearance start before the send (`commit_clearance`): a
-        soft stop within STOP_DISTANCE, or half the plan's margin when that is below BASE_PLAN_DISTANCE, so a path
-        followed a little off does not trip it; a start already that close refuses it. Not checked against itself: the
-        arms stand still. Refused while the base may not follow a path.
+        soft stop within STOP_DISTANCE, or half the request's margin when that is below BASE_PLAN_DISTANCE, and within
+        half of what the path keeps from each object it comes closer to (`close_parts`), so a path followed a little off
+        does not trip it; a start already that close refuses it. Not checked against itself: the arms stand still.
+        Refused while the base may not follow a path.
         With the robot itself in `unknown_allowed` (Commit's second press), its unknown arms are checked where last
         seen, else stowed.
 
@@ -361,7 +388,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                                                sent_at, rec)
                 scaled_as = getattr(robot.base, "scaled_as", "")
                 line = (f"base path {sent_id} sent to {serial}: {path.length:.2f} m, {len(path.points)} waypoints"
-                        + (f", slowed {scaled_as}" if scaled_as else ""))
+                        + (f", slowed {scaled_as}" if scaled_as else "")
+                        + (f", model {path.follower_model['name']}" if path.follower_model is not None else ""))
                 # * An old follower drives the whole path at the slowest scale: it takes that long.
                 whole = path.speed_scale is not None and scaled_as.startswith("whole path")
                 (ctx.log_warn if whole else ctx.log_info)(line)
@@ -469,16 +497,18 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     # --- --- --- --- --- READING --- --- --- --- ---
 
     def plan_margin(self, plan: Plan[BasePlanRequest]) -> float | None:
-        """How far the path keeps from everything, metres; None for a request with bad settings.
-
-        The smallest margin it kept (`BasePath.margin`), else the request's.
-        """
-        if plan.path is not None and plan.path.margin is not None:
-            return plan.path.margin
+        """How far the path keeps from everything but its `close_parts`: the request's margin; None for bad settings."""
         try:
             return self._algorithm(plan.request)[1].margin
         except ValueError:  # * its plan failed for that reason already
             return None
+
+    def close_parts(self, plan: Plan[BasePlanRequest]) -> tuple[ClosePart, ...]:
+        """The objects the path keeps less from (`BasePath.close`), each against anything of the robot."""
+        if plan.path is None:
+            return ()
+        return tuple(ClosePart(frozenset((object_id,)), kept, f"the robot and {label}")
+                     for object_id, label, kept in plan.path.close)
 
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
         """The request's algorithm (the default for "") and its default settings with the request's values.
@@ -527,6 +557,57 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         return "sim" if ctx.world.robots[serial].base.simulation is not None else "real"
 
 
+def wiggle_mode(path: BasePath) -> str:
+    """How a path planned with a wiggle drives: WIGGLE_MODEL if it goes out with the wiggle's model, else OWN_MODEL."""
+    return WIGGLE_MODEL if path.follower_model is not None else OWN_MODEL
+
+
+def _steering_efficiency(settings) -> float:
+    """The steering efficiency of the follower model `settings` plan with; 1 if it cannot be loaded.
+
+    The search then fails on the same model and says why.
+    """
+    try:
+        return planned_model(settings)["steering_efficiency"]
+    except (FileNotFoundError, ValueError):
+        return 1.0
+
+
+def _wiggle_x_icr(settings) -> float | None:
+    """The xICR a wiggle gave the search: the follower's (`follower_wiggle`), else the true one; None without."""
+    return settings.follower_wiggle[0] if settings.follower_wiggle is not None else settings.true_x_icr
+
+
+def _sent_model(settings, wiggled: float) -> dict | None:
+    """The robot model a wiggled path goes out with (`BaseInterface.send_path`); None if it cannot be loaded.
+
+    The search then fails on the same model and says why.
+    """
+    try:
+        model = planned_model(settings)
+    except (FileNotFoundError, ValueError):
+        return None
+    when = time.strftime("%Y-%m-%d %H:%M", time.localtime(wiggled)) if math.isfinite(wiggled) else "of unknown time"
+    return {"name": f"{settings.follower_model}, wiggle {when}", "x_icr": model["xICR"],
+            "speed_efficiency": model["speed_efficiency"], "steering_efficiency": model["steering_efficiency"],
+            "cmd_delay_sec": model["cmd_delay_sec"]}
+
+
+def _wiggle_record(wiggle: Holding | None, follower_model: dict | None, settings) -> dict | None:
+    """What a plan records of the wiggle it was checked with; None if none held.
+
+    Its time, folder and estimate, how the follower drives, and the xICR the search used.
+    """
+    if wiggle is None or not wiggle.holds:
+        return None
+    measured, found = wiggle.wiggle, wiggle.wiggle.estimate
+    return {"started": measured.started, "folder": None if measured.folder is None else measured.folder.name,
+            "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
+            "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved),
+            "mode": OWN_MODEL if follower_model is None else WIGGLE_MODEL, "model_sent": follower_model,
+            "x_icr_used": _wiggle_x_icr(settings)}
+
+
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:
     """Where a robot's base is now: x, y in metres and yaw in radians, world frame.
 
@@ -548,11 +629,6 @@ def _offset(pose, reference) -> tuple[float, float]:
     return math.hypot(dx, dy), abs(math.atan2(math.sin(pose[2] - reference[2]), math.cos(pose[2] - reference[2])))
 
 
-def kept_margin(distance: float) -> float:
-    """The margin a path keeps from something its start or target is `distance` from: just below, to CLEARANCE_STEP."""
-    return max(0.0, math.floor((distance - 1e-6) / CLEARANCE_STEP) * CLEARANCE_STEP)
-
-
 def close_note(path: BasePath, margin: float) -> str:
     """The plan line's note on a path keeping less from some things; "" if it keeps the margin.
 
@@ -561,130 +637,12 @@ def close_note(path: BasePath, margin: float) -> str:
     """
     if not path.close:
         return ""
-    label, kept = path.close[0]
+    _object_id, label, kept = path.close[0]
     more = f" (and {len(path.close) - 1} more)" if len(path.close) > 1 else ""
     slow = ""
     if path.speed_scale is not None:
         legs = np.hypot(*np.diff(path.points[:, :2], axis=0).T)
         slow_m = float(legs[np.minimum(path.speed_scale[:-1], path.speed_scale[1:]) < 1.0].sum())
         slow = f"; at {path.speed_scale.min() * 100:.0f} % speed or more over {slow_m:.1f} m"
-    return (f"; keeps only {kept * 100:g} cm from {label}{more} (the start or target is that close, or a narrow "
-            f"passage); {margin * 100:g} cm from everything else{slow}")
-
-
-def trace_indices(points: np.ndarray, poses) -> list[int]:
-    """For each pose of a trace of the path through `points`, in order, the index of the waypoint it is at.
-
-    By progress, not position alone: the nearest waypoint in position and heading (TRACE_TURN metres per radian), among
-    those within TRACE_AHEAD of progress beyond the last one matched, the later one on a tie. So a turn on the spot,
-    whose waypoints share a spot, and a path that passes a spot twice keep their order.
-    """
-    points = np.asarray(points, dtype=float)
-    steps = np.hypot(*np.diff(points[:, :2], axis=0).T) + TRACE_TURN * np.abs(np.diff(points[:, 2]))
-    progress = np.concatenate([[0.0], np.cumsum(steps)])
-    out, index = [], 0
-    for pose in poses:
-        last = int(np.searchsorted(progress, progress[index] + TRACE_AHEAD, side="right"))
-        # * At least the next waypoint too: a sparse path (RRT) turns on the spot in one leg, more than TRACE_AHEAD.
-        near = points[index:max(last, index + 2)]
-        turn = np.abs(np.angle(np.exp(1j * (near[:, 2] - pose[2]))))
-        cost = np.hypot(*(near[:, :2] - np.asarray(pose[:2])).T) + TRACE_TURN * turn
-        index += int(len(cost) - 1 - np.argmin(cost[::-1]))
-        out.append(index)
-    return out
-
-
-def end_margins(distances: dict[str, float], narrow: bool) -> dict[str, float]:
-    """The margins kept from what the start or target is already closer to than the plan's margin, by object.
-
-    As much as the end has (`kept_margin`); with a narrow margin (`narrow`), ARRIVAL_SLACK less, but at least half.
-    """
-    out = {}
-    for object_id, distance in distances.items():
-        kept = kept_margin(distance)
-        out[object_id] = max(kept - ARRIVAL_SLACK, kept / 2.0) if narrow else kept
-    return out
-
-
-def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[tuple[float, float, float], str]:
-    """The target to plan to: `goal`, or the nearest pose near it with nearly the most room there.
-
-    Only a target with less room than `margin` moves, within GOAL_SHIFT and GOAL_TURN, and only to a pose with more
-    room; of the poses within GOAL_GIVE of the most room found, the nearest (a degree counts like 5 mm). True
-    distances, worker thread, world synced.
-
-    Returns:
-        tuple: The pose (x, y, yaw), and how it moved for the plan's line ("" if it did not).
-    """
-    goal = tuple(float(value) for value in goal)
-    here, _ = world.nearest(own, goal, margin)
-    if here >= margin - 1e-9:
-        return goal, ""
-    shifts = np.arange(-GOAL_SHIFT, GOAL_SHIFT + 1e-9, GOAL_STEP)
-    turns = np.arange(-GOAL_TURN, GOAL_TURN + 1e-9, GOAL_TURN_STEP)
-    room = [(world.nearest(own, (goal[0] + dx, goal[1] + dy, goal[2] + turn), margin)[0], dx, dy, turn)
-            for dx in shifts for dy in shifts if math.hypot(dx, dy) <= GOAL_SHIFT + 1e-9 for turn in turns]
-    most = max(clear for clear, *_ in room)
-    if most <= here + 1e-9:
-        return goal, ""
-    clear, dx, dy, turn = min((entry for entry in room if entry[0] >= most - GOAL_GIVE - 1e-9),
-                              key=lambda entry: math.hypot(entry[1], entry[2]) + 0.005 * abs(math.degrees(entry[3])))
-    if math.hypot(dx, dy) < 1e-9 and abs(turn) < 1e-9:
-        return goal, ""
-    return ((goal[0] + dx, goal[1] + dy, goal[2] + turn),
-            f"target moved {math.hypot(dx, dy) * 100:.0f} cm, {math.degrees(turn):+.0f}° for room ({here * 100:.0f} "
-            f"cm there, {clear * 100:.0f} cm here)")
-
-
-def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
-             spread: float, abort: threading.Event | None = None) -> BasePath | None:
-    """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
-
-    Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower
-    drives it at the model's xICR and both ends of the range `spread` (`follow.followed`), each traced pose counting for
-    the nearest waypoint: where the robot really drifts, it slows down too. Worker thread, world synced.
-
-    Args:
-        world: The planning world, synced to the plan's snapshot.
-        own: The robot planned for, by id.
-        path: The planned path.
-        margin: The request's margin, metres.
-        kept: Labels the start or target is already closer to, with the margins kept from them.
-        model: The follower model the path was planned with (`crl_husky.base_model.load_model`).
-        spread: How far the true xICR may be from the model's, either way, metres.
-        abort: Ends the measuring early, returning None; None: never.
-
-    Returns:
-        BasePath | None: The path slowed, with its margin and close list; None if aborted.
-    """
-    points = path.points
-    at_points = np.full(len(points), margin)
-    close = dict(kept)
-
-    def note(where) -> None:
-        least, label = world.nearest(own, where, margin)
-        if label is not None:
-            close[label] = min(close.get(label, margin), kept_margin(least))
-
-    for i in range(len(points) - 1):
-        if abort is not None and abort.is_set():
-            return None
-        poses = [tuple(points[i])] + densify([points[i], points[i + 1]], NARROW_STEP, NARROW_STEP)
-        least, where = world.clearance(own, poses, margin)
-        if where is not None:
-            at_points[i:i + 2] = np.minimum(at_points[i:i + 2], least)
-            note(where)
-    x_model = model["xICR"]
-    for icr in sorted({*xicr_range(x_model, spread), x_model}):
-        trace, _ = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
-        poses = thinned(trace, NARROW_STEP, NARROW_STEP)
-        for pose, index in zip(poses, trace_indices(points, poses)):
-            if abort is not None and abort.is_set():
-                return None
-            least, where = world.clearance(own, [tuple(pose)], margin)
-            if where is not None:
-                at_points[index] = min(at_points[index], least)
-                note(where)
-    nearest = tuple(sorted(close.items(), key=lambda item: item[1]))
-    least = min([margin, *close.values()])
-    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest)
+    return (f"; keeps only {kept * 100:g} cm from {label}{more} (the start or target is that close, or a "
+            f"narrow passage); {margin * 100:g} cm from everything else{slow}")

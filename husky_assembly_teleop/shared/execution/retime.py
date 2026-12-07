@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Sequence
 
 import numpy as np
@@ -31,9 +31,12 @@ from ...robot_interface.arm import (JOINT_MOVE_MAX_SPEED, JOINT_MOVE_WAYPOINT_SP
                                     TRAJECTORY_MAX_DURATION, TRAJECTORY_MAX_JOINT_ACCELERATION,
                                     TRAJECTORY_MAX_JOINT_SPEED, TRAJECTORY_MAX_WAYPOINTS, UR_JOINT_LIMITS)
 
-#: The most the controller's cubic may accelerate a joint, rad/s^2: 1.5 times the design acceleration, still below the
-#: arm's own limit (TRAJECTORY_MAX_JOINT_ACCELERATION). Over it, the path is timed again with a lower limit.
-SPLIT_ACCELERATION = 1.5 * JOINT_PATH_MAX_ACCELERATION
+#: The most the controller's cubic may accelerate a joint, rad/s^2: the design acceleration, half the arm's own limit
+#: (TRAJECTORY_MAX_JOINT_ACCELERATION). Over it, the path is timed again with a lower limit.
+SPLIT_ACCELERATION = JOINT_PATH_MAX_ACCELERATION
+#: The acceleration the timing aims at, rad/s^2: half of SPLIT_ACCELERATION, since the cubic between samples
+#: accelerates up to ~1.4 times what the curve asks.
+TARGET_ACCELERATION = 0.5 * SPLIT_ACCELERATION
 #: The furthest any joint of the controller's cubic may be from the planned polyline, radians (max over joints).
 CORNER_CUT = np.radians(0.05)
 #: How far a corner's arc may be from the corner, radians (distance in joint space, so no joint is further).
@@ -57,8 +60,8 @@ _CUT_BATCH = 60_000
 #: Turns below this, radians, are straight (collinear waypoints).
 _STRAIGHT = 1e-9
 #: Rows within this of the last row kept, radians on every joint, repeat it: IK noise, not a corner to stop at. The
-#: path without them is within _SAME of the planned one, so the corner cut is held to CORNER_CUT - _SAME.
-_SAME = 1e-5
+#: path without them is within SAME_ROW of the planned one, so the corner cut is held to CORNER_CUT - SAME_ROW.
+SAME_ROW = 1e-5
 #: Lines and grid intervals shorter than this, radians, are rounding errors and left out.
 _TINY = 1e-9
 
@@ -88,12 +91,29 @@ class Retimed:
     duration: float
     minimum: float
     stops: tuple[int, ...]
-    acceleration: float = JOINT_PATH_MAX_ACCELERATION
+    acceleration: float = TARGET_ACCELERATION
 
     @property
     def times(self) -> np.ndarray:
         """np.ndarray: Seconds from the start of each sample (M,)."""
         return np.linspace(0.0, self.duration, len(self.positions))
+
+    def lasting(self, seconds: float) -> Retimed:
+        """The same samples stretched to last `seconds`, at least `minimum`: velocities divided by the stretch.
+
+        The controller's cubic through stretched samples traces the same curve, slower, so every check of this timing
+        (corner cut, speed, acceleration) holds for it too; only the duration is checked again.
+
+        Raises:
+            RetimeError: If `seconds` is not a number, or it would take over TRAJECTORY_MAX_DURATION.
+        """
+        if not math.isfinite(seconds):
+            raise RetimeError(f"a motion time of {seconds} s")
+        duration = max(float(seconds), self.minimum)
+        if duration > TRAJECTORY_MAX_DURATION:
+            raise RetimeError(f"the move would take {duration:.1f} s, over the {TRAJECTORY_MAX_DURATION:.0f} s a "
+                              f"trajectory may last")
+        return replace(self, velocities=self.velocities * (self.duration / duration), duration=duration)
 
 
 @dataclass(frozen=True)
@@ -252,14 +272,15 @@ class _Curve(AbstractGeometricPath):
 
 
 def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed: float = JOINT_MOVE_MAX_SPEED,
-           max_acceleration: float = JOINT_PATH_MAX_ACCELERATION, spacing: float = SPACING) -> Retimed:
-    """Time a joint path: as fast as the limits allow, or slower to last `duration`.
+           max_acceleration: float = TARGET_ACCELERATION, spacing: float = SPACING) -> Retimed:
+    """Time a joint path: as fast as the limits allow, or that timing stretched to last `duration` (`lasting`).
 
     Args:
         path: Joint rows (N x D), radians; the first is where the arm is.
         duration: Seconds the operator asks for; only longer than the minimum slows the move.
         max_speed: Fastest any joint moves, rad/s.
-        max_acceleration: Largest acceleration of any joint, rad/s^2.
+        max_acceleration: The acceleration any joint is timed with, rad/s^2; the controller's cubic between samples
+            may reach SPLIT_ACCELERATION.
         spacing: Seconds between samples.
 
     Returns:
@@ -276,21 +297,15 @@ def retime(path: Sequence[Sequence[float]], duration: float = 0.0, *, max_speed:
     for share in SLOWER:
         acceleration = share * max_acceleration
         timings = [_topp(curve, max_speed, acceleration) for curve in curves]
-        # * The share is settled at full speed, so `minimum` is the same whatever duration is asked.
-        timed, where = _sample(curves, timings, stops, 0.0, spacing, acceleration)
+        timed, where = _sample(curves, timings, stops, spacing, acceleration)
         _check_size(timed)
         problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
-        if not problem and duration > timed.minimum:
-            # * Checked again at the duration sent: slower samples fall elsewhere on the curve, and so does the cubic.
-            timed, where = _sample(curves, timings, stops, duration, spacing, acceleration)
-            _check_size(timed)
-            problem, cut = _cubic_problem(rows, curves, timed, where, spacing)
         if not problem:
             break
     else:
         raise RetimeError(f"{problem} even at {SLOWER[-1]:.0%} of the acceleration limit")
     _check(timed, rows, cut, spacing)
-    return timed
+    return timed.lasting(duration)
 
 
 def constant_speed(path: Sequence[Sequence[float]], duration: float,
@@ -385,7 +400,7 @@ def executed_limits(positions: np.ndarray, velocities: np.ndarray, step: float) 
 # --- --- --- --- --- STEPS --- --- --- --- ---
 
 def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
-    """The path without repeated rows (within _SAME), checked: at least two rows, finite, within the UR joint limits.
+    """The path without repeated rows (within SAME_ROW), checked: at least two rows, finite, within the UR joint limits.
 
     The last row stays exactly the path's end. Rows a hair apart would make a corner too tight to round: a stop.
 
@@ -406,10 +421,10 @@ def _distinct(path: Sequence[Sequence[float]]) -> np.ndarray:
         raise RetimeError(f"row {row} puts joint {column} at {rows[row, column]:.3f} rad, past the UR limits")
     kept = [rows[0]]
     for row in rows[1:]:
-        if np.max(np.abs(row - kept[-1])) > _SAME:
+        if np.max(np.abs(row - kept[-1])) > SAME_ROW:
             kept.append(row)
     if len(kept) < 2 and np.max(np.abs(rows[-1] - rows[0])) > _TINY:
-        # * A move under _SAME on every joint (a servo's last correction) is still a move: its two ends.
+        # * A move under SAME_ROW on every joint (a servo's last correction) is still a move: its two ends.
         kept.append(rows[-1])
     if len(kept) < 2:
         raise RetimeError("the path does not move")
@@ -476,17 +491,16 @@ def _topp(curve: _Curve, speed: float, acceleration: float) -> _Timing:
                    np.concatenate([[0.0], np.cumsum(seconds)]))
 
 
-def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], duration: float, spacing: float,
+def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], spacing: float,
             acceleration: float) -> tuple[Retimed, list[np.ndarray]]:
-    """Sample every stretch every `spacing` seconds, each a whole number of steps, slower to last `duration`.
+    """Sample every stretch every `spacing` seconds at full speed, each a whole number of steps.
 
     Returns:
         tuple[Retimed, list[np.ndarray]]: The timed path, and each stretch's samples' curve lengths (its first sample,
             the stop shared with the stretch before, included).
     """
     fastest = np.array([timing.times[-1] for timing in timings])
-    slower = max(1.0, duration / float(np.sum(fastest)))
-    counts = [max(int(math.ceil(slower * seconds / spacing - 1e-9)), 1) for seconds in fastest]
+    counts = [max(int(math.ceil(seconds / spacing - 1e-9)), 1) for seconds in fastest]
     positions, velocities, where = [curves[0].start_row[None]], [np.zeros((1, curves[0].dof))], []
     for curve, timing, seconds, count in zip(curves, timings, fastest, counts):
         scale = seconds / (count * spacing)
@@ -497,8 +511,8 @@ def _sample(curves: list[_Curve], timings: list[_Timing], stops: list[int], dura
         positions.append(stretch[1:])
         velocities.append(speed[1:])
         where.append(s)
-    minimum = sum(max(int(math.ceil(seconds / spacing - 1e-9)), 1) for seconds in fastest) * spacing
-    timed = Retimed(np.concatenate(positions), np.concatenate(velocities), sum(counts) * spacing, minimum,
+    seconds = sum(counts) * spacing
+    timed = Retimed(np.concatenate(positions), np.concatenate(velocities), seconds, seconds,
                     tuple(stops), acceleration)
     return timed, where
 
@@ -526,8 +540,8 @@ def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: l
     Each interval between samples is measured at points at most about _CUT_STEP apart, against the polyline's
     segments beside its stretch of curve, with a margin. Fewer segments can only overstate the distance. Between two
     points the cubic is at most half their gap plus its bend (dt^2 * SPLIT_ACCELERATION / 8, checked first) from
-    either, which is added; so is _SAME, for the repeated rows `_distinct` left out. Intervals are measured a batch at
-    a time (Exec times the path on the monitor's loop).
+    either, which is added; so is SAME_ROW, for the repeated rows `_distinct` left out. Intervals are measured a batch
+    at a time, so memory stays bounded.
     """
     p, v = timed.positions, timed.velocities
     worst, sample = 0.0, 0
@@ -566,7 +580,7 @@ def _corner_cut(rows: np.ndarray, curves: list[_Curve], timed: Retimed, where: l
             worst = max(worst, float(np.max(np.max(np.min(off, axis=2), axis=1) + gap / 2.0)))
             first += size
         sample += len(s) - 1
-    return worst + _SAME
+    return worst + SAME_ROW
 
 
 def _check_size(timed: Retimed) -> None:

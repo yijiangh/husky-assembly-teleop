@@ -1840,10 +1840,11 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * Another configuration than the process's: the operator checks the preview, and it moves slower.
             self.traj_time = fallback_time(self.traj_time, DEFAULT_TRAJ_TIME[part.routine])
             warnings += (fallback_warning(skip + 1, self.traj_time),)
-        # * The path's shape, as planned and checked, not one timing's 0.2 s samples of it.
+        # * The path's shape, as planned and checked, with its full-speed timing: Exec stretches it to the motion time.
+        #   The contract's path is any `TimedPath`; one without a timing is timed by Exec.
         rows = plan.path.waypoints
         route = arm_path_route(action.robot, part.routine, names, rows, ARM_PLANNER, goal_joints=dict(zip(names, goal)),
-                               warnings=warnings)
+                               warnings=warnings, timing=getattr(plan.path, "timing", None))
         timed = timed_route(route, self.traj_time)
         if isinstance(timed, str):
             raise RuntimeError(timed)
@@ -2268,6 +2269,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._playing = False
         elif self._playing and self._played_at is not None:
             self.procedure.preview = min(self.procedure.preview + now - self._played_at, path.duration)
+            # * Playing keeps the ghost, but is no new use: it never takes the ghosts back from a plugin used since.
+            self._shown = (id(path), self.procedure.preview)
+            self._used.keep()
             self._playing = self.procedure.preview < path.duration
         self._played_at = now
 

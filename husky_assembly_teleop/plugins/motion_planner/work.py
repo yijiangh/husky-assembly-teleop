@@ -21,6 +21,7 @@ from ...shared.assembly_planning.mirrors import MirrorPool
 from ...shared.assembly_planning.route_result import GoalCheck, RouteResult
 from ...shared.assembly_planning.scene_for import scene_for
 from ...shared.assembly_planning.servo_route import ServoStep, plan_servo_step
+from ...shared.assembly_planning.step_plan import with_timing
 from ...shared.assembly_planning.tamp_route import check_goal, plan_movement
 from ...shared.motion_planner_contract import CollisionReport, MotionPlanRequest
 from ...shared.process_scene.scene_bodies import live_ids
@@ -38,7 +39,8 @@ def run_plan(pool: MirrorPool, request: MotionPlanRequest, abort: threading.Even
         log: Gets the planners' fallback lines.
 
     Returns:
-        RouteResult: The plan, or a failed result with the reason (routine None if it failed before classifying).
+        RouteResult: The plan, timed at full speed (`with_timing`), or a failed result with the reason (routine None
+            if it failed before classifying).
     """
     started = time.monotonic()
     # * The pool's tree records this plan's free searches; the last plan's trees go now.
@@ -47,12 +49,13 @@ def run_plan(pool: MirrorPool, request: MotionPlanRequest, abort: threading.Even
         tree.clear()
     try:
         serial = _acting(request, abort)
-        return plan_movement(pool.mirror(serial), request.loaded, request.step, request.snapshot, request.robots,
-                             transfer_as_free=request.transfer_as_free,
-                             ignore_built=request.ignore_built, obstacles_collide=request.obstacles_collide,
-                             goal_joints=request.goal_joints, goal_poses=request.goal_poses,
-                             linear_step=request.linear_step, search=request.search, abort=abort, log=log,
-                             tree=tree, ik_skip=request.ik_skip)
+        # * Timed here, at full speed, so the preview and Exec stretch it to their motion time (`timed_route`).
+        return with_timing(plan_movement(pool.mirror(serial), request.loaded, request.step, request.snapshot,
+                                         request.robots, transfer_as_free=request.transfer_as_free,
+                                         ignore_built=request.ignore_built, obstacles_collide=request.obstacles_collide,
+                                         goal_joints=request.goal_joints, goal_poses=request.goal_poses,
+                                         linear_step=request.linear_step, search=request.search, abort=abort, log=log,
+                                         tree=tree, ik_skip=request.ik_skip))
     except Exception as error:
         return RouteResult(MovementResult("failed", _reason(error)), None, seconds=time.monotonic() - started)
 

@@ -1,6 +1,7 @@
 """The base's own guards: no command that is not finite, no path it may not follow, no twist on a stale controller."""
 
 import itertools
+import re
 import math
 from collections import deque
 from types import SimpleNamespace
@@ -39,7 +40,7 @@ def _base() -> BaseInterface:
     base.state.controllers.active, base.state.controllers.last_update_time = PLATFORM_VELOCITY_CONTROLLER, NOW
     base.controllers = Controllers(base.state.controllers, "/a200_0804", base._node)
     base._cmd_vel, base._base_path, base._path_ids = Publisher(), Publisher(), itertools.count(1)
-    base._scaled_path, base.scaled_as = Publisher(), ""
+    base._scaled_path, base._model_path, base.scaled_as = Publisher(), Publisher(), ""
     base.twists_sent, base.paths_sent = Event("x_twist"), Event("x_path")
     return base
 
@@ -210,3 +211,103 @@ def test_a_stop_also_goes_after_scaled_paths():
     base.stop_path()
     (plain,), (scaled,) = base._base_path.sent, base._scaled_path.sent
     assert len(plain.x) == 0 and len(scaled.path.x) == 0 and list(scaled.speed_scale) == []
+
+
+#: A robot model every check lets through: Cindy's with a wiggle's xICR and steering efficiency.
+MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "speed_efficiency": 0.97,
+         "steering_efficiency": 1.1, "cmd_delay_sec": 0.1}
+
+
+class StandInModel:
+    """BasePathModel's fields, for a build of crl_husky_msgs without it."""
+
+    def __init__(self):
+        """Empty, as a new message is."""
+        self.path, self.speed_scale, self.model = None, [], ""
+        self.x_icr = self.speed_efficiency = self.steering_efficiency = self.cmd_delay_sec = 0.0
+
+
+@pytest.fixture(name="modelled")
+def modelled_fixture(monkeypatch):
+    """The base module's BasePathModel: the real one if this build has it, else the stand-in."""
+    import husky_assembly_teleop.robot_interface.base as module
+    if module.BasePathModel is None:
+        monkeypatch.setattr(module, "BasePathModel", StandInModel)
+    return module.BasePathModel
+
+
+def test_a_model_goes_out_with_its_path_and_scales_to_a_follower_that_takes_one(modelled):
+    """Only on base_path_model, the model's values as given; the observer's command file keeps the model."""
+    base = _base()
+    base._model_path.subscribers = base._scaled_path.subscribers = 1
+    paths = []
+    base.paths_sent.attach(paths.append)
+    assert base.takes_model
+    base.send_path([0.0, 1.0], [0.0, 0.0], [0.0, 0.0], None, 0.2, 0.3, [1.0, 0.25], model=MODEL)
+    sent, = base._model_path.sent
+    assert isinstance(sent, modelled) and paths[0].message is sent
+    assert not base._base_path.sent and not base._scaled_path.sent and base.scaled_as == "per pose"
+    assert list(sent.path.x) == [0.0, 1.0] and list(sent.speed_scale) == [1.0, 0.25] and sent.model == MODEL["name"]
+    assert {name: getattr(sent, name) for name in MODEL if name != "name"} == {
+        name: value for name, value in MODEL.items() if name != "name"}
+    base.send_path(*PATH)
+    assert len(base._base_path.sent) == 1 and len(base._model_path.sent) == 1, "a path without a model goes plain"
+
+
+@pytest.mark.parametrize("follower", ["takes none", "message type not built"])
+def test_a_model_never_goes_out_as_a_plain_path(follower):
+    """No subscriber on base_path_model, or no such message: refused, nothing sent on any topic."""
+    base = _base()
+    if follower == "message type not built":
+        base._model_path = None
+    heard = []
+    base.paths_sent.attach(heard.append)
+    assert not base.takes_model
+    with pytest.raises(ValueError, match="takes no robot model"):
+        base.send_path(*PATH, model=MODEL)
+    assert not base._base_path.sent and not base._scaled_path.sent and not heard
+    assert base._model_path is None or not base._model_path.sent
+
+
+@pytest.mark.parametrize("change, why", [
+    ({"x_icr": 0.6}, "x_icr 0.6 is outside -0.5 to 0.5"),
+    ({"steering_efficiency": 2.5}, "steering_efficiency 2.5 is outside"),
+    ({"speed_efficiency": 0.1}, "speed_efficiency 0.1 is outside"),
+    ({"cmd_delay_sec": -0.1}, "cmd_delay_sec -0.1 is outside"),
+    ({"x_icr": math.nan}, "x_icr nan is outside"),
+    ({"name": None, "x_icr": None}, "holds a name and"),
+    ({"wheel_base": 0.5}, "holds a name and"),
+])
+def test_a_model_the_follower_would_refuse_is_refused_before_sending(change, why, modelled):
+    """Values outside the follower's MODEL_RANGES, or not exactly its four: refused here, nothing sent."""
+    base = _base()
+    base._model_path.subscribers = 1
+    model = {name: value for name, value in {**MODEL, **change}.items() if value is not None}
+    with pytest.raises(ValueError, match=re.escape(why)):
+        base.send_path(*PATH, model=model)
+    assert not base._model_path.sent and not base._base_path.sent
+
+
+def test_a_stop_also_goes_after_model_paths(modelled):
+    """With a follower on base_path_model, a stop goes out there too, so it never overtakes a path with a model."""
+    base = _base()
+    base._model_path.subscribers, base._path_id = 1, 5
+    base.stop_path()
+    (plain,), (modelled_stop,) = base._base_path.sent, base._model_path.sent
+    assert len(plain.x) == 0 and len(modelled_stop.path.x) == 0 and modelled_stop.path.id == 5
+
+
+def test_the_real_message_carries_the_model():
+    """With crl_husky_msgs' BasePathModel built: the message the follower gets, and the follower's own ranges."""
+    import husky_assembly_teleop.robot_interface.base as module
+    if module.BasePathModel is None:
+        pytest.skip("this build's crl_husky_msgs has no BasePathModel")
+    from crl_husky.pure_pursuit import MODEL_RANGES
+    assert module.MODEL_RANGES is MODEL_RANGES
+    base = _base()
+    base._model_path.subscribers = 1
+    base.send_path(*PATH, [1.0, 0.5], model=MODEL)
+    sent, = base._model_path.sent
+    assert type(sent) is module.BasePathModel and list(sent.speed_scale) == [1.0, 0.5]
+    assert (sent.model, sent.x_icr, sent.steering_efficiency) == (MODEL["name"], -0.141, 1.1)
+    assert list(sent.path.t) == [0.0, 2.0] and sent.path.header.frame_id == "mocap_world"

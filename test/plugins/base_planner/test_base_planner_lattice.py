@@ -16,10 +16,14 @@ from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import (MIN_D
                                                                            _merged, _sent, _settled, _to_base,
                                                                            _to_centre, plan)
 from husky_assembly_teleop.plugins.base_planner.follow import followed, thinned, xicr_range
-from husky_assembly_teleop.plugins.base_planner.path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE
+from husky_assembly_teleop.plugins.base_planner.path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE,
+                                                             timed_path)
 from husky_assembly_teleop.plugins.base_planner.tasks import PASSAGE_ANGLE, WHEELS, Task, along, passage, to_lab
-from husky_assembly_teleop.plugins.base_planner.planner_plugin import (GOAL_SHIFT, GOAL_TURN, kept_margin, narrowed,
-                                                                       roomier_goal)
+from husky_assembly_teleop.plugins.base_planner.planner_plugin import (GOAL_SHIFT, GOAL_TURN, BasePlannerPlugin,
+                                                                       kept_margin, narrowed, roomier_goal)
+from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
+from husky_assembly_teleop.shared.planner.plan import Plan
+from husky_assembly_teleop.world.clearance import STOP_DISTANCE
 from scaffolding_assembly_core.geometry import Pose, box_geometry
 from scaffolding_assembly_core.scene import Body
 from test_base_planner_rrt import POST, _holding_bar, _snapshot, alice, robots, world  # noqa: F401  (fixtures)
@@ -477,10 +481,33 @@ def test_parks_in_a_passage_only_the_narrow_margin_fits_and_slows_there(world, r
     np.testing.assert_allclose(result.path.start[:2], start[:2], atol=1e-6)
     for pose in result.path.points:
         assert world.hit_by(alice, tuple(pose), narrow - 0.005) is None
-    slow = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
+    slow, _ = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
     assert slow.speed_scale is not None and slow.speed_scale.min() < 1.0 and slow.speed_scale[0] == 1.0
     assert narrow - 0.01 <= slow.margin < margin and slow.close
     assert slow.duration > result.path.duration
+
+
+@pytest.mark.safety
+def test_a_path_between_two_posts_keeps_each_closer_and_each_gets_its_own_clearance(world, robots, alice):  # noqa: F811
+    """Posts 6 and 7 cm either side of a straight drive: both are listed, not only the nearer, each with half its own.
+
+    What a drive passes closer than its margin but leaves out would trip the usual 5 cm stop.
+    """
+    left = _box_at_gap(world, robots, alice, "left", (0.0, -3.0, 0.0), 0.06, (0.0, -1.0))
+    right = _box_at_gap(world, robots, alice, "right", (0.0, -3.0, 0.0), 0.07, (0.0, 1.0))
+    world.sync(_snapshot(robots, [left, right]))
+    path = timed_path([(-1.5, -3.0, 0.0), (1.5, -3.0, 0.0)])
+    slow, _ = narrowed(world, alice, path, 0.10, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
+    kept = {object_id: margin for object_id, _label, margin in slow.close}
+    assert set(kept) == {left.id, right.id} and kept[left.id] <= 0.06 and kept[right.id] <= 0.07
+    assert {label for _id, label, _margin in slow.close} == {"left", "right"}
+    assert [margin for *_names, margin in slow.close] == sorted(kept.values()), "closest first"
+    plan = Plan(1, BasePlanRequest("0804", (1.5, -3.0, 0.0)), "ready", path=slow)
+    planner = BasePlannerPlugin()
+    assert planner.stop_distance(plan) == STOP_DISTANCE
+    assert planner.pair_stops(plan) == {frozenset({left.id}): kept[left.id] / 2,
+                                        frozenset({right.id}): kept[right.id] / 2}
+    assert "everything else keeps the usual 5 cm" in planner.close_note(plan)
 
 
 @pytest.mark.slow

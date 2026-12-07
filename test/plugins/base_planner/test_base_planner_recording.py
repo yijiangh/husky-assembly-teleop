@@ -10,6 +10,7 @@ from crl_husky.base_model import load_model
 from husky_assembly_teleop.plugins.base_planner.algorithms import ALGORITHMS, Debug
 from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Settings, plan
 from husky_assembly_teleop.experiments.base_planner.analysis import analyse
+from husky_assembly_teleop.experiments.base_planner.report import settings_line
 from husky_assembly_teleop.plugins.base_planner.algorithms.base import FOLLOWER_MODEL
 from husky_assembly_teleop.plugins.base_planner.follow import DEVIATED, EXACT, XICR_SPREAD, model_groups
 from husky_assembly_teleop.plugins.base_planner.recording import (attempt_folder, load_description,
@@ -103,3 +104,9 @@ def test_model_groups_drive_the_exact_model_first_then_the_deviated_ones():
     assert [(group, x_icr) for group, x_icr, _, _ in drives] == \
         [(EXACT, model["xICR"]), (DEVIATED, model["xICR"] - XICR_SPREAD), (DEVIATED, model["xICR"] + XICR_SPREAD)]
     assert all(why == "" and trace[-1][0] > 0.9 for _, _, trace, why in drives)
+
+
+def test_a_plans_settings_line_leaves_unset_values_out():
+    """No "true_x_icr None" in every plan's title; a set value shows."""
+    assert settings_line({"x_icr_spread": 0.05, "true_x_icr": None, "follower_wiggle": None}) == "x_icr_spread 0.05"
+    assert settings_line({"follower_wiggle": [-0.141, 1.1]}) == "follower_wiggle -0.141..1.1"

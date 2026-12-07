@@ -57,6 +57,11 @@ class RecentUse:
         self._at = time.monotonic()
         RecentUse._latest = self
 
+    def keep(self) -> None:
+        """Restart the timeout while what it shows still moves (a preview playing); never takes over from another."""
+        if RecentUse._latest is self:
+            self._at = time.monotonic()
+
     @property
     def active(self) -> bool:
         """bool: Whether this was touched last of all, within `timeout` seconds if one is set."""

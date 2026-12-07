@@ -6,10 +6,11 @@
 #
 # Usage: lab_tmux.sh real
 #        lab_tmux.sh fake <scratch drive>    the fake lab's copy of the Drive (fake_lab_short_manual.md 1.4)
+# Both can run at once: separate domains and routers, and the fake lab's monitor on port 8090, the real one's on 8080.
 
 set -e
 monitor="ros2 launch husky_assembly_teleop monitor.launch.py robots:=\"alice belle cindy\" \
-plugins:=\"assembly_steps doc assembly_guide robot_control base_planner_panel arm_planner_panel obstacles\""
+plugins:=\"assembly_steps doc assembly_guide robot_control base_wiggle base_planner_panel arm_planner_panel obstacles\""
 
 # * Each pane: its name, then the command typed into it; `|now` after it runs it at once (a robot's login: it starts
 #   nothing on her, and her launch waits for her arms). The keepalives survive a short Wi-Fi drop.
@@ -29,7 +30,8 @@ case "$1" in
           setup="crl_ros_source 70; export ZENOH_CONFIG_OVERRIDE='connect/endpoints=[\"tcp/127.0.0.1:7470\"];scouting/multicast/enabled=false'"
           panes=(
               "router|ZENOH_CONFIG_OVERRIDE='listen/endpoints=[\"tcp/127.0.0.1:7470\"];connect/endpoints=[];scouting/multicast/enabled=false' ros2 run rmw_zenoh_cpp rmw_zenohd"
-              "monitor|$monitor process_directory:=data_design_study/261008_2ModulesDemo_purged_process drive_root:=$drive"
+              "monitor|$monitor process_directory:=data_design_study/261008_2ModulesDemo_purged_process drive_root:=$drive \
+viser_port:=8090"
               "relay|ros2 launch husky_assembly_teleop mocap.launch.py sim:=true drive_root:=$drive"
               "robots|ros2 launch husky_assembly_teleop sim.launch.py robot:=all fake_motive:=true"
               "checks|ros2 node list") ;;
@@ -37,6 +39,8 @@ case "$1" in
 esac
 
 if ! tmux has-session -t "=$session" 2>/dev/null; then
+    # ! A session left half built (Ctrl-C, an error) would be re-attached next time without its commands: remove it.
+    trap 'tmux kill-session -t "=$session" 2>/dev/null' EXIT
     # * Built at this terminal's size: a resize on attach makes bash redraw the long typed commands in the wrong place.
     if [ -t 1 ]; then size=(-x "$(tput cols)" -y "$(tput lines)"); else size=(-x 220 -y 60); fi
     ids=()
@@ -56,11 +60,13 @@ if ! tmux has-session -t "=$session" 2>/dev/null; then
     sleep 1  # the shells' prompts first
     # ! The command is typed only once the setup is done and the screen cleared (each pane signals its channel):
     #   keys typed while the setup runs are echoed where its output is, and then drawn again at the prompt.
+    #   The channels are this run's own: tmux keeps a signal nobody waited for, which would end a later wait early.
+    channel="${session}_$$_$(date +%s)"
     for i in "${!panes[@]}"; do
-        tmux send-keys -t "${ids[i]}" "$setup; clear; tmux wait-for -S ${session}_${i}" Enter
+        tmux send-keys -t "${ids[i]}" "$setup; clear; tmux wait-for -S ${channel}_${i}" Enter
     done
     for i in "${!panes[@]}"; do
-        timeout 60 tmux wait-for "${session}_${i}" || echo "$0: pane ${panes[i]%%|*}: setup not done after 60 s" >&2
+        timeout 60 tmux wait-for "${channel}_${i}" || echo "$0: pane ${panes[i]%%|*}: setup not done after 60 s" >&2
     done
     sleep 0.5  # the prompts after the clear
     for i in "${!panes[@]}"; do
@@ -69,6 +75,7 @@ if ! tmux has-session -t "=$session" 2>/dev/null; then
         [ "$command" = "${command%|now}" ] || tmux send-keys -t "${ids[i]}" Enter
     done
     tmux select-pane -t "${ids[0]}"
+    trap - EXIT
 fi
 if [ -n "$TMUX" ]; then
     tmux switch-client -t "=$session"

@@ -292,6 +292,11 @@ def test_the_b20_servo_chain_on_the_real_plugins(tmp_path, monkeypatch):
     async def scenario():
         await lab.opened()
         assert lab.run.view.current == ("B20_J", transfer) and lab.run.view.folder is None
+        # * The run opens with its first record, on a task: open it before the step, as a lab run always is. Else, on a
+        #   loaded machine, the fake robots (on fake time) end the servo before its folder exists to name its record.
+        lab.run.request_record("chain_start")
+        await lab.written()
+        assert lab.run.view.folder is not None
         # * Three prompts: the bar placed and clamped, the servo's "no usable MoCap fit of B20" (no markers yet),
         #   its pass 1.
         prompts = await lab.run_step(shift_at=1)

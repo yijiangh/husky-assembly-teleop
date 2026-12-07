@@ -47,7 +47,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     held = record.get("routine") in HELD and {"left_ur_arm", "right_ur_arm"} <= set(command["arms"])
     urdf = robot_config_from_serial(record["serial"], DATA).model.urdf
     sent_names = [name for arm in command["arms"] for name in arm_joint_names(arm)]
-    # * Records from before the timing kept its acceleration limit are judged against the default.
+    # * Records from before the timing kept its acceleration limit were timed for JOINT_PATH_MAX_ACCELERATION.
     assumed = "" if "acceleration" in command else ", limit assumed"
     sent = profile(np.hstack([command["positions"][arm] for arm in command["arms"]]),
                    np.hstack([command["velocities"][arm] for arm in command["arms"]]),

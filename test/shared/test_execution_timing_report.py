@@ -11,9 +11,9 @@ from planning_fixtures import robot_config
 from repo_paths import REPO
 from scipy.interpolate import CubicHermiteSpline
 
-from husky_assembly_teleop.robot_interface.arm import JOINT_PATH_MAX_ACCELERATION
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
-from husky_assembly_teleop.shared.execution.retime import constant_speed, cubic_accelerations, retime
+from husky_assembly_teleop.shared.execution.retime import (TARGET_ACCELERATION, constant_speed, cubic_accelerations,
+                                                           retime)
 from husky_assembly_teleop.shared.execution.send import motion_command
 from husky_assembly_teleop.shared.execution.timing_report import (GRASP_POINTS, draw, grasp_error, profile, summary,
                                                                   with_cubic)
@@ -68,12 +68,12 @@ def test_turning_the_right_wrist_turns_the_grasp_by_as_much():
 
 
 def test_a_held_transfer_timed_now_has_no_rest_and_keeps_its_grasp_within_half_a_millimetre():
-    """B35: no rest inside, mostly held back by the speed limit, the two tool0 frames within 0.5 mm of their grasp."""
+    """B35: no rest inside, the two tool0 frames within 0.5 mm of their grasp."""
     plan = json.loads(B35_J_TRANSFER.read_text())
     timed = retime(plan["rows"])
     timing = profile(timed.positions, timed.velocities, timed.duration, plan["joint_names"],
                      robot_config("0806").model.urdf, max_acceleration=timed.acceleration)
-    assert timing.rests == () and timing.limit.count("speed") > len(timing.limit) / 2 and "" not in timing.limit
+    assert timing.rests == ()
     assert timing.grasp_mm is not None and 0.0 < timing.grasp_mm.max() < 0.5 and timing.grasp_deg.max() < 0.05
     assert len(timing.grasp_mm) == len(timed.positions) + (len(timed.positions) - 1) * GRASP_POINTS
     lines = summary(timing)
@@ -81,10 +81,10 @@ def test_a_held_transfer_timed_now_has_no_rest_and_keeps_its_grasp_within_half_a
 
 
 def test_a_timing_at_a_lower_acceleration_is_held_back_by_it_when_told_so():
-    """Timed at half the acceleration limit: against that it is acceleration-bound, against the full one neither."""
+    """Timed at half the target acceleration: against that it is acceleration-bound, against the target neither."""
     path = np.zeros((2, 6))
     path[1, 0] = 0.3
-    timed = retime(path, max_acceleration=JOINT_PATH_MAX_ACCELERATION / 2)
+    timed = retime(path, max_acceleration=TARGET_ACCELERATION / 2)
     told = profile(timed.positions, timed.velocities, timed.duration, ONE_ARM, max_acceleration=timed.acceleration)
     untold = profile(timed.positions, timed.velocities, timed.duration, ONE_ARM)
     assert told.limit.count("acceleration") > len(told.limit) / 2

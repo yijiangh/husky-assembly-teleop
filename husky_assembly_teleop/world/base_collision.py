@@ -6,6 +6,8 @@ BaseCollisionWorld: what a robot base at a floor pose comes near, in a private P
 * What a robot holds (`held_bodies`) moves with it and is checked with it; contact between the two is left out, as
   driving never changes it. `self_hit` checks a robot against itself instead: link against link, tool against arm,
   and what it holds against the rest of it.
+* A clearance's `pair_margins` give single pairs their own, smaller margin (`pair_margin`): a planner's ids name them,
+  a robot id standing for all its links and mounted tools (`covers`).
 ! Worker thread only: construct it anywhere, but sync, check and close on one worker. A mirror belongs to one thread.
 ! Use raw `p` calls with `physicsClientId`: `pp.CLIENT` is one global shared by the whole process.
 """
@@ -16,12 +18,13 @@ import math
 import xml.etree.ElementTree as ET
 from itertools import combinations
 from pathlib import Path
+from typing import Mapping
 
 import numpy as np
 import pybullet as p
 
 from scaffolding_assembly_core.geometry import Pose, compose, invert
-from scaffolding_assembly_core.ids import TRACKED, link_id
+from scaffolding_assembly_core.ids import ROBOTS, TOOLS, TRACKED, link_id
 from scaffolding_assembly_core.mirrors.pybullet import PyBulletMirror
 from scaffolding_assembly_core.robot import RobotModel
 from scaffolding_assembly_core.scene import Attachment, Scene
@@ -47,6 +50,62 @@ def held_bodies(snapshot: Scene, robot: str) -> list[str]:
         return None
 
     return [body_id for body_id in snapshot.bodies if holder(body_id, frozenset()) == robot]
+
+
+def covers(part: str, object_id: str) -> bool:
+    """Whether a planner's part id names one side of a contact: the same id, or a robot id for its links and tools.
+
+    Args:
+        part: A link, tool, body or robot id, as a planner names a part.
+        object_id: One side of a contact, as the world names it (`Contact.pair`): a link, tool or body id.
+    """
+    if part == object_id:
+        return True
+    kind, _, name = part.partition("/")
+    return kind == ROBOTS and "/" not in name and object_id.startswith((f"{part}/", f"{TOOLS}/{name}/"))
+
+
+def pair_margin(pair_margins: Mapping[frozenset[str], float], pair: tuple[str, str], margin: float) -> float:
+    """The margin a pair of ids keeps: its own from `pair_margins`, the largest where several name it; else `margin`.
+
+    A key of two ids names a pair, a key of one id that object against anything. Never more than `margin`.
+
+    Args:
+        pair_margins: Margins by the ids they name (`covers`), metres.
+        pair: The two sides of a contact (`Contact.pair`).
+        margin: The margin of every other pair, metres.
+    """
+    a, b = pair
+
+    def names(key: frozenset[str]) -> bool:
+        if len(key) == 1:
+            (part,) = key
+            return covers(part, a) or covers(part, b)
+        first, second = sorted(key)
+        return (covers(first, a) and covers(second, b)) or (covers(first, b) and covers(second, a))
+
+    own = [value for key, value in pair_margins.items() if names(key)]
+    return min(margin, max(own)) if own else margin
+
+
+def arm_prefix(flange: str) -> str:
+    """The name prefix of the links of the arm a flange ends, e.g. "left_ur_arm_tool0" -> "left_ur_arm_".
+
+    ! A tool and its own arm's links count only on contact (`BaseCollisionWorld.self_hit`): a gripper sits within a
+      centimetre of its own wrist by design.
+    """
+    return f"{flange.rsplit('_', 1)[0]}_"
+
+
+def names_part(snapshot: Scene, part: str) -> bool:
+    """Whether a planner's part id names something in `snapshot`: a robot, its link or mounted tool, or a body."""
+    if part in snapshot.bodies or part in snapshot.robots:
+        return True
+    robot_part, _, link = part.rpartition("/")
+    robot = snapshot.robots.get(robot_part)
+    if robot is not None and link in robot.model.links:
+        return True
+    return any(tool.id == part for robot in snapshot.robots.values() for tool in robot.model.tools.values())
 
 
 class BaseCollisionWorld:
@@ -126,7 +185,8 @@ class BaseCollisionWorld:
         hit = self._hit(own, pose, margin)
         return self.snapshot.label(hit[1]) if hit is not None else None
 
-    def collision_hit(self, own: str, margin: float, where: str, pose=None) -> CollisionHit | None:
+    def collision_hit(self, own: str, margin: float, where: str, pose=None,
+                      pair_margins: Mapping[frozenset[str], float] | None = None) -> CollisionHit | None:
         """Everything robot `own`, or what it holds, comes within `margin` of, where the last `sync` or `pose` put it.
 
         Args:
@@ -134,10 +194,11 @@ class BaseCollisionWorld:
             margin: Distance below which a pair counts, metres.
             where: What the robot was doing, for the hit's message.
             pose: (x, y, yaw) to place the robot at first, with what it holds; None: where the last `sync` put it.
+            pair_margins: Single pairs' own margins, below `margin` (`pair_margin`); none by default.
 
         Returns:
             CollisionHit | None: Every such pair, robot or held body first, with its closest contact; None if clear.
-                Its scene has the robot at `pose`.
+                Its scene has the robot at `pose`; its margin is the first pair's.
 
         Raises:
             ValueError: If the robot cannot be checked, e.g. a joint is not measured (`RobotObject.acting_problems`).
@@ -147,6 +208,12 @@ class BaseCollisionWorld:
         parts = self._parts(own)
         candidates = [object_id for object_id in self._footprints if object_id not in parts]
         pairs = tuple((part, other) for part in parts for other in self.mirror.collisions(part, margin, candidates))
+        pair_margins = pair_margins or {}
+        contacts = tuple(self._contact(pair, margin, pair_margins) for pair in pairs)
+        if pair_margins:
+            # * Only pairs with a contact within its own margin: a pair kept closer may be nearer than `margin`.
+            pairs, contacts = tuple(pairs[i] for i, contact in enumerate(contacts) if contact is not None), \
+                tuple(contact for contact in contacts if contact is not None)
         if not pairs:
             return None
         snapshot = self.snapshot if pose is None else self._scene_at(own, pose)
@@ -156,8 +223,8 @@ class BaseCollisionWorld:
                             and not object_id.startswith(f"{TRACKED}/")
                             and any(not getattr(shape, "convex", True)
                                     for shape in snapshot.bodies[object_id].geometry.collision))
-        return CollisionHit(snapshot, own, where, pairs, tuple(self._contact(pair, margin) for pair in pairs),
-                            concave=concave, margin=margin)
+        first = margin if contacts[0] is None else pair_margin(pair_margins, contacts[0].pair, margin)
+        return CollisionHit(snapshot, own, where, pairs, contacts, concave=concave, margin=first)
 
     def _scene_at(self, own: str, pose) -> Scene:
         """A copy of the synced snapshot with robot `own` at a floor pose (x, y, yaw), as `_place` puts it."""
@@ -173,8 +240,12 @@ class BaseCollisionWorld:
     #   points but keeps only the other side's id; they repeat its private naming (`_names`: robot links, and each
     #   mounted tool as a "<flange>_tool" link).
 
-    def _contact(self, pair: tuple[str, str], margin: float) -> Contact | None:
-        """The closest contact of a pair within `margin`, allowed contacts left out; None if PyBullet finds none."""
+    def _contact(self, pair: tuple[str, str], margin: float,
+                 pair_margins: Mapping[frozenset[str], float] | None = None) -> Contact | None:
+        """The closest contact of a pair within `margin`, or its parts' own (`pair_margins`), allowed contacts left out.
+
+        None if PyBullet finds none.
+        """
         client = self.mirror.client_id
         closest, names = None, None
         for body_a in self.mirror.body_ids(pair[0]):
@@ -183,6 +254,8 @@ class BaseCollisionWorld:
                     # ? Point fields: 3, 4 links; 5, 6 positions on A and B; 8 signed distance.
                     sides = self._names(pair[0], body_a, point[3]), self._names(pair[1], body_b, point[4])
                     if any(self.mirror.allowed(a, b) for a in sides[0] for b in sides[1]):
+                        continue
+                    if pair_margins and point[8] > pair_margin(pair_margins, (sides[0][-1], sides[1][-1]), margin):
                         continue
                     if closest is None or point[8] < closest[8]:
                         closest, names = point, sides
@@ -281,7 +354,8 @@ class BaseCollisionWorld:
                 return self.collision_hit(own, margin, f"pose {index + 1} of {len(poses)}", pose)
         return None
 
-    def self_hit(self, own: str, margin: float, where: str) -> CollisionHit | None:
+    def self_hit(self, own: str, margin: float, where: str,
+                 pair_margins: Mapping[frozenset[str], float] | None = None) -> CollisionHit | None:
         """Where robot `own` comes within `margin` of itself, where the last `sync` put it: links, tools, held bodies.
 
         Pairs that touch by design are left out: links joined to each other, the SRDF's `disable_collisions`, a tool
@@ -293,13 +367,15 @@ class BaseCollisionWorld:
             own: The robot, by id.
             margin: Distance below which a pair counts, metres.
             where: What the robot was doing, for the hit's message.
+            pair_margins: Single pairs' own margins, below `margin` (`pair_margin`); none by default.
 
         Returns:
             CollisionHit | None: Every such pair, as our ids (links, tools, bodies), with its closest contact; None if
-                clear.
+                clear. Its margin is the first pair's.
         """
         robot, body, client = self.snapshot.robots[own], self.mirror.robot(own), self.mirror.client_id
         pairs, contacts = [], []
+        pair_margins = pair_margins or {}
 
         def add(body_a: int, link_a: int, body_b: int, link_b: int, sides: tuple[str, str], within: float) -> None:
             points = p.getClosestPoints(body_a, body_b, within, linkIndexA=link_a, linkIndexB=link_b,
@@ -310,17 +386,19 @@ class BaseCollisionWorld:
                 contacts.append(Contact(sides, tuple(closest[5]), tuple(closest[6]), float(closest[8])))
 
         for link_a, link_b, touching in self._self_pair_indices(robot.model, body):
-            add(body, link_a, body, link_b, (self._names(own, body, link_a)[-1], self._names(own, body, link_b)[-1]),
-                0.0 if touching else margin)
+            sides = self._names(own, body, link_a)[-1], self._names(own, body, link_b)[-1]
+            add(body, link_a, body, link_b, sides, 0.0 if touching else pair_margin(pair_margins, sides, margin))
         for held in self._held.get(own, {}):
             for part in self.mirror.body_ids(held):
                 touched = {link for point in p.getClosestPoints(part, body, margin, physicsClientId=client)
                            for link in [point[4]] if not self._may_hold_touch(own, held, body, link)}
                 for link in sorted(touched):
-                    add(part, -1, body, link, (held, self._names(own, body, link)[-1]), margin)
+                    sides = held, self._names(own, body, link)[-1]
+                    add(part, -1, body, link, sides, pair_margin(pair_margins, sides, margin))
         if not pairs:
             return None
-        return CollisionHit(self.snapshot, own, where, tuple(pairs), tuple(contacts), margin=margin)
+        return CollisionHit(self.snapshot, own, where, tuple(pairs), tuple(contacts),
+                            margin=pair_margin(pair_margins, pairs[0], margin))
 
     def _self_pair_indices(self, model: RobotModel, body: int) -> list[tuple[int, int, bool]]:
         """The link pairs of a robot model that `self_hit` checks, by PyBullet link index; worked out once per model.
@@ -342,7 +420,7 @@ class BaseCollisionWorld:
         for flange, links in model.tool_touches.items():
             allowed |= {frozenset((f"{flange}_tool", link)) for link in links}
         # * A tool "<arm>_tool0_tool" and the links "<arm>_..." of the arm it is on.
-        arms = {f"{flange}_tool": f"{flange.rsplit('_', 1)[0]}_" for flange in model.tool_touches}
+        arms = {f"{flange}_tool": arm_prefix(flange) for flange in model.tool_touches}
 
         def own_arm(a: str, b: str) -> bool:
             return (a in arms and b.startswith(arms[a])) or (b in arms and a.startswith(arms[b]))

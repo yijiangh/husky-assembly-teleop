@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 from rclpy.logging import LoggingSeverity
+from plugin_fakes import RelayDriver
 from robot_lab import RobotLab
 
 from husky_assembly_teleop.plugin_api.console_log import ConsoleLog
@@ -18,6 +19,7 @@ from husky_assembly_teleop.plugins.assembly_observer.watch import Watcher
 from husky_assembly_teleop.robot_interface.arm import SentTrajectory, WrenchReading
 from husky_assembly_teleop.robot_interface.base import SentPath
 from husky_assembly_teleop.robot_interface.mocap_relay import FrameDrift, frame_drift
+from husky_assembly_teleop.robot_interface.robot import MultiArmGoal
 from husky_assembly_teleop.robot_interface.robot_lease import take_lease
 from husky_assembly_teleop.robot_interface.simulated_parts import SimulatedPart
 from husky_assembly_teleop.shared.recordings.runs import load_description, load_recording
@@ -585,6 +587,38 @@ def test_a_one_point_jog_step_gets_no_file_of_its_own():
                                                                         step))
     sent, = [event for event in watcher.look()[0] if event["event"] == "trajectory sent"]
     assert "_message" not in sent and sent["target"] == [0.0] * 6
+
+
+def test_a_hold_through_the_arm_relay_is_recorded_as_asked_and_as_answered_with_no_hold_sent():
+    """A two-arm motion held by the relay: "arm relay hold" asked, then held with its line; never a "hold sent"."""
+    lab = RobotLab()
+    relay = RelayDriver(lab.cindy)
+    watcher = watched(lab)
+    lab.cindy.multi_arm_goal = MultiArmGoal(accepted=True, fed=lab.ctx.t)
+    lease = take_lease([lab.cindy.lease_slot], "movement_exec: B20", owner="movement_exec")
+    lab.cindy.hold()
+    relay.tick(lab.ctx.t)
+    lease.release()
+    events = [event for event in watcher.look()[0] if event["event"] in ("arm relay hold", "hold sent")]
+    assert [(event["event"], event["answer"], event["message"]) for event in events] == [
+        ("arm relay hold", "asked", ""), ("arm relay hold", "held", RelayDriver.HOLDS)]
+    assert all(event["robot"] == CINDY and event["by"] == "movement_exec: B20" for event in events)
+
+
+def test_a_hold_the_arm_relay_refuses_is_recorded_as_not_held_before_each_arms_hold_sent():
+    """The relay refuses: "arm relay hold" asked, then each arm's own "hold sent", then not held with the reason."""
+    lab = RobotLab()
+    relay = RelayDriver(lab.cindy)
+    relay.hold_answer = False
+    watcher = watched(lab)
+    lab.cindy.multi_arm_goal = MultiArmGoal(accepted=True, fed=lab.ctx.t)
+    lab.cindy.hold()
+    relay.tick(lab.ctx.t)
+    events = [event for event in watcher.look()[0] if event["event"] in ("arm relay hold", "hold sent")]
+    assert [(event["event"], event.get("answer") or event["arm"]) for event in events] == [
+        ("arm relay hold", "asked"), ("hold sent", "left_ur_arm"), ("hold sent", "right_ur_arm"),
+        ("arm relay hold", "not held")]
+    assert RelayDriver.STALE in events[-1]["message"]
 
 
 def test_the_same_line_after_a_skipped_one_is_written_again(tmp_path):

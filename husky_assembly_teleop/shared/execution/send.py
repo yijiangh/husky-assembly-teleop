@@ -1,12 +1,16 @@
 """
 Send one motion to a robot's arms and watch it until it arrives, stops short, times out or is cancelled.
 
-`motion_command` times a planned path (`retime`) and splits it per arm by joint name; `send_motion` sends it, both arms
-of a two-arm robot together, then waits until the time is up and every arm is at its end.
+`motion_command` times a path (`retime`) and splits it per arm by joint name; `planned_command` does the same with a
+plan's own timing, stretched; `send_motion` sends it, both arms of a two-arm robot together, then waits until the time
+is up and every arm is at its end.
 
-- Every ending but arriving holds every arm of the robot: a timeout, a stop short of the end, something else moving
-  (`watch`), the caller's `until`, a cancel (re-raised). A hold an arm refuses (stale joints) makes the outcome
-  HOLD_NOT_SENT, said loudly.
+- Every ending but arriving holds every arm of the robot (`HuskyRobotInterface.hold`: both arms of a two-arm robot
+  braked together by its arm relay): a timeout, a stop short of the end, something else moving (`watch`), the caller's
+  `until`, a cancel (re-raised). A hold an arm refuses (stale joints) makes the outcome HOLD_NOT_SENT, said loudly.
+- A two-arm motion sent to the arm relay as a goal (`robot.multi_arm_goal`) ends at once on its answer: REFUSED
+  if it did not run the motion, STOPPED (every arm held again) if it cut it short; both with the relay's line.
+  At the end it waits up to RESULT_WAIT for the relay's result, so the next motion never meets a goal still open.
 - A dry run builds each arm's trajectory, so every check the arm runs before sending runs, and sends nothing.
 - A send the robot refuses by raising (soft stopped, or no lease: `MotionRefused`) is REFUSED.
 - ! Main thread, from a plugin task.
@@ -16,18 +20,18 @@ from __future__ import annotations
 
 import asyncio
 import math
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Callable, Sequence
 
 import numpy as np
 
 from ...config import short_serial
 from ...plugin_api.concurrency import WaitTimeout
-from ...robot_interface.arm import JOINT_PATH_MAX_ACCELERATION, JOINT_STATE_MAX_AGE
+from ...robot_interface.arm import JOINT_STATE_MAX_AGE
 from ...robot_interface.refusal import newest_reason
 from ...robot_interface.soft_stop import MotionRefused
 from ..assembly_planning.joints import arm_joint_names
-from .retime import retime
+from .retime import SAME_ROW, TARGET_ACCELERATION, Retimed, retime
 from .retime import constant_speed as even_speed
 
 if TYPE_CHECKING:
@@ -40,6 +44,8 @@ ARRIVED_TOLERANCE = END_TOLERANCE = math.radians(0.5)
 ARRIVE_MARGIN = 5.0
 #: Seconds past the duration after which arms that stopped short count as stopped.
 STILL_SETTLE = 1.0
+#: Seconds arms at their end wait for the arm relay's result, which comes about 0.1 s after them.
+RESULT_WAIT = 0.5
 #: A motion moving a joint further than this, radians, asks to confirm with a warning.
 LARGE_TRAVEL = math.pi / 3
 
@@ -83,7 +89,7 @@ class MotionCommand:
     minimum: float
     requested: float
     travel: float
-    acceleration: float = JOINT_PATH_MAX_ACCELERATION
+    acceleration: float = TARGET_ACCELERATION
 
     def as_record(self) -> dict:
         """The command as JSON values: what is sent, sample by sample."""
@@ -99,9 +105,9 @@ class SendOutcome:
     """How a motion ended.
 
     Attributes:
-        status: ARRIVED, REFUSED (nothing sent), TIMEOUT, STOPPED, INTERRUPTED (something else moved), ENDED (the
-            caller's `until` came true), HOLD_NOT_SENT (one of those, and an arm refused its hold: stop it with the
-            pendant or the e-stop) or DRY_RUN.
+        status: ARRIVED, REFUSED (nothing sent, or the arm relay refused it), TIMEOUT, STOPPED, INTERRUPTED (something
+            else moved), ENDED (the caller's `until` came true), HOLD_NOT_SENT (one of those, and an arm refused its
+            hold: stop it with the pendant or the e-stop) or DRY_RUN.
         reason: One line saying what happened.
         seconds: From sending to the end of the wait.
         end: Arm name -> its measured joints at the end, or None if nothing was sent.
@@ -174,8 +180,65 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
         ValueError: If a joint belongs to none of the arms, an arm is only partly in the path, or the path can't be
             timed (`RetimeError`).
     """
-    names = list(joint_names)
     rows = np.asarray(rows, dtype=float)
+    moving, columns = _arm_columns(serial, arm_names, joint_names, rows)
+    ordered = rows[:, columns]
+    timed = even_speed(ordered, traj_time) if constant_speed else retime(ordered, traj_time)
+    return _command(serial, moving, timed, traj_time, ordered)
+
+
+def planned_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[str], timing: Retimed,
+                    traj_time: float, here: Sequence[float]) -> MotionCommand:
+    """A plan's own timing as a command: stretched to `traj_time` (`Retimed.lasting`), split per arm by joint name.
+
+    Where the arms are not at the plan's start, a move there goes first, timed alone at full speed at the timing's
+    sample spacing; the two, resting where they meet, are stretched together to `traj_time`. The whole command is thus
+    a full-speed timing stretched, which every check of the timing covers. ! The caller bounds how far `here` may be
+    from the start (`STALE_ARM`).
+
+    Args:
+        serial: The robot.
+        arm_names: Its configured arms, in its arm order.
+        joint_names: The timing's columns.
+        timing: The plan's timing (`RouteResult.timing`), in `joint_names` order; taken at full speed.
+        traj_time: Seconds asked for, the move to the start included; never faster than the arms' limits allow.
+        here: Where the arms are now, radians, in `joint_names` order.
+
+    Returns:
+        MotionCommand: The command.
+
+    Raises:
+        ValueError: As `motion_command`, or if the move to the start can't be timed (`RetimeError`).
+    """
+    moving, columns = _arm_columns(serial, arm_names, joint_names, timing.positions)
+    fastest = timing.lasting(0.0)
+    here = np.asarray(here, dtype=float)
+    start = fastest.positions[0]
+    if np.max(np.abs(here - start)) > SAME_ROW:
+        lead = retime(np.vstack([here, start]), spacing=fastest.duration / (len(fastest.positions) - 1))
+        seconds = lead.duration + fastest.duration
+        fastest = replace(fastest, positions=np.vstack([lead.positions, fastest.positions[1:]]),
+                          velocities=np.vstack([lead.velocities, fastest.velocities[1:]]), duration=seconds,
+                          minimum=seconds, acceleration=min(lead.acceleration, fastest.acceleration))
+    else:
+        # * Row 0 is where the arms are, so the trajectory starts without a jump.
+        positions = fastest.positions.copy()
+        positions[0] = here
+        fastest = replace(fastest, positions=positions)
+    timed = fastest.lasting(traj_time)
+    timed = replace(timed, positions=timed.positions[:, columns], velocities=timed.velocities[:, columns])
+    return _command(serial, moving, timed, traj_time, timed.positions)
+
+
+def _arm_columns(serial: str, arm_names: Sequence[str], joint_names: Sequence[str],
+                 rows: np.ndarray) -> tuple[list[str], list[int]]:
+    """The arms a path moves, in the robot's arm order, and its columns in their joint order.
+
+    Raises:
+        ValueError: If the names repeat or don't match the rows, a joint belongs to none of the arms, or an arm is
+            only partly in the path.
+    """
+    names = list(joint_names)
     if len(set(names)) != len(names) or rows.ndim != 2 or rows.shape[1] != len(names):
         raise ValueError(f"the path's {rows.shape} values do not match its {len(names)} distinct joint names")
     moving, columns = [], []
@@ -190,9 +253,12 @@ def motion_command(serial: str, arm_names: Sequence[str], joint_names: Sequence[
     stray = sorted(set(names) - {name for arm in moving for name in arm_joint_names(arm)})
     if stray or not moving:
         raise ValueError(f"the path's joints {stray or names} belong to no arm of {serial} ({', '.join(arm_names)})")
-    ordered = rows[:, columns]
-    timed = even_speed(ordered, traj_time) if constant_speed else retime(ordered, traj_time)
-    travel = float(np.max(np.sum(np.abs(np.diff(ordered, axis=0)), axis=0)))
+    return moving, columns
+
+
+def _command(serial: str, moving: Sequence[str], timed: Retimed, traj_time: float, rows: np.ndarray) -> MotionCommand:
+    """A timing in arm order, split per arm, with the largest joint travel of `rows`."""
+    travel = float(np.max(np.sum(np.abs(np.diff(rows, axis=0)), axis=0)))
     arms = tuple(ArmMotion(arm, timed.positions[:, 6 * k:6 * k + 6], timed.velocities[:, 6 * k:6 * k + 6])
                  for k, arm in enumerate(moving))
     return MotionCommand(serial, arms, timed.duration, timed.minimum, float(traj_time), travel, timed.acceleration)
@@ -211,12 +277,13 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         dry_run: Build every trajectory (all the arm's checks) and send nothing.
         watch: Checked every tick while the arms move: why the motion must stop (e.g. another robot moves), or "".
         progress: Filled in when a cancel cuts the send short (where the arms were, the holds), or None.
-        on_sent: Called once the trajectory went out, before the wait, e.g. to answer a commit.
+        on_sent: Called once the robot took the motion, e.g. to answer a commit: right after sending, or for a goal
+            to the arm relay at its first feedback, a tick or more later. Never called for a motion that is REFUSED.
         until: Checked every tick while the arms move: True ends the motion early, every arm held (ENDED).
 
     Returns:
-        SendOutcome: ARRIVED, REFUSED (nothing sent), TIMEOUT, STOPPED, INTERRUPTED or ENDED (all held),
-            HOLD_NOT_SENT, or DRY_RUN.
+        SendOutcome: ARRIVED, REFUSED (nothing sent, or refused by the arm relay a tick or more later), TIMEOUT,
+            STOPPED, INTERRUPTED or ENDED (all held), HOLD_NOT_SENT, or DRY_RUN.
 
     Raises:
         asyncio.CancelledError: When cancelled; every arm was held first (`progress` says whether each hold went out).
@@ -244,25 +311,42 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
     except MotionRefused as refused:
         return SendOutcome(REFUSED, str(refused))
     if not sent:
-        return SendOutcome(REFUSED, f"{short_serial(serial)} refused the trajectory: {newest_reason(*arms.values())}")
+        return SendOutcome(REFUSED, f"{short_serial(serial)} refused the trajectory: "
+                                    f"{newest_reason(robot, *arms.values())}")
     started = ctx.now()
+    # * The arm relay's answers to a two-arm motion, arriving while we wait; None on the old topic and for one arm.
+    goal = robot.multi_arm_goal if len(command.arms) == 2 else None
     ctx.log_info(f"{serial}: moving {', '.join(arms)}, {command.duration:.1f} s")
-    if on_sent is not None:
-        on_sent()
     ends = {motion.arm: motion.positions[-1] for motion in command.arms}
-    lost, interrupted, ended = False, "", False
+    lost, interrupted, ended, arrived = False, "", False, None
+
+    def taken() -> None:
+        """Call `on_sent`, the first time only."""
+        nonlocal on_sent
+        if on_sent is not None:
+            call, on_sent = on_sent, None
+            call()
+
+    if goal is None:
+        taken()
 
     def errors() -> dict[str, float]:
         """Each moving arm's largest gap to its end, radians (infinite without joints)."""
         return {name: _gap(arm.joint_vector(), ends[name]) for name, arm in arms.items()}
 
     def finished() -> bool:
-        """Arrived, stopped short once the time is up, interrupted or ended; says once when joint states stop coming."""
-        nonlocal lost, interrupted, ended
+        """Arrived, stopped short once the time is up, interrupted or ended; says once when joint states stop coming.
+
+        A goal the arm relay refused or cut short is finished at once; arms at their end wait RESULT_WAIT for its
+        result.
+        """
+        nonlocal lost, interrupted, ended, arrived
         now = ctx.now()
+        if goal is not None and goal.started:
+            taken()
         interrupted = watch() if watch is not None else ""
         ended = not interrupted and until is not None and until()
-        if interrupted or ended:
+        if interrupted or ended or (goal is not None and (goal.refused or goal.cut_short)):
             return True
         stale = [name for name, arm in arms.items()
                  if arm.state.last_update_time is None or now - arm.state.last_update_time > JOINT_STATE_MAX_AGE]
@@ -272,7 +356,8 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         if now - started < command.duration:
             return False
         if max(errors().values()) < ARRIVED_TOLERANCE:
-            return True
+            arrived = now if arrived is None else arrived
+            return goal is None or goal.status is not None or now - arrived >= RESULT_WAIT
         # ? Still by the last motion seen, on fresh joint states: `is_executing` is not set again once a slow cosine
         #   start cleared it, and lost joint states must end in the timeout, not here.
         return now - started > command.duration + STILL_SETTLE and not stale and all(
@@ -281,6 +366,7 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
 
     def held(status: str, reason: str) -> SendOutcome:
         """Hold every arm, then the outcome: HOLD_NOT_SENT, said loudly, if an arm refused its hold."""
+        taken()
         holds = _hold(ctx, robot, reason)
         refused = [name for name, sent in holds.items() if not sent]
         if refused:
@@ -304,12 +390,19 @@ async def send_motion(ctx: PluginContext, robot: HuskyRobotInterface, command: M
         if refused:
             _not_held(serial, refused, "cancelled", ctx.log_error)
         raise
+    # * First: a refused goal moved nothing, whatever else came true in the same tick.
+    if goal is not None and goal.refused:
+        return SendOutcome(REFUSED, f"{short_serial(serial)}'s arm relay refused the motion: {goal.message}",
+                           ctx.now() - started)
     if interrupted:
         return held(INTERRUPTED, interrupted)
     if ended:
         return held(ENDED, "ended by the caller")
+    if goal is not None and goal.cut_short:
+        return held(STOPPED, f"the arm relay stopped the motion: {goal.message}")
     gaps = errors()
     if max(gaps.values()) < ARRIVED_TOLERANCE:
+        taken()
         return _outcome(ARRIVED, f"arrived, end within {math.degrees(max(gaps.values())):.2f}°",
                         ctx.now() - started, arms, gaps)
     return held(STOPPED, f"stopped {math.degrees(max(gaps.values())):.1f}° short of the end")
@@ -329,13 +422,13 @@ def _dry_run(ctx: PluginContext, command: MotionCommand, arms: dict) -> SendOutc
 
 
 def _hold(ctx: PluginContext, robot: HuskyRobotInterface, why: str) -> dict[str, bool]:
-    """Hold every arm of the robot where it is; each arm logs whether its hold went out.
+    """Hold every arm of the robot where it is (`HuskyRobotInterface.hold`); the robot logs how.
 
     Returns:
         dict[str, bool]: Arm name -> whether its hold was sent.
     """
     ctx.log_warn(f"{robot.config.serial}: {why}: holding every arm")
-    return {name: bool(arm.hold()) for name, arm in robot.arms.items()}
+    return robot.hold()
 
 
 def _not_held(serial: str, arms: Sequence[str], why: str, log: Callable[[str], None] | None = None) -> str:

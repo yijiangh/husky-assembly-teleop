@@ -6,7 +6,8 @@ PlannerService: the base class of a headless planner plugin, which plans, cancel
 * Each commit is one task that has the robot's lease for the whole motion: `execute` sends the plan and watches
   it until it is over, so a freeze or clearance it opens covers the motion too.
 * A commit with Clearance ticked runs under `commit_clearance`: a robot already too close is refused, nothing sent.
-  Its margin is the planner's `kind`'s, or half the plan's closest approach when that is below usual (`plan_margin`).
+  Its margin is the planner's `kind`'s, or half what the plan keeps when that is below usual (`plan_margin`); parts
+  the plan keeps closer (`close_parts`) stop at half of theirs, each on its own (`pair_stops`).
 ! Requests run in the planner's own context (`ctx.submit`), so soft stop, teardown and its errors apply to them, and
   every future resolves: a cancelled search gives a plan in state "cancelled", a commit to a soft-stopped robot
   answers that nothing was sent.
@@ -30,7 +31,8 @@ from ...plugin_api.plugin import HuskyPlugin
 from ...robot_interface.soft_stop import STOP_ALL_REASON, MotionRefused
 from ...ui.style import hover
 from ...world.checks import BAD, PENDING, Check
-from ...world.clearance import ARM_MOVE, Clearance, MoveKind
+from ...world.base_collision import names_part
+from ...world.clearance import ARM_MOVE, Clearance, ClosePart, MoveKind
 from .plan import Plan, R
 from .planner_search import PlanningWorld, Search
 
@@ -159,27 +161,48 @@ class PlannerService(HuskyPlugin, Generic[R]):
         return self._clearance.get(plan.id, True)
 
     def plan_margin(self, plan: Plan[R]) -> float | None:
-        """How close `plan` comes to anything at its closest, as planned, metres; None if not known. Subclasses."""
+        """What `plan` keeps from everything but its `close_parts`, metres; None if not known. Subclasses."""
         return None
 
+    def close_parts(self, plan: Plan[R]) -> tuple[ClosePart, ...]:
+        """The parts `plan` keeps closer than `plan_margin`, as planned; none by default. Subclasses."""
+        return ()
+
     def stop_distance(self, plan: Plan[R] | None) -> float:
-        """The clearance a commit of `plan` keeps, metres (`MoveKind.stop_for`); the usual one for None."""
+        """The clearance a commit of `plan` keeps from everything but `pair_stops`, metres (`MoveKind.stop_for`).
+
+        The usual one for None.
+        """
         return self.kind.stop_for(None if plan is None else self.plan_margin(plan))
 
+    def pair_stops(self, plan: Plan[R] | None) -> dict[frozenset[str], float]:
+        """The parts whose clearance is below `stop_distance`, with their own, metres (`MoveKind.pair_stops`)."""
+        return {} if plan is None else self.kind.pair_stops(self.plan_margin(plan), self.close_parts(plan))
+
     def close_note(self, plan: Plan[R] | None) -> str:
-        """Why the clearance of `plan` is below the usual one, or "": its amber warning."""
-        return "" if plan is None else self.kind.close_note(self.plan_margin(plan))
+        """Why the clearance of `plan`, or of some of its parts, is below the usual one, or "": its amber warning.
+
+        A part not in the scene now is left out: its clearance keeps the usual stop (`unmatched_pairs`).
+        """
+        if plan is None:
+            return ""
+        close = self.close_parts(plan)
+        if self._ctx is not None:
+            snapshot = self._ctx.scene.snapshot
+            close = tuple(part for part in close if all(names_part(snapshot, part_id) for part_id in part.ids))
+        return self.kind.close_note(self.plan_margin(plan), close)
 
     def commit_clearance(self, ctx: PluginContext, plan: Plan[R], **options: Any) -> ContextManager[Clearance | None]:
-        """The clearance `execute` runs `plan` under (`stop_distance`), or none while committed with Clearance unticked.
+        """The clearance `execute` runs `plan` under, or none while committed with Clearance unticked.
 
-        A start too close refuses it (`refuse_first`): send only after `first_check`. The other robots unknown at the
-        commit may be unknown (`unknown_allowed`); `options` go to `ctx.clearance`, e.g. `unknown_arms`.
+        It keeps `stop_distance`, and `pair_stops` for the parts the plan keeps closer. A start too close refuses it
+        (`refuse_first`): send only after `first_check`. The other robots unknown at the commit may be unknown
+        (`unknown_allowed`); `options` go to `ctx.clearance`, e.g. `unknown_arms`.
         """
         if not self.keeps_clearance(plan):
             return nullcontext()
         return ctx.clearance([plan.request.serial], self.stop_distance(plan), unknown_robots=self.unknown_allowed(plan),
-                             refuse_first=True, **options)
+                             refuse_first=True, pair_margins=self.pair_stops(plan), **options)
 
     @staticmethod
     async def first_check(ctx: PluginContext, clearance: Clearance | None) -> None:

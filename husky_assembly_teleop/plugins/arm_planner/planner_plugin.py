@@ -7,7 +7,8 @@ models in a compas_fab world (several seconds).
 ! EXPERIMENTAL, not yet tested on a robot: Commit sends the path as one joint trajectory (`send_motion`), under an
   ARM_MOVE clearance on the robot (`commit_clearance`) when committed with Clearance ticked, so the base
   pose must be known to send. Paths keep ARM_PLAN_MARGINS; a pair start or target is closer for keeps what it has
-  there (`PlanMargins.clamped_at`), and the clearance is then half the smallest (`ARM_MOVE`).
+  there (`PlanMargins.clamped_at`), and its clearance is then half that (`close_parts`); everything else keeps
+  ARM_MOVE's.
 """
 
 from __future__ import annotations
@@ -39,7 +40,7 @@ from ...shared.planner.planner_service import PlannerService
 from ...ui.pose_input import yaw_from_xyzw
 from ...ui.style import hover
 from ...world.checks import BAD, GOOD, WARN, Check
-from ...world.clearance import ARM_MOVE, Clearance, clearance_problem
+from ...world.clearance import ARM_MOVE, Clearance, ClosePart, clearance_problem
 from ...world.stand_ins import with_stand_ins
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -73,7 +74,10 @@ def arm_command(serial: str, arm_names: str | Sequence[str], path: ArmPath) -> M
         points = path.points[:, order]
         travel = max(travel, float(np.max(np.sum(np.abs(np.diff(points, axis=0)), axis=0))))
         motions.append(ArmMotion(arm_name, points, path.velocities[:, order]))
-    return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel)
+    if path.timing is None:
+        return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel)
+    return MotionCommand(serial, tuple(motions), path.duration, path.fastest, path.duration, travel,
+                         path.timing.acceleration)
 
 
 @register
@@ -97,10 +101,21 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
         self._motions: dict[tuple[str, str], Check] = {}
         # ! Worker thread only (sync, search, close).
         self._world = MirrorPool()
+        #: How long each search may take, seconds (`ArmPlannerContract.time_limit`).
+        self.time_limit = TIME_LIMIT
 
     def plan_margin(self, plan: Plan[ArmPlanRequest]) -> float | None:
-        """How close the path comes to anything, as planned (`ArmPath.margin`); None without a path."""
-        return None if plan.path is None else plan.path.margin
+        """What the path keeps from everything but its clamped pairs (`PlanMargins.unclamped`); None without a path.
+
+        0 (contact only) for a path not planned here.
+        """
+        if plan.path is None:
+            return None
+        return 0.0 if plan.path.margins is None else plan.path.margins.unclamped
+
+    def close_parts(self, plan: Plan[ArmPlanRequest]) -> tuple[ClosePart, ...]:
+        """The pairs the path keeps closer, clamped at its start or target (`PlanMargins.close_parts`)."""
+        return () if plan.path is None or plan.path.margins is None else plan.path.margins.close_parts()
 
     def setup(self, ctx: PluginContext) -> None:
         """Let the mirrors log through the plugin."""
@@ -120,6 +135,7 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
         tracked = live.robots[robot_id(serial)].base_tracked
         base = floor_pose(snapshot.robots[robot_id(serial)].base)
         loading = serial not in self._loaded
+        limit = self.time_limit
         # The other robots not measured and their stand-ins, from the worker (`with_stand_ins`).
         others: list[str] = []
         # A failed search's note and where it was saved, or why not, from the worker, for the log.
@@ -132,7 +148,8 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
                 return PlanResult(None, f"{short_serial(serial)} can't be planned for: {'; '.join(problems)}", 0.0)
             stand_ins = with_stand_ins(snapshot, {robot_id(serial)})
             others[:] = stand_ins.warnings
-            result = plan_arms(self._world.sync(stand_ins.scene, serial), stand_ins.scene, arms, goal, abort)
+            result = plan_arms(self._world.sync(stand_ins.scene, serial), stand_ins.scene, arms, goal, abort,
+                               limit)
             if result.path is None and result.detail:
                 failed.append(result.detail)
                 try:
@@ -163,8 +180,9 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
 
         return Search(label=f"plan {serial} {what}",
                       message=f"planning for {short_serial(serial)} {what}…{notes}"
-                      + (" (loading the models first)" if loading else ""),
-                      work=work, time_limit=TIME_LIMIT + WAIT_MARGIN + (LOAD_ALLOWANCE if loading else 0.0),
+                      + (" (loading the models first)" if loading else "")
+                      + (f" (up to {limit / 60:g} min)" if limit != TIME_LIMIT else ""),
+                      work=work, time_limit=limit + WAIT_MARGIN + (LOAD_ALLOWANCE if loading else 0.0),
                       accepted=accepted, finished=finished)
 
     def set_duration(self, plan_id: int, seconds: float) -> None:

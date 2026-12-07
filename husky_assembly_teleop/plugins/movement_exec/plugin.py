@@ -31,12 +31,13 @@ from ...robot_interface.robot_lease import NotLeased
 from ...shared.assembly_run_contract import EXEC_GRIP, record_manual_grip
 from ...shared.assembly_planning.movement import Routine
 from ...shared.assembly_planning.route_result import pose_error
+from ...shared.assembly_planning.step_plan import planned_timing
 from ...shared.execution.basis import STALE_BASE
 from ...shared.execution.force_sensors import zero_force_sensors, zero_refusal
 from ...shared.execution.handoff import JOINT, GraspSettings, fingers_not_open, run_handoff
 from ...shared.execution.moving import moving_reason, robot_moving
 from ...shared.execution.operator import PromptBox
-from ...shared.execution.send import INTERRUPTED, motion_command
+from ...shared.execution.send import INTERRUPTED, motion_command, planned_command
 from ...shared.execution.stream import DRY_RUN as PART_DRY
 from ...shared.execution.tools import DRY_RUN as TOOL_DRY, ROBOTIQ_OPEN, robotiq_move
 from ...shared.movement_exec_contract import (CANCELLED, DONE, DRY_RUN, FAILED, HAND_KINDS, HANDOFF_PART, HOLD_NOT_SENT,
@@ -486,9 +487,14 @@ class MovementExecPlugin(HuskyPlugin):
         if distance > STALE_BASE[0] or turn > STALE_BASE[1]:
             return (f"{short_serial(request.serial)}'s base is {distance * 1e3:.1f} mm, {math.degrees(turn):.2f}° from "
                     f"where the plan was made: replan")
+        arms, timing = list(ctx.world.robots[request.serial].arms), planned_timing(request.route)
         try:
-            motion_command(request.serial, list(ctx.world.robots[request.serial].arms), trajectory.joint_names,
-                           trajectory.positions, request.traj_time)
+            if timing is not None:
+                # * The plan's own timing, as Exec sends it (`live_command`): stretching it is instant.
+                planned_command(request.serial, arms, trajectory.joint_names, timing, request.traj_time,
+                                trajectory.positions[0])
+            else:
+                motion_command(request.serial, arms, trajectory.joint_names, trajectory.positions, request.traj_time)
         except ValueError as error:
             return f"the plan can't be sent to {short_serial(request.serial)}: {error}"
         return ""
@@ -622,7 +628,7 @@ class MovementExecPlugin(HuskyPlugin):
         Returns:
             ExecResult: FAILED, or HOLD_NOT_SENT when an arm refused its hold.
         """
-        holds = {name: bool(arm.hold()) for name, arm in job.robot.arms.items()}
+        holds = job.robot.hold()
         refused = [name for name, sent in holds.items() if not sent]
         job.ctx.log_error(f"Exec {job.request.label} raised; holding every arm of {job.who}:\n"
                           f"{traceback.format_exc()}")

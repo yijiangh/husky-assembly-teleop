@@ -5,8 +5,10 @@ Run the plugin's tasks inside `asyncio.run`; `step(t)` changes the world each ti
 
 Robots: `fake_arm` and `fake_robot` are the real `ArmInterface` and `HuskyRobotInterface` without ROS, so every check
 they run is the real one; their publishers keep what is sent (`Published`), and an `ArmDriver` moves an arm along what
-it was sent, feeding its joint states and the safety sync's status as the robot would. `fake_robotiq` and
-`fake_scaffolding` are the real tool interfaces, answered by a `RobotiqDriver` and a `ScaffoldingDriver`.
+it was sent, feeding its joint states and the safety sync's status as the robot would. A two-arm robot has no relay
+action (its motions go out on the old topic, which someone reads; each arm holds by itself) until a `RelayDriver`
+gives it one. `fake_robotiq`
+and `fake_scaffolding` are the real tool interfaces, answered by a `RobotiqDriver` and a `ScaffoldingDriver`.
 
 Leases: a fake robot's parts share its soft-stop latch and its robot lease slot, free at first, as on a real robot.
 Code that sends to them takes the lease as the monitor's plugins do (`FakeContext.take_lease`, the real one), or a
@@ -16,6 +18,7 @@ test hands it the lease every test holds (`lease_to_test`). Freezes are the real
 from __future__ import annotations
 
 import asyncio
+import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
 from pathlib import Path
@@ -25,11 +28,14 @@ from typing import Any, Callable, Iterator, Sequence
 import numpy as np
 from action_msgs.msg import GoalStatus
 from controller_manager_msgs.srv import SwitchController
+from crl_husky_msgs.action import FollowMultiArmTrajectory
 from geometry_msgs.msg import PoseStamped
 from rcl_interfaces.msg import ParameterType, ParameterValue
-from robot_fakes import TEST_LEASE, Client, Future
+from robot_fakes import TEST_LEASE, ActionClient, Client, Future, Timer
 from scipy.spatial.transform import Rotation
 from sensor_msgs.msg import JointState
+from std_srvs.srv import Trigger
+from trajectory_msgs.msg import JointTrajectory, JointTrajectoryPoint
 
 from husky_assembly_teleop.config import ArmConfig, RobotConfig
 from husky_assembly_teleop.plugin_api.concurrency import WaitTimeout
@@ -45,7 +51,7 @@ from husky_assembly_teleop.robot_interface.end_effectors import (RobotiqGripper,
 from husky_assembly_teleop.robot_interface.event import Event
 from husky_assembly_teleop.robot_interface.frames import HUSKY_FRAME, MOCAP_FRAME, fixed_transform
 from husky_assembly_teleop.robot_interface.mocap_state import MARKER_ERROR_WINDOW
-from husky_assembly_teleop.robot_interface.robot import HuskyRobotInterface
+from husky_assembly_teleop.robot_interface.robot import HOLD_ANSWER_DEADLINE, HuskyRobotInterface
 from husky_assembly_teleop.robot_interface.robot_lease import LeaseSlot, leased
 from husky_assembly_teleop.robot_interface.soft_stop import SoftStopLatch
 from husky_assembly_teleop.robot_interface.ur_frames import BASE_LINK_FROM_UR_BASE
@@ -57,9 +63,10 @@ from scaffolding_assembly_core.scene import Scene
 from scaffolding_assembly_core.urdf import UR_JOINT_NAMES
 
 
-def watch_clearance(serials, margin: float = STOP_DISTANCE, unknown_arms=(), check_self: bool = True) -> ClearanceWatch:
+def watch_clearance(serials, margin: float = STOP_DISTANCE, unknown_arms=(), check_self: bool = True,
+                    pair_margins=None) -> ClearanceWatch:
     """A context's `watch_clearance` for a fake without one: nothing checks the watch, so it stays clear."""
-    return ClearanceWatch(tuple(serials), margin, unknown_arms, check_self)
+    return ClearanceWatch(tuple(serials), margin, unknown_arms, check_self, dict(pair_margins or {}))
 
 
 #: `watch_clearance` and `unwatch_clearance` for a SimpleNamespace context: `SimpleNamespace(..., **WATCHES)`.
@@ -187,6 +194,8 @@ class FakeContext:
     #: the `survivors`: the real `PluginContext` code.
     join = PluginContext.join
     _cancel_for_soft_stop = PluginContext._cancel_for_soft_stop
+    #: Recording for a `with` block: the real `PluginContext` code, on `trace` and `untrace` below.
+    record = PluginContext.record
 
     def __init__(self, robots: tuple = (), plugins: dict | None = None, snapshot: Scene | None = None,
                  step: Callable[[float], None] = lambda _t: None, drive_root=None, name: str = "a plugin"):
@@ -231,8 +240,9 @@ class FakeContext:
         self.view.set_robot_opacity = lambda serial, opacity: self.view.faded.append((serial, opacity))
         #: (level, message) per log line.
         self.logs: list[tuple[str, str]] = []
-        #: The traces `trace` records, sampled at every `next_tick`.
+        #: The traces `trace` records, sampled at every `next_tick`, and the listeners on their events.
         self._traces: list[Trace] = []
+        self._listeners: dict[Trace, list] = {}
 
     def now(self) -> float:
         """ROS time, seconds."""
@@ -244,9 +254,9 @@ class FakeContext:
         return self.panels[-1]
 
     def watch_clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(),
-                        check_self: bool = True) -> ClearanceWatch:
+                        check_self: bool = True, pair_margins=None) -> ClearanceWatch:
         """Keep the watch asked for in `watches`; nothing checks it, so it stays clear unless a test fills it in."""
-        self.watches.append(ClearanceWatch(tuple(serials), margin, unknown_arms, check_self))
+        self.watches.append(ClearanceWatch(tuple(serials), margin, unknown_arms, check_self, dict(pair_margins or {})))
         return self.watches[-1]
 
     def unwatch_clearance(self, watch: ClearanceWatch) -> None:
@@ -255,12 +265,12 @@ class FakeContext:
             self.watches.remove(watch)
 
     @contextmanager
-    def clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(),
-                  unknown_robots=(), refuse_first: bool = False, check_self: bool = True) -> Iterator[Clearance]:
+    def clearance(self, serials, margin: float = STOP_DISTANCE, unknown_arms=(), unknown_robots=(),
+                  refuse_first: bool = False, check_self: bool = True, pair_margins=None) -> Iterator[Clearance]:
         """Keep the clearance asked for in `clearances`; nothing checks it, so it counts as checked clear at once."""
         self.clearances.append(Clearance(tuple(serials), margin, unknown_arms=unknown_arms,
                                          unknown_robots=frozenset(unknown_robots), refuse_first=refuse_first,
-                                         check_self=check_self, checked=True))
+                                         check_self=check_self, pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
     def require(self, name: str) -> Any:
@@ -338,15 +348,20 @@ class FakeContext:
         await self.wait_until(lambda: self.t >= until)
 
     def trace(self, *signals, max_samples: int = 1000) -> Trace:
-        """Record `signals` as the monitor would: sampled at every `next_tick`."""
+        """Record `signals` as the monitor would: tick signals at every `next_tick`, message signals on each message."""
         trace = Trace(signals, max_samples)
         self._traces.append(trace)
+        self._listeners[trace] = [(event, partial(trace.take, event)) for event in trace.events]
+        for event, listener in self._listeners[trace]:
+            event.attach(listener)
         return trace
 
     def untrace(self, trace: Trace) -> None:
         """Stop recording `trace`."""
         if trace in self._traces:
             self._traces.remove(trace)
+        for event, listener in self._listeners.pop(trace, ()):
+            event.detach(listener)
 
     def log_info(self, message: str, topic: str = "") -> None:
         """Keep the line; the topic is not kept."""
@@ -368,11 +383,16 @@ class FakeContext:
 # --- --- --- --- --- ROBOTS --- --- --- --- ---
 
 class Published:
-    """A publisher that keeps every message."""
+    """A publisher that keeps every message; `subscribers` is how many read its topic (one, unless a test sets it)."""
 
     def __init__(self):
         """Nothing published yet."""
         self.messages: list = []
+        self.subscribers = 1
+
+    def get_subscription_count(self) -> int:
+        """How many subscribers the topic has, as set."""
+        return self.subscribers
 
     def publish(self, message) -> None:
         """Keep the message."""
@@ -588,6 +608,7 @@ def fake_robot(node: SimpleNamespace, serial: str, arms: Sequence[ArmInterface])
     robot.base = SimpleNamespace(state=BaseState(), simulation=None, twists_sent=Event(f"{serial}_twist"),
                                  paths_sent=Event(f"{serial}_path"))
     robot._multi_arm = Published() if len(arms) == 2 else None
+    robot.holds_asked = Event(f"{serial}_relay_hold")
     # * One latch and one lease slot for the whole robot, shared by its arms and tools; the lease starts free.
     robot.soft_stop_latch, robot.lease_slot = SoftStopLatch(serial), LeaseSlot(serial)
     for arm in arms:
@@ -807,6 +828,99 @@ class ArmDriver:
         q.x, q.y, q.z, q.w = map(float, (BASE_LINK_FROM_UR_BASE.inv() * Rotation.from_quat(reported.orientation))
                                  .as_quat())
         self.arm._on_tcp_pose(message)
+
+
+class RelayDriver:
+    """The on-board relay of a fake two-arm robot: takes its goals and its holds at the tick after they are sent.
+
+    A goal it runs reaches each arm as a trajectory of its own (`arm._trajectory.messages`, which an `ArmDriver`
+    follows), gets feedback every tick from the one it is taken in, and ends SUCCESSFUL `END_LAG` after its time is
+    up. A hold brakes both arms the same way with a one-point trajectory and ends the running goal HELD; for `BRAKE`
+    seconds after a brake the relay is still busy and ends a new goal INVALID. `tick` also runs the robot's hold
+    deadline, and the robot's steady clock is the node's.
+
+    Attributes:
+        client: The robot's action client; `client.ready` False: no action server, so motions go out on the topic.
+        holds: The robot's hold service client; `holds.ready` False: no hold service.
+        accept: Whether goals are taken.
+        refuse: A result status every taken goal ends with at once, nothing moving, or None.
+        feeds: Whether a running goal gets feedback.
+        hold_answer: What a hold is answered: True (both arms braked), False (refused, nothing sent) or None (never).
+        held: How many holds braked the arms.
+    """
+
+    #: The lines the relay answers with.
+    REFUSED, HOLDS, STALE = "refused by the fake relay", "both arms braking", "joint states are stale"
+    BUSY = "another two-arm motion is still running; nothing moved"
+    #: Seconds a goal's result comes after its time is up, and seconds the relay stays busy after a brake.
+    END_LAG, BRAKE = 0.1, 0.3
+
+    def __init__(self, robot: HuskyRobotInterface):
+        """Give `robot` a relay that is up."""
+        self.robot, self.accept, self.refuse, self.hold_answer, self.held = robot, True, None, True, 0
+        self.feeds = True
+        self.client = robot._follow = ActionClient()
+        self.holds = robot._relay_hold = Client()
+        robot._steady = lambda: robot._node.get_clock().now().nanoseconds * 1e-9
+        self.timer = robot._hold_timer = Timer(HOLD_ANSWER_DEADLINE, robot._on_hold_deadline, robot._steady)
+        self.timer.cancel()
+        #: The running goal and when it ends, or None; how many goals and holds were answered.
+        self._running, self._goals, self._holds = None, 0, 0
+        #: The time of the last tick, and until when the relay is busy braking.
+        self._t, self._busy_until = -math.inf, -math.inf
+
+    def tick(self, t: float) -> None:
+        """Answer what was sent since the last tick, feed and end the running goal, run the hold deadline."""
+        self._t = t
+        for sent in self.client.goals[self._goals:]:
+            self._take(sent, t)
+        self._goals = len(self.client.goals)
+        if self.hold_answer is not None:
+            for call in self.holds.calls[self._holds:]:
+                if self.hold_answer:
+                    self.end(FollowMultiArmTrajectory.Result.HELD, self.HOLDS)
+                call.answer(Trigger.Response(success=self.hold_answer,
+                                             message=self.HOLDS if self.hold_answer else self.STALE))
+            self._holds = len(self.holds.calls)
+        if self._running is not None:
+            sent, end = self._running
+            if self.feeds:
+                sent.feedback(FollowMultiArmTrajectory.Feedback(speed_scaling1=1.0, speed_scaling2=1.0))
+            if t >= end - 1e-9:
+                self._running = None
+                sent.finish(FollowMultiArmTrajectory.Result(message="both arms arrived"))
+        self.timer.tick()
+
+    def end(self, status: int, message: str) -> None:
+        """Brake both arms, and end the running goal, if any, with `status` and `message`."""
+        self.held += 1
+        self._busy_until = self._t + self.BRAKE
+        for arm in self.robot.arms.values():
+            point = JointTrajectoryPoint(positions=[float(value) for value in arm.joint_vector()])
+            point.time_from_start.nanosec = int(0.1e9)
+            arm._trajectory.messages.append(JointTrajectory(points=[point]))
+        if self._running is not None:
+            sent, self._running = self._running[0], None
+            sent.finish(FollowMultiArmTrajectory.Result(status=status, message=message))
+
+    def _take(self, sent, t: float) -> None:
+        """Answer one goal: not taken, ended at once with `refuse` or as busy (nothing moves), or run on both arms."""
+        if not self.accept:
+            sent.reject()
+            return
+        sent.accept()
+        if self._running is not None or t < self._busy_until:
+            sent.finish(FollowMultiArmTrajectory.Result(status=FollowMultiArmTrajectory.Result.INVALID,
+                                                        message=self.BUSY))
+            return
+        if self.refuse is not None:
+            sent.finish(FollowMultiArmTrajectory.Result(status=self.refuse, message=self.REFUSED))
+            return
+        halves = (sent.goal.trajectory1, sent.goal.trajectory2)
+        for arm, half in zip(self.robot.arms.values(), halves):
+            arm._trajectory.messages.append(half)
+        last = halves[0].points[-1].time_from_start
+        self._running = (sent, t + last.sec + last.nanosec * 1e-9 + self.END_LAG)
 
 
 class MocapDriver:

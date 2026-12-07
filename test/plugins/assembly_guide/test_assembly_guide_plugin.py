@@ -806,8 +806,8 @@ class ArmPlanner:
         if not self.finds:
             return answered(Plan(len(self.requests), request, "failed", None, "no path in 10 s"))
         rows = np.array([(0.0,) * len(request.goals), request.goals])
-        # * As the real planner's: its 0.2 s samples, and its waypoints apart from them.
-        path = ArmPath.along([f"j{i}" for i in range(len(request.goals))], rows, [])
+        # * As the real planner's: its samples and full-speed timing, and its waypoints apart from them.
+        path = ArmPath.along([f"j{i}" for i in range(len(request.goals))], rows)
         return answered(Plan(len(self.requests), request, "ready", path, "found"))
 
 
@@ -825,6 +825,9 @@ def test_a_one_arm_move_is_planned_by_the_arm_planner_and_fails_without_a_path(m
 
     route, basis, path, warned = asyncio.run(plan())
     assert route.ok and route.planner == "arm_planner.rrt_connect" and not warned
+    # * The arm planner's own full-speed timing goes with the route: Exec stretches it, times nothing again.
+    rows = route.result.trajectory.positions
+    assert route.timing is not None and np.array_equal(route.timing.positions[-1], rows[-1])
     assert len(route.result.trajectory.positions) == 2, "the planner's two waypoints, not its 0.2 s samples"
     assert route.result.trajectory.robot == "robots/alice" and len(route.result.trajectory.joint_names) == 6
     assert (basis.serial, basis.action) == ("a200-0804", "B21_H") and path.duration > 0.0

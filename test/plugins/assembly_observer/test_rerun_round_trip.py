@@ -21,6 +21,7 @@ from husky_assembly_teleop.plugins.assembly_observer.names import FORMAT
 from husky_assembly_teleop.plugins.assembly_observer.plugin import AssemblyObserverPlugin
 from husky_assembly_teleop.robot_interface.arm import SentTrajectory
 from husky_assembly_teleop.robot_interface.base import SentPath
+from husky_assembly_teleop.robot_interface.robot import HELD, RelayHold
 from husky_assembly_teleop.robot_interface.robot_lease import take_lease
 from husky_assembly_teleop.shared.recordings.runs import load_description, load_recording
 from husky_assembly_teleop.shared.runs.runs import record_event
@@ -40,16 +41,17 @@ SIGNALS = {"0806_base_pose", "0806_base_mocap", "0806_follower", "0806_streams",
            "object_B20_mocap", "monitor_late_share", "relay_drift"}
 EVENTS = {"session start", "session end", "state", "relay state", "objects state", "lease taken", "lease released",
           "soft stop", "arm moving", "base moving", "base still", "path sent", "path stop sent", "trajectory sent",
-          "hold sent", "clearance trip", "relay frame status", "log", "log lines lost"}
+          "hold sent", "arm relay hold", "clearance trip", "relay frame status", "log", "log lines lost"}
 
 
 @pytest.fixture
 def recorded(tmp_path, monkeypatch):
     """A session the observer recorded of the fake lab, with a tracked object, a relay and a process with a run.
 
-    Cindy is tracked and pushed 10 cm; her lease is taken, her left arm sent a trajectory, moves and gets a hold, a
-    path and its stop go to her base, a clearance trip and a soft stop hit her; the relay's frame status changes; the
-    console has a guide line, the process plugin's "loaded" line and a flood it cannot keep. Two chunks.
+    Cindy is tracked and pushed 10 cm; her lease is taken, her left arm sent a trajectory, moves and gets a hold, her
+    arm relay answers one, a path and its stop go to her base, a clearance trip and a soft stop hit her; the relay's
+    frame status changes; the console has a guide line, the process plugin's "loaded" line and a flood it cannot keep.
+    Two chunks.
     """
     from builtin_interfaces.msg import Duration
     from crl_husky_msgs.msg import BasePath
@@ -95,6 +97,7 @@ def recorded(tmp_path, monkeypatch):
             lab.bases[CINDY] = Pose((3.0 + 0.02 * (step - 1), 1.0, 0.0))
         if step == 4:
             arm.trajectories_sent.fire(SentTrajectory(np.zeros(6), 0.2, 1, 1, t, t))
+            lab.cindy.holds_asked.fire(RelayHold(HELD, "both arms braking", t, t))
             base.paths_sent.fire(SentPath(7, 0, 0, np.zeros(2), t, t))
             pair = ("tools/a200-0806/left_ur_arm", "obstacles/rack")
             contact = Contact(pair, (1.0, 0.5, 0.8), (1.0, 0.5, 0.81), -0.003)
@@ -164,6 +167,7 @@ def test_the_viewer_reads_every_name_of_a_recorded_session(recorded, tmp_path, m
     assert text["path stop sent"] == "0806 base path stop by robot_control: test"
     assert text["trajectory sent"] == "0806 left_ur_arm trajectory, 2 points, 2.0 s by robot_control: test"
     assert text["hold sent"].startswith("0806 left_ur_arm hold, 0.2 s")
+    assert text["arm relay hold"] == "0806 arm relay hold held by robot_control: test: both arms braking"
     assert text["clearance trip"] == "0806 clearance trip: came within 5 mm of rack"
     assert text["base still"].startswith("0806 base still after") and text["base moving"].startswith("0806 base moving")
     assert text["relay frame status"] == "relay frame status → refit pending"

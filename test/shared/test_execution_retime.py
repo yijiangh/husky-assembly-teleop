@@ -290,7 +290,7 @@ def test_a_dense_held_transfer_runs_without_stopping():
     rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
     for asked in (0.0, 10.0, 40.0):
         timed = retime(rows, asked)
-        assert timed.stops == (0, len(rows) - 1) and timed.minimum < 20.0
+        assert timed.stops == (0, len(rows) - 1) and timed.minimum < 21.0
         assert np.all(np.max(np.abs(timed.velocities[1:-1]), axis=1) > 0.0)
         assert_runs_within_limits(rows, timed)
 
@@ -347,6 +347,24 @@ def test_short_straight_moves_keep_the_limits():
             path[1] = np.radians(degrees) * np.array(shape)
             for asked in (0.0, 1.0):
                 assert_runs_within_limits(path, retime(path, asked))
+
+
+def test_a_stretched_timing_runs_the_same_curve_slower():
+    """`lasting` keeps the samples: the cubic passes the same points, its acceleration over the stretch squared."""
+    rows = np.array(json.loads(B35_J_TRANSFER.read_text())["rows"])
+    fastest = retime(rows)
+    slow = fastest.lasting(3.0 * fastest.duration)
+    assert np.array_equal(slow.positions, fastest.positions) and slow.duration == 3.0 * fastest.duration
+    fast_acceleration, _speed, fast_points = executed(fastest)
+    slow_acceleration, _speed, slow_points = executed(slow)
+    assert np.allclose(slow_points, fast_points, atol=1e-12)
+    assert np.isclose(slow_acceleration, fast_acceleration / 9.0)
+    # * Never faster than the fastest timing, from any stretch; never over 300 s.
+    assert fastest.lasting(0.5 * fastest.duration).duration == slow.lasting(0.0).duration == fastest.minimum
+    with pytest.raises(RetimeError, match="300 s"):
+        fastest.lasting(301.0)
+    asked = retime(rows, 40.0)
+    assert asked.duration == 40.0 and np.allclose(asked.velocities, fastest.lasting(40.0).velocities)
 
 
 if __name__ == "__main__":

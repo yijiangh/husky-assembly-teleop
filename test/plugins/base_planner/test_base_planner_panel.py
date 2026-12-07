@@ -64,7 +64,10 @@ class Planner(PlannerService):
 
 
 def panel_for(api) -> BasePlannerPanel:
-    """A panel without its GUI: SERIAL chosen, target at GOAL, margin 7 cm, task "passage", Record on, driving `api`."""
+    """A panel without its GUI: SERIAL chosen, target at GOAL, margin 7 cm, task "passage", Record on, driving `api`.
+
+    No wiggle holds.
+    """
     panel = BasePlannerPanel()
     panel._api, panel.serial, panel._has_target = api, SERIAL, True
     panel._used = SimpleNamespace(touch=lambda: None, active=True)
@@ -73,6 +76,8 @@ def panel_for(api) -> BasePlannerPanel:
     panel._debug_on, panel._task = SimpleNamespace(value=True), SimpleNamespace(value="passage")
     panel._recording, panel._experiment = SimpleNamespace(value=True), SimpleNamespace(value="trial")
     panel._collisions = FakeCollisions()
+    # * The planner plugin, for what the panel asks it directly: no wiggle asked about.
+    panel._planner = SimpleNamespace(wiggle_used=lambda plan: None, wiggle_holding=lambda ctx, serial: None)
     return panel
 
 

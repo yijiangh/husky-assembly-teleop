@@ -517,8 +517,8 @@ class BaseExperimentPlugin(HuskyPlugin):
     async def _run_twist(self, ctx: PluginContext, plan: Plan, automation: dict) -> None:
         """Drive one constant-command run open loop: stand TWIST_LEAD, hold the command for its duration, stop, settle, save.
 
-        The command is sent every tick from here; the clearance runs as in `_run`. On the real robot it needs the
-        velocity controller (without it the run ends "not driven" and automation pauses); the simulator has none.
+        The command is sent every tick from here; the clearance runs as in `_run`. It needs the velocity controller
+        (without it the run ends "not driven" and automation pauses); the simulator's mock controller manager runs one.
         """
         robot = ctx.world.robots[plan.serial]
         base = robot.base

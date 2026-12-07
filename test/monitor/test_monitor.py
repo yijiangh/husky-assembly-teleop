@@ -373,6 +373,38 @@ def test_shutdown_tears_down_in_reverse_order_once_and_waits_for_cleanup(monkeyp
     assert all(view.cleared for view in monitor._viz.views.values()) and monitor._viz.stopped
 
 
+class HoldingRobot:
+    """A robot with a hold asked of its arm relay, answered after `pumps` more pumps of ROS, or never (None)."""
+
+    def __init__(self, monitor_of, pumps: int | None):
+        """Pending from the start; `monitor_of()` is the monitor, whose pumps it counts."""
+        self._pumped, self.pumps, self.settled, self.pending_at_release = monitor_of, pumps, [], None
+
+    @property
+    def hold_pending(self) -> bool:
+        """Whether the answer is still out."""
+        return not self.settled and (self.pumps is None or self._pumped() < self.pumps)
+
+    def settle_hold(self, why: str) -> None:
+        """Keep the call, and whether the hold was still pending then."""
+        self.settled.append((why, self.hold_pending))
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("pumps, pending_when_settled", [(5, False), (None, True)])
+def test_shutdown_settles_a_hold_asked_of_an_arm_relay_before_ros_stops(monkeypatch, pumps, pending_when_settled):
+    """ROS keeps running until the relay answered the hold; one it never answers goes to each arm before the release."""
+    monkeypatch.setattr(monitor_module, "HOLD_ANSWER_DEADLINE", 0.02)
+    pumped, order = [0], []
+    robot = HoldingRobot(lambda: pumped[0], pumps)
+    monitor = build(monkeypatch, Recorder("a", []), robots=[robot])
+    monitor._pump_ros = lambda: pumped.__setitem__(0, pumped[0] + 1) or 0
+    monitor._executor = SimpleNamespace(shutdown=lambda: order.append(("released", len(robot.settled))))
+    asyncio.run(monitor.shutdown())
+    assert robot.settled == [("the monitor shuts down", pending_when_settled)] and order == [("released", 1)]
+    assert pumps is None or pumped[0] >= pumps
+
+
 def test_a_teardown_that_raises_does_not_stop_the_others(monkeypatch):
     """Every set-up plugin is torn down even if one teardown raises; the error is logged."""
     calls = []
@@ -397,8 +429,11 @@ def test_a_clearance_is_checked_every_tick_and_trips_on_what_was_found_or_a_lost
     monitor._snapshot = known
     ctx = monitor._loaded["a"].ctx
 
+    # * A part of r1 that r0's plan keeps closer: the check gets its own margin.
+    pairs = {frozenset({robot_id("r1")}): 0.01}
+
     async def drive(serial):
-        with ctx.clearance([serial]) as clearance:
+        with ctx.clearance([serial], pair_margins=pairs) as clearance:
             await ctx.wait_until(lambda: False)
         return clearance
 
@@ -406,8 +441,9 @@ def test_a_clearance_is_checked_every_tick_and_trips_on_what_was_found_or_a_lost
         found = ctx.spawn("drive r0", drive("r0"))
         await asyncio.sleep(0)
         await monitor._tick()
-        (key, own, margin, assumable, _allowed, check_self), = monitor._clearances.asked[-1]
+        (key, own, margin, assumable, _allowed, check_self, asked_pairs), = monitor._clearances.asked[-1]
         assert own == robot_id("r0") and margin == STOP_DISTANCE and assumable == frozenset() and check_self
+        assert asked_pairs == pairs
         monitor._clearances.found = [(key, "came within 10 cm of wall", None)]
         await monitor._tick()
         lost = ctx.spawn("drive r1", drive("r1"))
@@ -463,12 +499,13 @@ def test_a_watch_joins_a_check_every_half_second_and_only_reports(monkeypatch):
     known = Scene(robots={robot_id("r0"): RobotObject(robot_id("r0"), SimpleNamespace(movable_joints=()), Pose(), {})})
     monkeypatch.setattr(monitor_module, "take_snapshot", lambda *_args: known)
     monitor._snapshot = known
-    watch = monitor._loaded["a"].ctx.watch_clearance(["r0"], ARM_STOP_DISTANCE)
+    pairs = {frozenset({"bars/b"}): 0.001}
+    watch = monitor._loaded["a"].ctx.watch_clearance(["r0"], ARM_STOP_DISTANCE, pair_margins=pairs)
 
     async def run():
         await monitor._tick()
-        (key, own, margin, _assumable, _allowed, _check_self), = monitor._clearances.asked[-1]
-        assert key[1] is watch and own == robot_id("r0") and margin == ARM_STOP_DISTANCE
+        (key, own, margin, _assumable, _allowed, _check_self, asked_pairs), = monitor._clearances.asked[-1]
+        assert key[1] is watch and own == robot_id("r0") and margin == ARM_STOP_DISTANCE and asked_pairs == pairs
         monitor._clearances.found = [(key, "came within 1 cm of the rack", SimpleNamespace())]
         await monitor._tick()
         found, asked = dict(watch.found), len(monitor._clearances.asked)

@@ -51,11 +51,16 @@ robotics or UI words are not listed. Paths are relative to `husky_assembly_teleo
   (`WorldMoved`). Not the panels' Live/Paused button, not a frozen dataclass. `world/freeze.py`.
 - **clearance / trip / watch / path clearance**: a clearance soft stops a robot a task drives once it comes within
   its margin of anything, always below what its plans keep (arms plan 1 cm, 5 cm from the floor, stop at 5 mm; bases plan 10 cm, stop at
-  5 cm; a plan keeping less stops at half of it, `stop_for`); a trip is one firing; a watch is checked the same way
+  5 cm; a part a plan keeps closer stops at half of that, on its own, `pair_stops`); a trip is one firing; a watch is checked the same way
   but only reports. The Clearance box turns it on or off. The base planner's path clearance is instead a recorded
   distance. [plugins.md, Clearance](lab/plugins.md#clearance), `world/clearance.py`.
-- **hold**: the arm command "stop and stay" (no lease needed). Not a D-pad hold button, a support robot's bar hold
-  (`bar_holding`), or a precondition that holds (below). `robot_interface/arm.py`.
+- **hold**: the arm command "stop and stay" (no lease needed); a robot's hold (`HuskyRobotInterface.hold`) has the
+  arm relay brake both arms of a two-arm motion it runs together, and sends each arm its own otherwise. Not a D-pad
+  hold button, a support robot's bar hold
+  (`bar_holding`), or a precondition that holds (below). `robot_interface/arm.py`, `robot_interface/robot.py`.
+- **arm relay**: the onboard `MultiArmRelay` of a two-arm robot, which starts both arms' trajectories in one control
+  cycle, answers how the motion ended, and holds both arms together; a robot with no such relay gets no two-arm
+  motion. Not the mocap relay. `robot_interface/robot.py`.
 - **safety sync**: the onboard `multi_arm_safety_sync`, which must vouch for an arm before any arm motion goes out.
   Not time sync, not the Drive's sync. `robot_interface/arm.py`.
 - **simulated part**: a base, arm or mocap counts as simulated only while its announcements keep coming.

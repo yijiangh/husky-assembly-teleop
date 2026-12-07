@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import math
+import threading
 from collections import deque
 from contextlib import contextmanager
 from dataclasses import replace
@@ -13,7 +14,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from planning_fixtures import ALICE, BELLE, CINDY, purged_process, robot_config
-from plugin_fakes import WATCHES, ArmDriver, FakeContext, fake_arm, fake_node, fake_robot, watch_clearance
+from crl_husky_msgs.action import FollowMultiArmTrajectory
+from plugin_fakes import (WATCHES, ArmDriver, FakeContext, RelayDriver, fake_arm, fake_node, fake_robot,
+                          watch_clearance)
 from robot_fakes import lease_test_robots, wait_ticks_until
 from robot_lab import RobotLab
 
@@ -25,11 +28,11 @@ from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_name
 from husky_assembly_teleop.plugins.arm_planner.planner_plugin import ArmPlannerPlugin
 from husky_assembly_teleop.shared.arm_planner_contract import MAX_SLOWDOWN, ArmPlanRequest
 from husky_assembly_teleop.shared.execution.send import ARRIVED_TOLERANCE
-from husky_assembly_teleop.shared.planner.planner_search import PlanResult
+from husky_assembly_teleop.shared.planner.planner_search import WAIT_MARGIN, PlanResult
 from husky_assembly_teleop.shared.planner.plan import Plan, PlannerContract
 from husky_assembly_teleop.ui.style import FAIL, NONE, OK
 from husky_assembly_teleop.world.checks import BAD, GOOD, PENDING, WARN, Check
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, Clamp
 from husky_assembly_teleop.world.clearance import ARM_STOP_DISTANCE, Clearance, ClearanceRefused
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -69,7 +72,7 @@ class FakeCtx:
                                 tracking_valid=True, tracked=True)
         self.world = SimpleNamespace(robots={SERIAL: SimpleNamespace(
             config=SimpleNamespace(serial=SERIAL), arms={ARM: arm}, base=SimpleNamespace(mocap_id=5, state=mocap),
-            lease=None)})
+            lease=None, hold=lambda: {ARM: arm.hold()})})
         robot = RobotObject(robot_id(SERIAL), SimpleNamespace(movable_joints=()), pose(0.0, 0.0, 0.0), {})
         self.scene = SimpleNamespace(snapshot=Scene(robots={robot.id: robot}))
         self.kinematics = SimpleNamespace(joints=lambda _serial: self.joints,
@@ -91,7 +94,7 @@ class FakeCtx:
     wait_until = staticmethod(wait_ticks_until)
 
     @contextmanager
-    def clearance(self, _serials, _margin, unknown_arms=(), unknown_robots=(), refuse_first=False):
+    def clearance(self, _serials, _margin, unknown_arms=(), unknown_robots=(), refuse_first=False, pair_margins=None):
         """Keep no clearance: nothing here could trip one."""
         yield
 
@@ -113,7 +116,7 @@ def make_planner(ctx: FakeCtx) -> ArmPlannerPlugin:
 def found_path(monkeypatch):
     """Every search finds PATH."""
     monkeypatch.setattr(arm_plugin, "plan_arms",
-                        lambda world, mirror, arms, goal, abort: PlanResult(PATH, seconds=0.1))
+                        lambda world, mirror, arms, goal, abort, limit: PlanResult(PATH, seconds=0.1))
 
 
 def run(planner: ArmPlannerPlugin, ctx: FakeCtx, scenario):
@@ -215,8 +218,10 @@ def _driven(speed: float = 1.0, start: np.ndarray = START, **measured) -> tuple[
 
 
 def _commit(ctx: FakeContext, answers: list, cancel_after: int | None = None, clearance: bool = True,
-            planner: ArmPlannerPlugin | None = None) -> np.ndarray:
-    """Execute the ready plan under the robot's lease, cancelled after `cancel_after` ticks if given; then let 2 s pass.
+            planner: ArmPlannerPlugin | None = None, plan: Plan | None = None) -> np.ndarray:
+    """Execute `plan` (else the ready plan) under the robot's lease, cancelled after `cancel_after` ticks if given.
+
+    Then let 2 s pass.
 
     Returns:
         np.ndarray: The arm's joints when the commit ended (and the lease went back).
@@ -225,9 +230,9 @@ def _commit(ctx: FakeContext, answers: list, cancel_after: int | None = None, cl
 
     async def commit():
         with ctx.lease_robots([SERIAL], "commit plan 1"):
-            plan = ready_plan()
-            planner._clearance[plan.id] = clearance
-            await planner.execute(ctx, plan, lambda *answer: answers.append(answer))
+            committed = plan or ready_plan()
+            planner._clearance[committed.id] = clearance
+            await planner.execute(ctx, committed, lambda *answer: answers.append(answer))
 
     async def scenario():
         task = asyncio.create_task(commit())
@@ -273,6 +278,31 @@ def test_with_clearance_unticked_the_path_goes_out_without_one():
 
 
 @pytest.mark.safety
+def test_a_pair_clamped_at_the_start_keeps_its_own_clearance_and_everything_else_the_usual():
+    """The lab's Cindy plan: wrist_1 0.5 mm from her own tool (checked on contact only anyway) and 2 mm from a bar.
+
+    Only those pairs stop closer; the chip names the bar first, and leaves it out once the bar is not in the scene.
+    """
+    wrist, tool, bar = f"{robot_id(SERIAL)}/{ARM}_wrist_1_link", robot_config(CINDY).model.tools[f"{ARM}_tool0"].id, \
+        "bars/B1"
+    clamps = (Clamp(wrist, tool, 0.0005, 0.01, contact_only=True), Clamp(wrist, bar, 0.002, 0.01))
+    plan = Plan(1, REQUEST, "ready", path=replace(PATH, margins=replace(ARM_PLAN_MARGINS, clamps=clamps)))
+    ctx, answers, planner = _driven()[0], [], ArmPlannerPlugin()
+    stops = {frozenset((wrist, tool)): 0.0, frozenset((wrist, bar)): pytest.approx(0.001)}
+    assert planner.stop_distance(plan) == ARM_STOP_DISTANCE and planner.pair_stops(plan) == stops
+    assert planner.close_note(plan) == (
+        f"the plan keeps only 0.2 cm between {ARM}_wrist_1_link and bars/B1, so its clearance there is 0.1 cm (and 1 "
+        f"more with its own); everything else keeps the usual 0.5 cm")
+    planner._ctx = ctx
+    assert planner.close_note(plan) == (
+        f"the plan keeps only 0.05 cm between {ARM}_wrist_1_link and the {ARM} tool, a tool and its own arm, which "
+        f"the clearance checks for contact only; everything else keeps the usual 0.5 cm")
+    _commit(ctx, answers, planner=planner, plan=plan)
+    assert [(clearance.margin, clearance.pair_margins) for clearance in ctx.clearances] == [(ARM_STOP_DISTANCE, stops)]
+    assert planner.pair_stops(ready_plan()) == {} and planner.close_note(ready_plan()) == ""
+
+
+@pytest.mark.safety
 def test_a_start_too_close_is_refused_and_nothing_sent():
     """Clearance ticked: nothing goes out before the first check; too close there, it says to untick Clearance."""
     (ctx, arm), answers, planner = _driven(), [], ArmPlannerPlugin()
@@ -280,7 +310,7 @@ def test_a_start_too_close_is_refused_and_nothing_sent():
                           problem="came within 0.5 cm of the rack")
 
     @contextmanager
-    def clearance(serials, margin, unknown_robots=(), refuse_first=False):
+    def clearance(serials, margin, unknown_robots=(), refuse_first=False, pair_margins=None):
         # * As the monitor ends it: refused at the first check, the commit cancelled.
         assert refuse_first and margin == ARM_STOP_DISTANCE
         yield too_close
@@ -314,6 +344,40 @@ def test_execute_reports_an_arm_that_refuses_the_path():
     (sent, message), = answers
     assert not sent and "refused" in message and not arm._trajectory.messages
     assert (_chip(planner).label, _chip(planner).level) == ("refused", BAD)
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("refuse", [None, FollowMultiArmTrajectory.Result.ARM_REJECTED])
+def test_a_two_arm_commit_is_answered_sent_only_once_the_arm_relay_runs_it(refuse):
+    """The relay runs the goal: "sent" at its first feedback. It refuses: never "sent", its line, nothing moved."""
+    drivers, other = [], "right_ur_arm"
+    ctx = FakeContext(name="arm_planner", step=lambda t: [driver.tick(t) for driver in drivers], snapshot=Scene(
+        robots={robot_id(SERIAL): RobotObject(robot_id(SERIAL), robot_config(CINDY).model, Pose(), {})}))
+    node = fake_node(ctx.now, ctx.logs)
+    arms = [fake_arm(node, name, START) for name in (ARM, other)]
+    ctx.world.robots[SERIAL] = robot = fake_robot(node, SERIAL, arms)
+    relay = RelayDriver(robot)
+    relay.refuse = refuse
+    drivers += [relay, *(ArmDriver(arm, robot) for arm in arms)]
+    path = replace(ArmPath.along([*NAMES, *arm_joint_names(other)], np.array([[*START, *START], [*GOAL, *START]])),
+                   margins=ARM_PLAN_MARGINS)
+    plan = Plan(1, ArmPlanRequest(SERIAL, ARM, tuple(GOAL), also=((other, tuple(START)),)), "ready", path=path)
+    planner, answers = ArmPlannerPlugin(), []
+
+    async def commit():
+        with ctx.lease_robots([SERIAL], "commit plan 1"):
+            planner._clearance[plan.id] = False
+            await planner.execute(ctx, plan, lambda *answer: answers.append((*answer, len(relay.client.goals))))
+
+    asyncio.run(commit())
+    if refuse is None:
+        assert answers == [(True, f"sent to {SERIAL} {ARM}", 1)] and _chip(planner).label == "done"
+        assert np.allclose(arms[0].joint_vector(), GOAL, atol=1e-3)
+    else:
+        (sent, message, _goals), = answers
+        assert not sent and "arm relay refused the motion" in message and RelayDriver.REFUSED in message
+        assert (_chip(planner).label, _chip(planner).level) == ("refused", BAD)
+        assert not any(arm._trajectory.messages for arm in arms)
 
 
 @pytest.mark.safety
@@ -489,6 +553,20 @@ def test_the_slow_down_row_re_times_the_plan_and_new_plans_take_its_slowdown():
     planner._plan = Plan(3, REQUEST, "planning")
     panel._set_slowdown(1.0)
     assert panel._slowdown == 1.0, "chosen before the plan is ready: the plan takes it once it is"
+
+
+def test_the_time_limit_row_gives_every_later_search_more_time(monkeypatch):
+    """Chosen on the panel, the limit reaches the search and the wait for it, and the planning line says so."""
+    limits = []
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort, limit:
+                        limits.append(limit) or PlanResult(PATH, seconds=0.1))
+    ctx = FakeCtx()
+    planner = make_planner(ctx)
+    make_panel(planner)._set_time_limit("300")
+    search = planner.make_search(ctx, REQUEST, threading.Event())
+    search.work()
+    assert limits == [300.0] and "(up to 5 min)" in search.message
+    assert search.time_limit == 300.0 + WAIT_MARGIN + arm_plugin.LOAD_ALLOWANCE
 
 
 def test_make_request_takes_the_sliders():
@@ -712,7 +790,7 @@ def test_a_plan_refused_for_a_collision_shows_its_hit_until_the_next_plan(monkey
     """A target in collision lists its hit in the collisions panel, ticked; the next plan found removes it."""
     hit = SimpleNamespace(where="target", message="target is in collision: a with b")
     results = iter([PlanResult(None, hit.message, hit=hit), PlanResult(PATH, seconds=0.1)])
-    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort: next(results))
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, mirror, arms, goal, abort, limit: next(results))
     ctx = FakeCtx()
     planner = make_planner(ctx)
     panel = make_panel(planner)
@@ -838,7 +916,7 @@ def test_another_plugins_plan_sets_the_panels_arms_and_targets():
 
 def failed_plan(monkeypatch, saved) -> tuple[Plan, list[str]]:
     """Plan REQUEST with a search that fails with a detail, `saved` for `save_problem`: the plan and warnings."""
-    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, scene, arms, goal, abort: PlanResult(
+    monkeypatch.setattr(arm_plugin, "plan_arms", lambda world, scene, arms, goal, abort, limit: PlanResult(
         None, "no path found in 60 s", 60.0, detail="9 of 10 poses checked were blocked"))
     if saved is not None:
         monkeypatch.setattr(arm_plugin, "save_problem", saved)

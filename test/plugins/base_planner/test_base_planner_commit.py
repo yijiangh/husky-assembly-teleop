@@ -66,11 +66,12 @@ def test_follower_drives_what_the_preview_shows(corners):
 class FakeBase:
     """A base that keeps the paths sent to it."""
 
-    def __init__(self, pose_age=0.02, estopped=False, follower_age=0.1, refuses=False):
+    def __init__(self, pose_age=0.02, estopped=False, follower_age=0.1, refuses=False, takes_model=True):
         """A base at ROS time 10 s.
 
         Its last valid mocap sample arrived `pose_age` seconds ago (None: never), its follower report is
-        `follower_age` seconds old (None: no follower), and `refuses` makes `send_path` reject the path.
+        `follower_age` seconds old (None: no follower), `refuses` makes `send_path` reject the path, and
+        `takes_model` is whether its follower takes a robot model with a path.
         """
         follower = None if follower_age is None else SimpleNamespace(update_time=10.0 - follower_age)
         errors = deque() if pose_age is None else deque([(10.0 - pose_age, 0.0)])
@@ -82,18 +83,19 @@ class FakeBase:
                                      estopped=estopped, follower=follower)
         self._node = Node(10.0)
         self.refuses = refuses
-        self.sent, self.stops = [], 0
+        self.sent, self.models, self.stops, self.takes_model = [], [], 0, takes_model
         self.follower_reports, self.odometry_messages = Event(f"{SERIAL}_follower"), Event(f"{SERIAL}_odometry")
         self.mocap_messages = Event(f"{SERIAL}_mocap")
 
     #: The base's own gate, as the real base has it.
     follow_problem = BaseInterface.follow_problem
 
-    def send_path(self, *args):
-        """Keep the path; its id is always 7."""
+    def send_path(self, *args, model=None):
+        """Keep the path and its model; its id is always 7."""
         if self.refuses:
             raise ValueError("the path holds a value that is not finite")
         self.sent.append(args)
+        self.models.append(model)
         return 7
 
     def stop_path(self):
@@ -140,11 +142,11 @@ class CommitCtx:
 
     @contextmanager
     def clearance(self, serials, margin=STOP_DISTANCE, unknown_arms=(), unknown_robots=(), refuse_first=False,
-                  check_self=True):
+                  check_self=True, pair_margins=None):
         """Never trip, checked clear at once; keep it, and the arms it lets be unknown."""
         self.unknown_arms = unknown_arms
         self.clearances.append(Clearance(tuple(serials), margin, refuse_first=refuse_first, check_self=check_self,
-                                         checked=True))
+                                         pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
 
@@ -153,8 +155,11 @@ def test_the_planner_offers_the_planner_api():
     assert isinstance(BasePlannerPlugin(), PlannerContract)
 
 
-def commit(base: FakeBase, unknown_robots=(), ctx: CommitCtx | None = None, clearance: bool = True):
+def commit(base: FakeBase, unknown_robots=(), ctx: CommitCtx | None = None, clearance: bool = True,
+           model: dict | None = None):
     """Commit a ready plan for SERIAL on `base` through the planner's API; returns (sent, message) and the planner.
+
+    With `model`, the plan was made for the follower to drive with it (a wiggle's).
 
     The run follows the path until the test ends, which cancels it.
     """
@@ -162,7 +167,7 @@ def commit(base: FakeBase, unknown_robots=(), ctx: CommitCtx | None = None, clea
     ctx = ctx or CommitCtx(base)
     planner._path_check = lambda *_args: SimpleNamespace(level=WARN, label="following", detail="")
     planner.setup(ctx)
-    path = planned((0.0, 0.0, 0.0), (1.0, 1.0, 0.0))
+    path = replace(planned((0.0, 0.0, 0.0), (1.0, 1.0, 0.0)), follower_model=model)
     planner._plan = Plan(1, BasePlanRequest(SERIAL, tuple(path.goal)), "ready", path)
 
     async def main():
@@ -198,7 +203,31 @@ def test_commit_sends_a_geometric_path_capped_at_the_planning_speeds():
     (x, y, yaw, t, linear, angular, scale), = base.sent
     np.testing.assert_array_equal(np.column_stack([x, y, yaw]), planner.plan.path.points)
     assert t is None and (linear, angular) == (MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED) and scale is None
-    assert planner._runs[SERIAL].path_id == 7
+    assert planner._runs[SERIAL].path_id == 7 and base.models == [None]
+
+
+#: A wiggle's model for Cindy, as the planner sends it.
+MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "speed_efficiency": 0.97,
+         "steering_efficiency": 1.1, "cmd_delay_sec": 0.1}
+
+
+@pytest.mark.safety
+def test_commit_sends_a_plan_made_for_the_wiggles_model_with_it():
+    """The path goes out with the model it was planned with."""
+    base = FakeBase()
+    (sent, _message), _planner = commit(base, model=MODEL)
+    assert sent and len(base.sent) == 1 and base.models == [MODEL]
+
+
+@pytest.mark.safety
+def test_a_plan_made_for_the_wiggles_model_is_refused_once_the_follower_takes_none():
+    """Never sent as a plain path: refused, plan again; a plan made without a model still goes."""
+    base = FakeBase(takes_model=False)
+    (sent, message), planner = commit(base, model=MODEL)
+    assert not sent and "plan again" in message and not base.sent and planner.plan.state == "ready"
+    assert planner.run_check(None, SERIAL).label == "refused"
+    (sent, _message), _planner = commit(base)
+    assert sent and base.models == [None]
 
 
 @pytest.mark.safety
@@ -415,10 +444,10 @@ class FakeClock:
 
     @contextmanager
     def clearance(self, serials, margin=STOP_DISTANCE, unknown_arms=(), unknown_robots=(), refuse_first=False,
-                  check_self=True):
+                  check_self=True, pair_margins=None):
         """Keep the clearance asked for, checked clear at once; a test trips it: its problem set, the run cancelled."""
         self.clearances.append(Clearance(tuple(serials), margin, refuse_first=refuse_first, check_self=check_self,
-                                         checked=True))
+                                         pair_margins=dict(pair_margins or {}), checked=True))
         yield self.clearances[-1]
 
     async def wait_until(self, predicate, timeout_s=None, description=""):
@@ -473,7 +502,7 @@ def test_run_is_recorded_until_the_follower_is_done(tmp_path, stopped_while_sett
             base.follower_reports.fire(replace(follower, update_time=t - late, stamp=t - late - 0.01,
                                                command=np.array([0.2, 0.0])))
 
-    base.follow_problem, base.send_path, base.stop_path = (lambda: ""), (lambda *_args: 7), (lambda: None)
+    base.follow_problem, base.send_path, base.stop_path = (lambda: ""), (lambda *_args, **_model: 7), (lambda: None)
     ctx = FakeClock(robot, step)
     plugin = BasePlannerPlugin()
     plugin._recordings = tmp_path
@@ -526,8 +555,9 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
     A new commit to this robot only ends the old run: its own path replaces the old one on the follower. The run
     chip is red for a trip (its own clearance, or a soft stop for another reason), grey for Cancel and Stop all.
     """
-    # * Planned keeping only 2 cm (its start or target that close to something): the clearance is half of that.
-    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=COLLISION_MARGIN)
+    # * Planned keeping only 2 cm from a bar (its start or target that close): its clearance is half of that.
+    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=COLLISION_MARGIN,
+                   close=(("bars/B25", "B25", COLLISION_MARGIN),))
     follower = FollowerState(controller="pure_pursuit", state="following", reason="", path_id=7, timed=False,
                              piece=0, piece_count=1, turning=False, progress=0.0, reference=np.zeros(3),
                              lookahead=np.full(2, np.nan), cross_track_error=0.0, along_track_error=np.nan,
@@ -536,7 +566,7 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
     base = SimpleNamespace(state=SimpleNamespace(position=np.zeros(3), orientation=np.array([0.0, 0.0, 0.0, 1.0]),
                                                  follower=follower),
                            stop_path=lambda: stops.append(how), follow_problem=lambda: "",
-                           send_path=lambda *_args: 7,
+                           send_path=lambda *_args, **_model: 7,
                            follower_reports=Event(f"{SERIAL}_follower"), odometry_messages=Event(f"{SERIAL}_odometry"),
                            mocap_messages=Event(f"{SERIAL}_mocap"))
     latch = SoftStopLatch(SERIAL)
@@ -569,10 +599,11 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
 
     asyncio.run(scenario())
     assert stops == ([] if how == "replaced" else [how])
-    # * Planned closer than BASE_PLAN_DISTANCE, the clearance is half the plan's margin, so following the path a
-    #   little off does not trip it; not against itself, the arms stand still.
-    assert [(clearance.serials, clearance.margin, clearance.check_self) for clearance in ctx.clearances] == \
-        [((SERIAL,), COLLISION_MARGIN / 2, False)]
+    # * Planned closer than BASE_PLAN_DISTANCE to the bar, its clearance is half of that, so following the path a
+    #   little off does not trip it; everything else keeps STOP_DISTANCE. Not against itself: the arms stand still.
+    assert [(clearance.serials, clearance.margin, clearance.check_self, clearance.pair_margins)
+            for clearance in ctx.clearances] == \
+        [((SERIAL,), STOP_DISTANCE, False, {frozenset({"bars/B25"}): COLLISION_MARGIN / 2})]
     if how == "clearance":
         assert ctx.logs[-1].endswith(f"soft stopped: robot {SERIAL} came within 10 cm of wall")
     if chip is None:  # * replaced: the newer commit's run takes the chip's place
