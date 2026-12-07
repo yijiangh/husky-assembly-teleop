@@ -119,3 +119,15 @@ without complaint while the arms did not move since; the follower uses it too.
   pushed, not on the robots.
 - Open: the follower uses xICR as a geometric offset (1.3 cm off the turning centre at efficiency 1.10; the planner's
   simulation has the same); the store is read once at start; nothing of this branch has run on a real robot.
+
+## First real carry-pose drive (2026-12-07 17:10)
+
+Cindy with crl-husky `hs/drive-model` (uploaded to her only, built there), the monitor from `yh/base_wiggle_store` with
+the new message through overlays.
+
+- Wiggle in the carry pose: turning centre -12.5 cm, steering efficiency 1.10, xICR -13.8 cm, left offset -2.5 cm, no
+  problem.
+- Plan: lattice, 2.26 m, "xICR -13.8 cm from the wiggle, the follower drives with the wiggle's model".
+- Her follower logged the model with the path (x_icr -0.138, steering 1.104) and reached the end in 18 s (planned
+  15.6 s); the monitor's run ended "done".
+- Not recorded: the drive itself (Record was off), so its tracking error is not known.
