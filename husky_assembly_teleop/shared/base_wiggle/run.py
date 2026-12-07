@@ -1,8 +1,8 @@
 """
 The wiggle on a robot: check its sweep, send its commands open loop every tick, record it, estimate the turning centre.
 
-Any plugin may run it inside one of its tasks (`run_wiggle`); the arms keep their pose throughout. A run is saved, if
-wanted, in the wiggle's own recordings folder (`save_run`).
+Any plugin may run it inside one of its tasks (`run_wiggle`); the arms keep their pose throughout. A run is saved in the
+wiggle's own recordings folder (`save_run`), with or without its recording.
 """
 
 from __future__ import annotations
@@ -104,7 +104,7 @@ async def run_wiggle(ctx: PluginContext, run: WiggleRun, unknown_robots: Collect
     """
     robot = ctx.world.robots[run.serial]
     base = robot.base
-    run.started, run.simulated, run.arms = started_at(), base.simulation is not None, _arm_joints(robot)
+    run.started, run.simulated, run.arms = started_at(), base.simulation is not None, arm_joints(robot)
     pose, twist = signals.base_floor_pose(robot, every_message=True), signals.twist_sent(robot)
     clearance: Clearance | None = None
     # * Whether this run holds the robot's lease: only then may its final zero twist go out.
@@ -178,15 +178,17 @@ def checked_angle(settings: WiggleSettings) -> float:
     return settings.angle * (1.0 + SLACK_SHARE) + SLACK
 
 
-def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz") -> Path:
-    """Save a run into a new folder under `recordings`/<robot>: experiment.json and its recording; returns that.
+def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz", recording: bool = True) -> Path:
+    """Save a run into a new folder under `recordings`/<robot>: experiment.json, and its recording if `recording`.
+
+    Returns the folder.
 
     Raises:
         OSError: If `recordings` is missing (made in Drive, never here) or a file cannot be written.
     """
     folder = run_folder(recordings, run.serial, "wiggle", "sim" if run.simulated else "real")
     write_description(folder, run.description())
-    if run.recording is not None:
+    if recording and run.recording is not None:
         save_recording(folder, run.recording, run.serial, file_format=file_format)
     return folder
 
@@ -236,7 +238,7 @@ def _leased(ctx: PluginContext, robot: HuskyRobotInterface) -> ContextManager:
     return ctx.lease_robots([robot.config.serial], "wiggle")
 
 
-def _arm_joints(robot: HuskyRobotInterface) -> dict[str, dict[str, float] | None]:
+def arm_joints(robot: HuskyRobotInterface) -> dict[str, dict[str, float] | None]:
     """Each arm's joints now, URDF name -> radians; None for an arm whose six joints are not all known."""
     joints = {}
     for name, arm in robot.arms.items():

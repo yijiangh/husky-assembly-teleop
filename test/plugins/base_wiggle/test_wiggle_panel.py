@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import threading
+from types import SimpleNamespace
 
 import pytest
 
@@ -15,7 +16,8 @@ from husky_assembly_teleop.config import robot_config_from_serial
 from husky_assembly_teleop.plugins import base_wiggle as panel_module
 from husky_assembly_teleop.plugins.base_wiggle import BaseWigglePlugin
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
-from husky_assembly_teleop.shared.base_wiggle.run import RECORDING_FOLDER, WiggleRun, sweep_problem
+from husky_assembly_teleop.shared.base_wiggle.run import RECORDING_FOLDER, WiggleRun, arm_joints, sweep_problem
+from husky_assembly_teleop.shared.base_wiggle_contract import BaseWiggleContract
 from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleSettings, estimate
 from husky_assembly_teleop.shared.recordings.runs import load_recording
 from husky_assembly_teleop.world.kinematics import stow_joints
@@ -99,13 +101,59 @@ def test_second_press_runs_shows_the_result_below_and_saves_it(wiggle_lab, tmp_p
     assert len(recording["mocap.floor_pose"]) > 100 and recording["twist.command"][-1].tolist() == [0.0, 0.0]
 
 
-def test_record_off_saves_nothing(wiggle_lab, tmp_path, monkeypatch):
-    """With Record unticked a run is shown but not saved."""
-    lab = wiggle_lab()
+def test_record_off_stores_a_done_wiggle_without_its_recording(wiggle_lab, tmp_path, monkeypatch):
+    """Record unticked, a done run is stored: its experiment.json on the Drive, no recording; the panel counts it."""
+    lab = wiggle_lab(centre=-0.05)
     plugin, start = open_panel(lab, tmp_path, monkeypatch)
     plugin._record.value = False
     press_twice(lab, plugin, start)
-    assert plugin._run.outcome == "done" and saved(tmp_path) == []
+    [folder] = saved(tmp_path)
+    assert plugin._run.outcome == f"done → {folder.name}" and [path.name for path in folder.iterdir()] == \
+        ["experiment.json"]
+    stored = plugin._store.latest(SERIAL)
+    assert stored.folder == folder and stored.outcome == "done" and stored.estimate == plugin._run.estimate
+    plugin.draw(lab.ctx)
+    assert "stored    1, newest 0.0 h ago: turning centre -5.0 cm" in plugin._details.content
+
+
+def test_record_off_saves_nothing_of_a_run_not_done(wiggle_lab, tmp_path, monkeypatch):
+    """Stopped with Record unticked: neither saved nor stored."""
+    lab = wiggle_lab()
+    plugin, start = open_panel(lab, tmp_path, monkeypatch)
+    plugin._record.value = False
+    press_twice(lab, plugin, start, during=lambda: any(twist.angular.z for twist in twists(lab)) and
+                start.callback() is None)
+    assert plugin._run.outcome == "stopped" and saved(tmp_path) == [] and plugin._store.latest(SERIAL) is None
+
+
+def test_the_store_starts_with_the_wiggles_on_the_drive(wiggle_lab, tmp_path, monkeypatch):
+    """Wiggles saved earlier are read at start; the newest counts for the contract."""
+    lab = wiggle_lab(centre=-0.05)
+    plugin, start = open_panel(lab, tmp_path, monkeypatch)
+    press_twice(lab, plugin, start)
+    again = BaseWigglePlugin()
+    again.setup(lab.ctx)
+    assert [wiggle.folder for wiggle in again._store.of(SERIAL)] == saved(tmp_path)
+    assert ("info", "wiggle: 1 wiggles stored on the Drive") in lab.ctx.logs
+
+
+@pytest.mark.safety
+def test_the_contract_says_whether_the_wiggle_holds_for_the_arms_now(wiggle_lab, tmp_path, monkeypatch):
+    """After a done wiggle: it holds for the arms as they were; the right elbow 12° off, it does not, and says so."""
+    lab = wiggle_lab(centre=-0.05)
+    plugin, start = open_panel(lab, tmp_path, monkeypatch)
+    contract: BaseWiggleContract = plugin
+    joints = {name: value for arm in arm_joints(lab.robot).values() for name, value in arm.items()}
+    lab.ctx.scene.snapshot = SimpleNamespace(robots={robot_id(SERIAL): SimpleNamespace(joints=joints,
+                                                                                       unmeasured=frozenset())})
+    assert contract.holding(lab.ctx, SERIAL).problem == "no wiggle stored"
+    press_twice(lab, plugin, start)
+    held = contract.holding(lab.ctx, SERIAL)
+    assert held.holds and held.wiggle.estimate.turning_centre == pytest.approx(-0.05, abs=0.005)
+    joints["right_ur_arm_elbow_joint"] += math.radians(12.0)
+    assert contract.holding(lab.ctx, SERIAL).problem == "the arms moved since the last wiggle (right elbow 12° off)"
+    lab.ctx.scene.snapshot = Scene()
+    assert contract.holding(lab.ctx, SERIAL).problem == "left_ur_arm not measured now"
 
 
 @pytest.mark.safety
@@ -174,13 +222,23 @@ def test_stop_while_checking_the_turn_sends_nothing(wiggle_lab, tmp_path, monkey
     assert lab.robot.lease_slot.lease is None
 
 
-def test_without_the_recordings_folder_record_is_off(wiggle_lab, tmp_path):
-    """No data_experiment/base_wiggle on the Drive: Record off and disabled, saying why; no folder made."""
+def test_without_the_recordings_folder_record_is_off_and_wiggles_kept_in_memory(wiggle_lab, tmp_path, monkeypatch):
+    """No data_experiment/base_wiggle on the Drive: Record off and disabled, saying why; a done wiggle in memory only.
+
+    No folder is made.
+    """
     lab = wiggle_lab(drive_root=tmp_path)
+    monkeypatch.setattr(panel_module, "sweep_problem", lambda *_args: "")
     plugin = BaseWigglePlugin()
     plugin.setup(lab.ctx)
-    assert not plugin._record.value and plugin._record.disabled and "missing" in plugin._record.options["hint"]
+    hint = plugin._record.options["hint"]
+    assert not plugin._record.value and plugin._record.disabled and "missing" in hint and "until restart" in hint
+    start = next(widget for widget in lab.ctx.gui.of_kind("button") if widget.label == "Start")
+    press_twice(lab, plugin, start)
+    assert plugin._run.outcome == "done" and plugin._store.latest(SERIAL).folder is None
     assert list(tmp_path.iterdir()) == []
+    plugin.draw(lab.ctx)
+    assert "stored    1 (until restart), newest" in plugin._details.content
 
 
 def test_an_estimate_without_turning_saves_as_null():

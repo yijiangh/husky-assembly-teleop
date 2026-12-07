@@ -271,7 +271,7 @@ What starts, and why:
 - **Named in `plugins:=`:** everything else. Nothing starts because of the robots or `process_directory`.
 - **Needed by a plugin that starts:** it comes along whether you name it or not. **Also loads** lists all it brings.
 - **The lab scripts** name `LAB_MONITOR_PLUGINS` (`scripts/lab_common.sh`), which starts everything below except
-  `mocap_probe`, `calibration`, `base_wiggle`, `base_exp`, `debug_gizmo` and the examples.
+  `mocap_probe`, `calibration`, `base_exp`, `debug_gizmo` and the examples.
 
 In **Where**, "strip" is the minimized strip at the right edge, for tools not needed every session.
 
@@ -330,7 +330,7 @@ floor: **Floor calibration** in `mocap_probe` ([floor_calibration_manual.md](doc
 | Plugin | Where | Also loads | In short |
 |---|---|---|---|
 | `calibration` | **Calibration**; phone **Calibration** | `arm_planner`, `collisions` | Calibrates a robot's base rigid body by sweeping one arm's first two joints, Setup to Apply. Experimental. |
-| `base_wiggle` | **Base wiggle**, in the strip | | Measures a base's turning centre in its current arm pose with a short turn on the spot. Experimental. |
+| `base_wiggle` | **Base wiggle** | | Measures a base's turning centre in its current arm pose with a short turn on the spot, and stores every wiggle for the base planner. Experimental. |
 
 ## Experiments
 

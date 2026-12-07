@@ -6,8 +6,9 @@ Any plugin may run the wiggle itself (`shared/base_wiggle/`).
 - Start checks the turn where the robot stands, then asks; its second press checks again and runs it under the
   robot's lease. Stop ends it.
 - The arms keep their pose and must be measured; other robots not measured make Start say so, and count as stand-ins.
-- With Record on, each run that sent something is saved under the Drive's data_experiment/base_wiggle/<robot>/;
-  without that folder Record is off and disabled.
+- Every wiggle that ends done is stored (`BaseWiggleContract`): on the Drive under data_experiment/base_wiggle/<robot>/
+  (its experiment.json), read back at start; without that folder, until restart only. Record keeps each run's
+  recording too, and the runs that did not end done.
 
 Run with:  plugins:="base_wiggle"
 """
@@ -16,8 +17,11 @@ from __future__ import annotations
 
 import asyncio
 import math
+import time
+from dataclasses import replace
 from functools import partial
 from html import escape
+from pathlib import Path
 
 import viser
 
@@ -31,6 +35,7 @@ from ..robot_interface.base import PLATFORM_VELOCITY_CONTROLLER
 from ..robot_interface.mocap_state import pose_lost
 from ..robot_interface.robot_lease import NotLeased
 from ..shared.base_wiggle.run import RECORDING_FOLDER, WiggleRun, run_wiggle, save_run, sweep_problem
+from ..shared.base_wiggle.store import Holding, WiggleRecord, WiggleStore, holding, measured_arms
 from ..shared.base_wiggle.wiggle import WiggleSettings
 from ..ui.robot_buttons import RobotButtons
 from ..ui.second_press import SECOND_PRESS_SECONDS, SecondPress, show_waiting
@@ -43,11 +48,10 @@ START, STOP = "Start", "Stop"
 
 @register
 class BaseWigglePlugin(HuskyPlugin):
-    """Runs the calibration wiggle on the chosen robot, records it and shows its turning centre."""
+    """Runs the calibration wiggle on the chosen robot, stores it and shows its turning centre; `BaseWiggleContract`."""
 
     name = "base_wiggle"
     icon = viser.Icon.ROTATE_DOT
-    hidden = True
     experimental = True
 
     def __init__(self):
@@ -61,6 +65,7 @@ class BaseWigglePlugin(HuskyPlugin):
         self._note = ""
         self._press = SecondPress()
         self._recordings = None
+        self._store = WiggleStore()
 
     @property
     def running(self) -> bool:
@@ -73,8 +78,9 @@ class BaseWigglePlugin(HuskyPlugin):
         try:
             self._recordings = drive_folder(ctx.config.drive_root, RECORDING_FOLDER)
             problem = ""
+            ctx.log_info(f"wiggle: {self._store.load(self._recordings, ctx.log_warn)} wiggles stored on the Drive")
         except FileNotFoundError as error:
-            problem = str(error)
+            problem = f"{error}: wiggles are stored until restart only"
         with ctx.view.ui() as gui:
             self._status = gui.add_html("")
             if not serials:
@@ -88,7 +94,9 @@ class BaseWigglePlugin(HuskyPlugin):
             self._rate = gui.add_number("Turn rate °/s", 15.0, min=5.0, max=30.0, step=1.0,
                                         hint="Commanded turn rate, open loop")
             self._record = gui.add_checkbox("Record", initial_value=not problem, disabled=bool(problem),
-                                            hint=problem or f"Save each run to the Drive's {RECORDING_FOLDER}/<robot>/")
+                                            hint=problem or f"Keep each run's recording, and the runs not done, in "
+                                                            f"the Drive's {RECORDING_FOLDER}/<robot>/; every wiggle "
+                                                            f"that ends done is stored there anyway")
             self._start = gui.add_button(START, hint=f"Check the turn where the robot stands, then turn it left, right "
                                                      f"and back, arms still; Stop ends it. {self._press.hint}")
             # ! Text that comes and goes BELOW the button.
@@ -153,7 +161,7 @@ class BaseWigglePlugin(HuskyPlugin):
         self._note = f"Press Start again within {SECOND_PRESS_SECONDS:g} s to {question}"
 
     async def _wiggle(self, ctx: PluginContext, run: WiggleRun, others: frozenset[str]) -> None:
-        """Hold the lease, check the turn again (the scene may have changed), run it, and save it if Record is on."""
+        """Hold the lease, check the turn again (the scene may have changed), run it, then store and save it."""
         run.outcome = "checking the turn"
         try:
             with ctx.lease_robots([run.serial], "wiggle"):
@@ -168,18 +176,40 @@ class BaseWigglePlugin(HuskyPlugin):
                 run.outcome = "stopped"
             raise
         finally:
-            if self._record.value and run.recording is not None and not run.outcome.startswith("not sent"):
-                self._save(ctx, run)
+            self._keep(ctx, run)
 
-    def _save(self, ctx: PluginContext, run: WiggleRun) -> None:
-        """Save the run; the folder's name joins its outcome."""
+    def _keep(self, ctx: PluginContext, run: WiggleRun) -> None:
+        """Store a run that ended done, on the Drive if it can; save another that sent something only with Record."""
+        done = run.outcome == "done"
+        # * Read before saving: the folder's name joins the outcome then.
+        record = WiggleRecord.from_description(run.description()) if done else None
+        recorded = bool(self._record.value) and run.recording is not None
+        folder = None
+        if self._recordings is not None and (done or recorded and not run.outcome.startswith("not sent")):
+            folder = self._save(ctx, run, recorded)
+        if record is not None:
+            self._store.add(replace(record, folder=folder))
+
+    def _save(self, ctx: PluginContext, run: WiggleRun, recording: bool) -> Path | None:
+        """Save the run, with its recording if `recording`; the folder's name joins its outcome. None if not saved."""
         try:
-            folder = save_run(self._recordings, run, ctx.config.recording_format)
+            folder = save_run(self._recordings, run, ctx.config.recording_format, recording)
         except OSError as error:
             ctx.log_error(f"wiggle: not saved: {error}")
-            return
+            return None
         run.outcome += f" → {folder.name}"
         ctx.log_info(f"wiggle: saved to {folder}")
+        return folder
+
+    # --- --- --- --- --- CONTRACT --- --- --- --- ---
+
+    def holding(self, ctx: PluginContext, serial: str) -> Holding:
+        """Whether robot `serial`'s newest wiggle holds now, for its arms as the scene has them (`store.holding`)."""
+        robot = ctx.scene.snapshot.robots.get(robot_id(serial))
+        arms = ctx.world.robots[serial].arms
+        now = measured_arms(robot.joints, robot.unmeasured, arms) if robot is not None else dict.fromkeys(arms)
+        return holding(self._store.latest(serial), time.time(), now,
+                       ctx.world.robots[serial].base.simulation is not None)
 
     # --- --- --- --- --- DRAW --- --- --- --- ---
 
@@ -203,7 +233,7 @@ class BaseWigglePlugin(HuskyPlugin):
         controller = base.controllers.running_problem(PLATFORM_VELOCITY_CONTROLLER)
         run = self._run if self._run is not None and self._run.serial == self.serial else None
         outcome = "running" if self.running else run.outcome.split(" → ")[0] if run is not None else "idle"
-        # * Done but not to be trusted (e.g. "repeat the wiggle") is amber.
+        # * Done but in doubt (e.g. left and right differ) is amber.
         doubtful = run is not None and run.estimate is not None and bool(run.estimate.problem)
         color = BUSY if self.running or doubtful else NONE if run is None else OK if outcome == "done" else FAIL
         return chip_line(
@@ -214,8 +244,21 @@ class BaseWigglePlugin(HuskyPlugin):
             + chip(escape(outcome[:40]), color, hover(outcome)))
 
     def _details_html(self) -> str:
-        """The question or refusal, then the last run's outcome and estimate."""
+        """The question or refusal, then the last run's outcome and estimate, and the chosen robot's stored wiggles."""
         run = self._run
         lines = [f"last      {escape(run.outcome) if run is not None else '—'}",
-                 f"estimate  {escape(run.estimate.text) if run is not None and run.estimate else '—'}"]
+                 f"estimate  {escape(run.estimate.text) if run is not None and run.estimate else '—'}",
+                 f"stored    {escape(self._stored_line())}"]
         return (warning(escape(self._note)) if self._note else "") + block(values(*lines))
+
+    def _stored_line(self) -> str:
+        """How many wiggles the chosen robot has stored, and the newest's age and values."""
+        wiggles = self._store.of(self.serial)
+        where = "" if self._recordings is not None else " (until restart)"
+        if not wiggles:
+            return f"none{where}"
+        newest = wiggles[-1]
+        found = newest.estimate
+        measured = (f"turning centre {100 * found.turning_centre:.1f} cm, xICR {100 * found.x_icr:.1f} cm"
+                    if newest.measured else "no turning centre")
+        return f"{len(wiggles)}{where}, newest {(time.time() - newest.time) / 3600:.1f} h ago: {measured}"
