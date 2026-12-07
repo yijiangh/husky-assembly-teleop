@@ -28,7 +28,7 @@ from ..plugins.base_planner.search import search_base
 from ..plugins.base_planner.world import PlanningWorld
 from ..plugins.motion_planner.work import run_ik, run_plan
 from ..shared.assembly_planning.ik import solve_ik
-from ..shared.assembly_planning.joints import turn_limits, unwrap_to_nearest
+from ..shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
 from ..shared.assembly_planning.mirrors import MirrorPool
 from ..shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ..shared.assembly_planning.process_steps import LoadedProcess
@@ -41,6 +41,7 @@ from ..shared.planner.planner_search import with_guesses
 from ..shared.runs.runs import RunSettings
 from ..world.clearance import ARM_MOVE, BASE_PLAN_DISTANCE
 from ..world.stand_ins import with_stand_ins
+from .guide_check_views import View
 
 #: The planner named for a drive, before its algorithm's label.
 BASE_PLANNER = "base_planner"
@@ -60,6 +61,7 @@ class Planned:
         joints: The acting robot's joints the path ends at, by name: only those it moves.
         base: The floor pose (x, y, yaw) a drive was planned to: its goal, or one moved a little for room.
         problem: A failed arm search (`problem_of`), for `save_problem`.
+        view: What a failed call saw, to draw from above (`draw_view`); None when solved.
     """
 
     status: str
@@ -71,6 +73,7 @@ class Planned:
     joints: Mapping[str, float] | None = None
     base: tuple[float, float, float] | None = None
     problem: object | None = None
+    view: View | None = None
 
 
 class _Refused(Exception):
@@ -168,8 +171,10 @@ class Planners:
                             settings, threading.Event(), Debug())
         path, reason = found.result.path, found.result.reason
         if path is None:
+            way = None if found.result.closest is None else np.array(found.result.closest, dtype=float)
             return Planned("failed", planner, reason if reason.startswith("no ") else f"no path: {reason}", tries=1,
-                           note=found.result.detail, base=found.goal)
+                           note=found.result.detail, base=found.goal,
+                           view=View(snapshot, robot_id(serial), goal=found.goal, way=way))
         notes = [f"{path.length:.2f} m, {path.duration:.1f} s, {algorithm.label}"
                  + (" (straight)" if found.result.direct else "")]
         notes += [found.moved] if found.moved else []
@@ -212,7 +217,8 @@ class Planners:
             solved, line = self._solve_goals(scene, serial, {arm.arm: arm.target for arm in spec.arms},
                                              reference or None)
             if solved is None:
-                return Planned("failed", ARM_PLANNER, f"no goal at the live base (arm planner): {line}")
+                return Planned("failed", ARM_PLANNER, f"no goal at the live base (arm planner): {line}",
+                               view=View(scene, robot_id(serial)))
             goal = [solved[name] for name in names]
             if part.routine is not Routine.SUPPORT_APPROACH:
                 # * Each joint turned by whole turns to the value nearest the arms now, as the guide does.
@@ -240,7 +246,8 @@ class Planners:
         if part.routine in IK_GOALS:
             check = run_ik(pool, request, threading.Event(), self.log)
             if not check.ok:
-                return Planned("failed", reason=f"no goal at the live base: {check.reason}")
+                return Planned("failed", reason=f"no goal at the live base: {check.reason}",
+                               view=View(scene, robot_id(serial)))
             goal_joints = dict(check.goal_joints)
         goals = live_goal_poses(loaded, part.action, step, part.routine, scene.robots[robot_id(serial)],
                                 transfer_as_free=self.transfer_as_free, carried=None,
@@ -257,7 +264,8 @@ class Planners:
                 self.log(f"no plan for {part.label} ({route.result.reason}); planning again, try {made + 1} of {tries}")
         if not route.ok:
             status = "not_planned" if route.result.status == "not_planned" else "failed"
-            return Planned(status, route.planner, route.result.reason, tries=made, note="; ".join(route.warnings))
+            return Planned(status, route.planner, route.result.reason, tries=made, note="; ".join(route.warnings),
+                           view=View(scene, robot_id(serial), goal_joints=goal_joints))
         trajectory = route.result.trajectory
         planned = Planned("solved", route.planner, tries=made,
                           note="; ".join([f"{route.waypoints} waypoints", *route.warnings]),
@@ -294,8 +302,10 @@ class Planners:
         path = result.path
         if path is None:
             problem = problem_of(stand_ins.scene, serial, arms, goal, result) if result.detail else None
+            names = [name for arm in arms for name in arm_joint_names(arm)]
+            view = View(stand_ins.scene, robot_id(serial), goal_joints=dict(zip(names, goal.tolist())))
             return Planned("failed", ARM_PLANNER, f"{failure}: {result.reason}", tries=made, note=result.detail,
-                           problem=problem), None
+                           problem=problem, view=view), None
         notes = [f"{len(path.waypoints)} waypoints, {'straight' if result.direct else 'RRT'}, {path.duration:.1f} s"]
         # * A path keeping less than usual warns in the plugin: its commit's clearance is smaller too.
         notes += [path.margins.note()] if path.margin < ARM_MOVE.plan else []

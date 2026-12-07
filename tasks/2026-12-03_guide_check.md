@@ -120,7 +120,8 @@ Each arm call plans in the scene with stand-ins (`with_stand_ins`), on a `Mirror
 - At the end on stdout: the table (part, kind, planner, status, tries, seconds, note), counts and seconds per kind,
   then every failure again with its reason and the last 20 lines its planner printed.
 - `--out DIR`: `results.json` (one record per part, the settings, the seed), `log.txt`, `times.png` (planning time
-  per call in the walk's order, and per kind of call), and each failed arm search saved with `save_problem` for
+  per call in the walk's order, and per kind of call), `failures/` (each failed part drawn from above:
+  `guide_check_views.py`), and each failed arm search saved with `save_problem` for
   `scripts/replay_arm_plan.py`. Refused inside the process folder. Nothing is written
   without `--out`; never point it at the Drive.
 
@@ -159,6 +160,9 @@ Real planners:
   (`roomier_goal`, a few cm). Putting it where the search aims would make the next arm move's start fairer.
 - ? The end-of-run failure list leaves out each row's note (what blocked it), and saved problems are not named after
   their part; `results.json` has both.
+- ? The check plans without the lab border, which the monitor's `obstacles` plugin adds: a drive may solve here and
+  fail live. B172_J in `26127_tol_and_clearance` (7 Dec): solved here with a turn 8.5 cm from `border x max`, under
+  the 10 cm margin; in God mode its searches got stuck at that turn. Add the border walls (`border_bodies`).
 
 ## Not in this task
 
