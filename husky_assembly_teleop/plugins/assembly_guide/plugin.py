@@ -661,9 +661,18 @@ class AssemblyGuidePlugin(HuskyPlugin):
         return {name: goal[name] for name in names} if names and all(name in goal for name in names) else None
 
     def _loading_goal(self, ctx: PluginContext, action: str, again: bool = False) -> dict[str, float] | str:
-        """The loading posture of an action's bar, the first row of its saved carry; or why there is none."""
+        """The loading posture of an action's bar, or why there is none.
+
+        Its saved carry's first row, each joint by whole turns the short way from the arms now (`SavedCarry.near`).
+        """
         carry = self._saved_carry(ctx, action, again)
-        return carry.start if isinstance(carry, SavedCarry) else carry
+        if not isinstance(carry, SavedCarry):
+            return carry
+        serial = next((self.serial_for(part) for part in self.parts if part.action == action), None)
+        robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
+        if robot is None or not set(carry.joint_names) <= set(robot.joints):
+            return carry.start
+        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names)).start
 
     def _saved_carry(self, ctx: PluginContext, action: str, again: bool = False) -> SavedCarry | str:
         """The saved carry of an action's bar, or why there is none.

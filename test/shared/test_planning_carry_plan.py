@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import math
 import time
+from pathlib import Path
 
 import pytest
 from planning_fixtures import purged_process
 
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import (
-    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, read_carry)
+    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry)
 from husky_assembly_teleop.shared.assembly_planning.route_search import Refused
 from scaffolding_assembly_core.process.solutions import solved_against
 
@@ -44,6 +45,21 @@ def test_a_saved_carry_gives_the_loading_posture_the_end_and_the_station(purged,
     assert carry.base == (1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     write_carry(purged, tmp_path, station=None)
     assert read_carry(str(tmp_path), purged.process, "B20_J").station is None
+
+
+def test_a_carry_turns_by_whole_turns_to_start_nearest_the_arms_where_its_ends_stay_within_limits():
+    """A wrist 247° the long way turns a whole turn back, its whole path with it.
+
+    One whose end would then pass its limit keeps its turn, as does every joint already nearest.
+    """
+    turn = 2 * math.pi
+    carry = SavedCarry(Path("carry.json"), ("wrist", "other", "tight"),
+                       ((-2.73, 0.1, -2.73), (-2.4, 0.2, -2.0), (-2.36, 0.3, 3.0)), None, (0.0,) * 7)
+    near = carry.near({"wrist": 1.58, "other": 0.0, "tight": 1.58}, (-4.19,) * 3, (4.19,) * 3)
+    assert near.start["wrist"] == pytest.approx(-2.73 + turn) and near.end["wrist"] == pytest.approx(-2.36 + turn)
+    assert near.rows[1][0] == pytest.approx(-2.4 + turn), "the path between turns with them"
+    assert near.start["other"] == 0.1 and near.start["tight"] == -2.73, "its end would be 9.28 rad: past 4.19"
+    assert carry.near(carry.start, (-4.19,) * 3, (4.19,) * 3) == carry
 
 
 def test_a_missing_carry_is_refused_with_the_command_that_plans_it(purged, tmp_path):

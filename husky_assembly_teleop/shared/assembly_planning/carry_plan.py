@@ -19,9 +19,10 @@ import subprocess
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from importlib.util import find_spec
 from pathlib import Path
+from typing import Mapping, Sequence
 
 from scaffolding_assembly_core.process import Process
 from scaffolding_assembly_core.process.solutions import solved_against
@@ -112,6 +113,25 @@ class SavedCarry:
     def end(self) -> dict[str, float]:
         """dict[str, float]: The posture the carry ends in, by joint name."""
         return dict(zip(self.joint_names, self.rows[-1]))
+
+    def near(self, joints: Mapping[str, float], lower: Sequence[float], upper: Sequence[float]) -> SavedCarry:
+        """The same carry, each joint turned by whole turns so it starts nearest `joints`: the same flange poses.
+
+        A joint turns only where its start and end then stay within `lower` to `upper` (`joint_names`' order): the
+        held transfer searches between them; a row between may pass a limit, a roadmap's seed only.
+        ! The travel to load and the held transfer both read the carry through this, so they agree on the turns.
+        """
+        rows = [list(row) for row in self.rows]
+        for column, name in enumerate(self.joint_names):
+            if name not in joints:
+                continue
+            turn = 2 * math.pi * round((float(joints[name]) - rows[0][column]) / (2 * math.pi))
+            values = [row[column] + turn for row in rows]
+            ends = (values[0], values[-1])
+            if turn and lower[column] <= min(ends) and max(ends) <= upper[column]:
+                for row, value in zip(rows, values):
+                    row[column] = value
+        return replace(self, rows=tuple(tuple(row) for row in rows))
 
 
 def roadmap_folder(roadmap_root: str, process: Process, bar: str) -> Path:

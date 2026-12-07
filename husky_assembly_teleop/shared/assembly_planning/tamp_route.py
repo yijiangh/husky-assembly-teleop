@@ -643,6 +643,7 @@ class Route(RouteSearch):
         if tuple(self.names) != carry.joint_names:
             self.log(f"no saved carry, the goal is solved next to the authored one: {carry.file} is for other joints")
             return None
+        carry = carry.near(self.start, *turn_limits(self.robot.model.urdf, carry.joint_names))
         off = max(abs(self.start[name] - value) for name, value in carry.start.items())
         if off > LOADING_POSTURE_NEAR:
             self.warnings.append(f"the arms are {math.degrees(off):.1f}° (largest joint) from the saved carry's "
