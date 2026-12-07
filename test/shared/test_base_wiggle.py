@@ -6,7 +6,8 @@ import numpy as np
 import pytest
 from crl_husky.base_model import A200_LIMITS, BaseModel
 
-from husky_assembly_teleop.shared.base_wiggle.wiggle import (WiggleSettings, command_at, estimate, ideal_poses)
+from husky_assembly_teleop.shared.base_wiggle.wiggle import (COMMAND_TIMEOUT, WiggleSettings, command_at, estimate,
+                                                             ideal_poses)
 
 SETTINGS = WiggleSettings()
 #: Simulation and MoCap rate, Hz.
@@ -62,14 +63,14 @@ def test_the_ideal_poses_turn_on_the_spot_out_to_the_angle_and_back_to_the_ancho
 
 @pytest.mark.parametrize("x_icr, efficiency", [(-0.10, 1.0), (-0.10, 0.95), (0.05, 0.9), (0.0, 1.0)])
 def test_the_estimate_recovers_the_model(x_icr, efficiency):
-    """The base model's xICR is the turning centre × steering efficiency; no creep."""
+    """The base model's xICR is the turning centre × steering efficiency; no left offset."""
     result = estimate(*_simulate(BaseModel(x_icr=x_icr, steering_efficiency=efficiency)))
     assert result.turning_centre == pytest.approx(x_icr / efficiency, abs=1e-4)
     assert result.left == pytest.approx(x_icr / efficiency, abs=1e-4)
     assert result.right == pytest.approx(x_icr / efficiency, abs=1e-4)
     assert result.steering_efficiency == pytest.approx(efficiency, abs=1e-3)
     assert result.x_icr == pytest.approx(x_icr, abs=1e-4)
-    assert result.creep == pytest.approx(0.0, abs=1e-6)
+    assert result.left_offset == pytest.approx(0.0, abs=1e-6)
     assert result.turned_left == pytest.approx(2 * SETTINGS.angle * efficiency, rel=1e-2)
     assert result.problem == ""
 
@@ -93,9 +94,46 @@ def test_mocap_noise_leaves_the_turning_centre_within_5_mm():
     assert result.turning_centre == pytest.approx(-0.10 / 0.95, abs=0.005)
     assert result.left == pytest.approx(-0.10 / 0.95, abs=0.005)
     assert result.right == pytest.approx(-0.10 / 0.95, abs=0.005)
-    assert result.creep == pytest.approx(0.0, abs=0.005)
+    assert result.left_offset == pytest.approx(0.0, abs=0.005)
     assert result.r2 > 0.9
     assert result.problem == ""
+
+
+def test_yaw_noise_of_half_a_degree_leaves_the_turning_centre_within_5_mm():
+    """0.5° yaw noise at 100 Hz (seeded): long steps keep the fit from reading the centre short."""
+    times, poses, sent_at, sent = _simulate(BaseModel(x_icr=-0.10))
+    noisy = poses + np.random.default_rng(3).normal(0.0, 1.0, poses.shape) * (0.0, 0.0, math.radians(0.5))
+    assert estimate(times, noisy, sent_at, sent).turning_centre == pytest.approx(-0.10, abs=0.005)
+
+
+def test_a_gap_in_the_commands_neither_counts_as_turning_nor_goes_unnoticed():
+    """No command for 2 s mid-leg; the platform stops 0.5 s after the last: efficiency still 1, and a problem."""
+    times = np.arange(0.0, SETTINGS.duration + 1.5, 1.0 / RATE)
+    gap = (6.0 <= times) & (times < 8.0)
+    sent = np.array([command_at(SETTINGS, t)[1] for t in times])
+    last = np.maximum.accumulate(np.where(gap, -1, np.arange(len(times))))
+    acting = np.where(times - times[last] <= COMMAND_TIMEOUT, sent[last], 0.0)
+    poses = np.zeros((len(times), 3))
+    model = BaseModel(x_icr=-0.10)
+    for k in range(len(times) - 1):
+        poses[k + 1] = model.step(poses[k], 0.0, acting[k], 1.0 / RATE)
+    result = estimate(times, poses, times[~gap], sent[~gap])
+    assert result.steering_efficiency == pytest.approx(1.0, abs=0.01)
+    assert "commands 2.0 s apart: steering efficiency and xICR are not reliable" in result.problem
+
+
+def test_pose_times_and_poses_of_different_lengths_are_a_problem_not_an_exception():
+    """As many times as poses, or nothing is estimated."""
+    times, poses, sent_at, sent = _simulate(BaseModel())
+    result = estimate(times[:-1], poses, sent_at, sent)
+    assert math.isnan(result.turning_centre) and result.problem.startswith(f"{len(times) - 1} pose times for")
+
+
+@pytest.mark.parametrize("settings", [WiggleSettings(angle=0.0), WiggleSettings(rate=-0.1), WiggleSettings(rate=0.0),
+                                      WiggleSettings(angle=math.nan), WiggleSettings(pause=-1.0)])
+def test_settings_that_cannot_run_say_so(settings):
+    """A zero or negative angle or rate, or a negative pause: a problem, and no schedule asked for."""
+    assert settings.problem and not WiggleSettings().problem
 
 
 def test_a_stall_in_the_middle_of_a_leg_does_not_bias_the_turning_centre():
@@ -127,7 +165,7 @@ def test_a_robot_that_hardly_turns_one_way_is_a_problem():
 def test_no_turning_gives_nan_and_a_problem_never_an_exception(data):
     """Empty, a single pose, or a robot standing still."""
     result = estimate(*data)
-    for value in (result.turning_centre, result.left, result.right, result.creep, result.x_icr, result.r2,
+    for value in (result.turning_centre, result.left, result.right, result.left_offset, result.x_icr, result.r2,
                   result.steering_efficiency):
         assert math.isnan(value)
     assert result.steps == 0
@@ -138,4 +176,4 @@ def test_no_turning_gives_nan_and_a_problem_never_an_exception(data):
 def test_the_panel_line_names_the_values_in_cm():
     """As the panel shows it."""
     result = estimate(*_simulate(BaseModel(x_icr=-0.019, steering_efficiency=0.95)))
-    assert result.text == "turning centre -2.0 cm (left -2.0, right -2.0), xICR -1.9 cm, creep 0.0 cm/rad"
+    assert result.text == "turning centre -2.0 cm (left -2.0, right -2.0), xICR -1.9 cm, left offset 0.0 cm"

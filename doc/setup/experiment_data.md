@@ -26,6 +26,10 @@ outcome), `recording.npz` (the signals, per tick and per message; `recording.jso
 and, once analysed, `report.json` and pictures. Load a run with `load_recording(folder)`. A new plugin needs only its
 `data_experiment/<plugin>/` folder, made in Drive.
 
+`base_wiggle` keeps its runs per robot instead of per experiment name:
+`data_experiment/base_wiggle/<robot>/<date>_<time>_wiggle_<sim|real>/`. Create `data_experiment/base_wiggle/` in
+Drive before its first recorded run; until then its Record box stays off.
+
 An assembly run is different: `assembly_run` keeps it in `runs/<YYYYMMDD_HHMMSS>/` inside the process folder
 ([run_record.md](../design/run_record.md)).
 

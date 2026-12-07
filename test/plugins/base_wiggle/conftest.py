@@ -25,24 +25,25 @@ START = (1.0, 2.0, 0.3)
 class TurningBase:
     """Turns the base about a point `centre` metres behind its tracked point at `efficiency` of the turn rate sent.
 
-    Each tick it moves by the last twist sent, then mocap sees it (state and a relay message) while `live`, and the
-    controller manager answers again.
+    Each tick it moves by the last twist sent (none while `deaf`), then mocap sees it (state and a relay message)
+    while `live`, and the controller manager answers again.
 
     Attributes:
         pose: The tracked point now, x, y, yaw.
         live: Whether mocap sees it.
+        deaf: Whether it ignores the twists, as a stalled base or one losing its commands.
     """
 
     def __init__(self, base: BaseInterface, centre: float, efficiency: float):
         """Start at START."""
         self.base, self.centre, self.efficiency = base, centre, efficiency
-        self.pose, self.live, self._t = np.array(START), True, None
+        self.pose, self.live, self.deaf, self._t = np.array(START), True, False, None
 
     def tick(self, t: float) -> None:
         """Turn by the last twist over the time since the last tick, then report."""
         sent = self.base._cmd_vel.sent
         w = sent[-1].angular.z if sent else 0.0
-        if self._t is not None and w:
+        if self._t is not None and w and not self.deaf:
             x, y, yaw = self.pose
             cx, cy = x - self.centre * math.cos(yaw), y - self.centre * math.sin(yaw)
             yaw += self.efficiency * w * (t - self._t)

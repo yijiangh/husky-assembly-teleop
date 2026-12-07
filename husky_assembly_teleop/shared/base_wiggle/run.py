@@ -2,7 +2,7 @@
 The wiggle on a robot: check its sweep, send its commands open loop every tick, record it, estimate the turning centre.
 
 Any plugin may run it inside one of its tasks (`run_wiggle`); the arms keep their pose throughout. A run is saved, if
-wanted, like base_exp's runs (`save_run`).
+wanted, in the wiggle's own recordings folder (`save_run`).
 """
 
 from __future__ import annotations
@@ -10,23 +10,24 @@ from __future__ import annotations
 import asyncio
 import math
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Collection, ContextManager
 
 import numpy as np
 
 from scaffolding_assembly_core.ids import robot_id
+from ...config import short_serial
 from ...drive import environment, started_at
 from ...plugin_api import signals
 from ...plugin_api.concurrency import WaitTimeout
-from ...robot_interface.base import PLATFORM_VELOCITY_CONTROLLER
+from ...robot_interface.base import PLATFORM_VELOCITY_CONTROLLER, live_report
 from ...robot_interface.mocap_state import pose_lost
 from ...robot_interface.robot_lease import NotLeased
 from ...robot_interface.soft_stop import MotionRefused
 from ...ui.pose_input import yaw_from_xyzw
 from ...world.base_collision import BaseCollisionWorld
-from ...world.clearance import BASE_DRIVE, Clearance, ClearanceRefused
+from ...world.clearance import BASE_DRIVE, Clearance, ClearanceRefused, clearance_problem
 from ...world.stand_ins import with_stand_ins
 from ..assembly_planning.joints import arm_joint_names
 from ..planner.planner_service import PlannerService
@@ -42,11 +43,12 @@ if TYPE_CHECKING:
 
 #: Seconds recorded after the last command, so the ramp-down is in the record.
 RAMP_DOWN = 1.0
-#: The ideal sweep keeps this far from everything, metres: the clearance's 5 cm stop, plus about 8 cm the tracked
-#: point wanders when the robot turns ±45° about a point 10 cm off it.
-SWEEP_CLEARANCE = 0.15
-#: Recorded wiggles go with base_exp's runs, under the Drive root, as the experiment EXPERIMENT.
-RECORDING_FOLDER, EXPERIMENT = Path("data_experiment/base_exp"), "wiggle"
+#: The sweep is checked this much further each way than the angle; a run that turns past it is stopped (radians).
+SLACK = math.radians(10.0)
+#: The farthest a Husky's turning centre is taken to lie from its tracked point, metres.
+MAX_CENTRE = 0.2
+#: Recorded wiggles, under the Drive root, a folder per robot; ! create it in Drive, it is never created here.
+RECORDING_FOLDER = Path("data_experiment/base_wiggle")
 
 
 @dataclass
@@ -87,8 +89,9 @@ async def run_wiggle(ctx: PluginContext, run: WiggleRun, unknown_robots: Collect
     """Turn the robot through the wiggle where it stands, and fill in `run`; returns it.
 
     It holds the robot's lease (the caller's, else its own) and a strict `BASE_DRIVE` clearance: every arm must be
-    measured, a start that close is refused before anything is sent. It stops with a zero twist on MoCap lost, the
-    e-stop, the velocity controller not running, a soft stop or a cancel.
+    measured, a start that close is refused before anything is sent. It stops with a zero twist on mocap lost, the
+    e-stop, the velocity controller not running, the follower driving a path, a heading past the checked sweep, a
+    soft stop or a cancel.
 
     - ! Only inside a task of the calling plugin; check the sweep first (`sweep_problem`).
     - ! On a cancel it raises CancelledError, `run` filled in as far as it got: keep `run` to read it then.
@@ -103,22 +106,28 @@ async def run_wiggle(ctx: PluginContext, run: WiggleRun, unknown_robots: Collect
     run.started, run.simulated, run.arms = started_at(), base.simulation is not None, _arm_joints(robot)
     pose, twist = signals.base_floor_pose(robot, every_message=True), signals.twist_sent(robot)
     clearance: Clearance | None = None
+    # * Whether this run holds the robot's lease: only then may its final zero twist go out.
+    held = False
     try:
-        with _leased(ctx, robot), \
-                ctx.record(signals.base_floor_pose(robot), pose, twist, signals.wheel_odometry(robot, True),
-                           *(signals.joints(arm) for arm in robot.arms.values())) as rec, \
-                ctx.clearance([run.serial], BASE_DRIVE.stop, unknown_robots=unknown_robots, refuse_first=True,
-                              check_self=False) as clearance:
-            # * Arms holding still cannot come closer to the rest of the robot: no check against itself.
-            run.recording = rec
-            await PlannerService.first_check(ctx, clearance)
-            run.outcome = "running"
-            try:
-                run.outcome = await _drive(ctx, base, run.settings)
-            except MotionRefused as refused:  # soft stopped or lease lost: nothing more went out
-                run.outcome = f"aborted: {refused}"
-            base.send_twist(0.0, 0.0, require_controller=False)
-            await ctx.sleep(RAMP_DOWN)
+        if problem := run.settings.problem or _following(ctx, base):
+            run.outcome = f"not sent: {problem}"
+            return run
+        with _leased(ctx, robot):
+            held = True
+            with ctx.record(signals.base_floor_pose(robot), pose, twist, signals.wheel_odometry(robot, True),
+                            *(signals.joints(arm) for arm in robot.arms.values())) as rec, \
+                    ctx.clearance([run.serial], BASE_DRIVE.stop, unknown_robots=unknown_robots, refuse_first=True,
+                                  check_self=False) as clearance:
+                # * Arms holding still cannot come closer to the rest of the robot: no check against itself.
+                run.recording = rec
+                await PlannerService.first_check(ctx, clearance)
+                run.outcome = "running"
+                try:
+                    run.outcome = await _drive(ctx, base, run.settings)
+                except MotionRefused as refused:  # soft stopped or lease lost: nothing more went out
+                    run.outcome = f"aborted: {refused}"
+                base.send_twist(0.0, 0.0, require_controller=False)
+                await ctx.sleep(RAMP_DOWN)
         if run.outcome == "done":
             run.estimate = estimate(rec.stamps(pose.key), rec.values(pose.key), rec.times(twist.key),
                                     rec.values(twist.key)[:, 1])
@@ -128,24 +137,31 @@ async def run_wiggle(ctx: PluginContext, run: WiggleRun, unknown_robots: Collect
         run.outcome = _stopped(clearance)
         raise
     finally:
-        base.send_twist(0.0, 0.0, require_controller=False)
+        if held:
+            base.send_twist(0.0, 0.0, require_controller=False)
         ctx.log_info(f"wiggle on {run.serial}: {run.outcome}")
     return run
 
 
-def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings, margin: float = SWEEP_CLEARANCE) -> str:
-    """What the robot, arms and what it holds included, comes within `margin` of turning ideally where it stands; "".
+def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str:
+    """Why the robot may not turn where it stands, or "": what it comes too close to turning ideally, SLACK further.
 
-    Other robots not measured count as their stand-ins. ! Blocking, a PyBullet mirror of its own: run it on a worker
+    The whole robot counts, arms and what it holds included; its arms must be measured, other robots not measured
+    count as their stand-ins. The margin is the clearance's stop plus how far the tracked point may wander about a
+    turning centre MAX_CENTRE off it. ! Blocking, a PyBullet mirror of its own: run it on a worker
     (`ctx.run_in_thread`).
     """
+    if settings.problem:
+        return settings.problem
     own = robot_id(serial)
+    if problem := clearance_problem(snapshot.robots.get(own)):
+        return f"robot {short_serial(serial)} cannot be checked: {problem}"
     scene = with_stand_ins(snapshot, {own}).scene
-    robot = scene.robots.get(own)
-    if robot is None:
-        return f"{serial} is not in the scene"
+    robot = scene.robots[own]
+    checked = replace(settings, angle=settings.angle + SLACK)
+    margin = BASE_DRIVE.stop + 2 * MAX_CENTRE * math.sin(checked.angle / 2)
     anchor = (robot.base.position[0], robot.base.position[1], yaw_from_xyzw(robot.base.orientation))
-    _, poses = ideal_poses(settings, anchor)
+    _, poses = ideal_poses(checked, anchor)
     poses = poses[np.unique(poses[:, 2].round(4), return_index=True)[1]]
     world = BaseCollisionWorld()
     try:
@@ -157,12 +173,12 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings, margin
 
 
 def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz") -> Path:
-    """Save a run into a new folder under `recordings`/EXPERIMENT: experiment.json and its recording; returns that.
+    """Save a run into a new folder under `recordings`/<robot>: experiment.json and its recording; returns that.
 
     Raises:
         OSError: If `recordings` is missing (made in Drive, never here) or a file cannot be written.
     """
-    folder = run_folder(recordings, EXPERIMENT, run.serial, "wiggle", "sim" if run.simulated else "real")
+    folder = run_folder(recordings, run.serial, "wiggle", "sim" if run.simulated else "real")
     write_description(folder, run.description())
     if run.recording is not None:
         save_recording(folder, run.recording, run.serial, file_format=file_format)
@@ -172,21 +188,39 @@ def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz") -> Path
 async def _drive(ctx: PluginContext, base: BaseInterface, settings: WiggleSettings) -> str:
     """Send the schedule's command every tick until its end: "done", or why it ended early.
 
+    Open loop, but the measured heading may not leave the sweep checked (the angle and SLACK each way): turning lost
+    early on, e.g. to a stall, is not made up, so the later legs would carry the robot past it.
+
     Raises:
         MotionRefused: If the robot is soft stopped or its lease lost.
     """
-    start = ctx.now()
+    start, limit = ctx.now(), settings.angle + SLACK
+    turned, previous = 0.0, None
     while (elapsed := ctx.now() - start) < settings.duration:
         if base.state.estopped:
             return "aborted: the e-stop is engaged"
         if lost := pose_lost(base.mocap_id, base.state, ctx.now()):
-            # * Open loop, but the clearance needs the pose.
+            # * Open loop, but the clearance and the heading limit need the pose.
             return f"aborted: mocap lost ({lost})"
+        yaw = yaw_from_xyzw(base.state.orientation)
+        turned += 0.0 if previous is None else math.remainder(yaw - previous, 2 * math.pi)
+        previous = yaw
+        if abs(turned) > limit:
+            return (f"aborted: turned {math.degrees(turned):.0f}° from the start, past the checked "
+                    f"±{math.degrees(limit):.0f}°")
+        if following := _following(ctx, base):
+            return f"aborted: {following}"
         if not base.send_twist(*command_at(settings, elapsed)):
             problem = base.controllers.running_problem(PLATFORM_VELOCITY_CONTROLLER)
             return f"not driven: {problem or 'the base refused the twist'}"
         await ctx.next_tick()
     return "done"
+
+
+def _following(ctx: PluginContext, base: BaseInterface) -> str:
+    """Say so if the follower's live report says it follows a path (another monitor may have sent one), else ""."""
+    follower = live_report(base.state.follower, ctx.now())
+    return "the follower is following a path" if follower is not None and follower.state == "following" else ""
 
 
 def _leased(ctx: PluginContext, robot: HuskyRobotInterface) -> ContextManager:

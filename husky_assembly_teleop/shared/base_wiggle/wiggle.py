@@ -18,14 +18,18 @@ import numpy as np
 
 #: Seconds between the ideal poses: under 1° at the default turn rate, fine enough to check the sweep for collisions.
 POSE_STEP = 0.05
-#: Seconds per step of the recorded poses the estimate fits over.
-STEP = 0.1
+#: Seconds per step of the recorded poses the estimate fits over: long, so MoCap's yaw noise, which biases the fit
+#: towards 0, is small against the angle turned; the fit is exact for a step of any length about a fixed point.
+STEP = 0.5
 #: Steps that turn slower than this (rad/s, measured) are left out: standing, stalled or ramping.
 TURNING = 0.05
 #: A direction that turned less than this share of its commanded angle gives a problem.
 MIN_TURN_SHARE = 0.5
 #: Turning centres left and right further apart than this (m) give a problem: repeat the wiggle.
 AGREE = 0.01
+#: Seconds a twist acts without a newer one: crl-husky's simulator then stops the base (`husky_sim`,
+#: `cmd_timeout_sec`), as the platform drops a stale command.
+COMMAND_TIMEOUT = 0.5
 
 
 @dataclass(frozen=True)
@@ -55,6 +59,14 @@ class WiggleSettings:
     def duration(self) -> float:
         """Seconds from the start to the end of the last turn."""
         return sum(seconds for seconds, _ in self.schedule)
+
+    @property
+    def problem(self) -> str:
+        """Why these settings cannot run, or ""."""
+        if not (self.angle > 0 and self.rate > 0 and self.pause >= 0 and self.lead >= 0
+                and math.isfinite(self.duration)):
+            return "the angle and turn rate must be above 0 and the pauses not below"
+        return ""
 
 
 def command_at(settings: WiggleSettings, seconds: float) -> tuple[float, float]:
@@ -94,8 +106,9 @@ class WiggleEstimate:
         left: The same, from the left turns only (positive ω).
         right: The same, from the right turns only.
         r2: Share of the sideways travel the fit explains.
-        creep: Forward travel per radian turned, metres: how far the turning centre lies to the left. The model has
-            no term for it.
+        left_offset: How far the turning centre lies to the left of the tracked point, metres: forward travel per
+            radian turned, signed by the turn, so a steady forward creep both ways cancels in it. The model has no term
+            for it.
         steering_efficiency: Angle turned per angle commanded.
         x_icr: The turning centre × steering efficiency, as crl-husky's model files define xICR, metres.
         turned_left: Angle turned left, radians.
@@ -108,7 +121,7 @@ class WiggleEstimate:
     left: float
     right: float
     r2: float
-    creep: float
+    left_offset: float
     steering_efficiency: float
     x_icr: float
     turned_left: float
@@ -118,9 +131,9 @@ class WiggleEstimate:
 
     @property
     def text(self) -> str:
-        """One line for a panel, e.g. "turning centre -1.9 cm (left -2.1, right -1.7), xICR -1.8 cm, creep ..."."""
+        """One line for a panel: "turning centre -1.9 cm (left -2.1, right -1.7), xICR -1.8 cm, left offset ..."."""
         line = (f"turning centre {_cm(self.turning_centre)} cm (left {_cm(self.left)}, right {_cm(self.right)}), "
-                f"xICR {_cm(self.x_icr)} cm, creep {_cm(self.creep)} cm/rad")
+                f"xICR {_cm(self.x_icr)} cm, left offset {_cm(self.left_offset)} cm")
         return f"{line}; {self.problem}" if self.problem else line
 
 
@@ -134,29 +147,33 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
         command_w: Commanded ω per command, rad/s; held until the next one.
     """
     times, poses = np.asarray(times, dtype=float).reshape(-1), np.asarray(poses, dtype=float).reshape(-1, 3)
+    problems = [] if len(times) == len(poses) else [f"{len(times)} pose times for {len(poses)} poses"]
+    if problems:
+        times, poses = np.empty(0), np.empty((0, 3))
     kept = np.isfinite(times) & np.all(np.isfinite(poses), axis=1)
     times, poses = times[kept], poses[kept]
     forward, sideways, turn = _steps(times, poses)
     chord = 2 * np.sin(turn / 2)  # * Exact for an arc about a fixed point; about the angle turned for short steps.
     left, right = turn > 0, turn < 0
     turned_left, turned_right = float(turn[left].sum()), float(-turn[right].sum())
-    commanded_left, commanded_right = _commanded(times, command_times, command_w)
+    commanded_left, commanded_right, gap = _commanded(times, command_times, command_w)
     centre = _slope(chord, sideways)
     residual = sideways - centre * chord
     r2 = 1 - float(residual @ residual / (sideways @ sideways)) if sideways @ sideways > 0 else math.nan
     commanded = commanded_left + commanded_right
     efficiency = (turned_left + turned_right) / commanded if commanded > 0 and len(turn) else math.nan
     result = dict(turning_centre=centre, left=_slope(chord[left], sideways[left]),
-                  right=_slope(chord[right], sideways[right]), r2=r2, creep=_slope(chord, forward),
+                  right=_slope(chord[right], sideways[right]), r2=r2, left_offset=_slope(chord, forward),
                   steering_efficiency=efficiency, x_icr=centre * efficiency, turned_left=turned_left,
                   turned_right=turned_right, steps=len(turn))
-    problems = []
     if not len(turn):
         problems.append("no turning recorded")
     for name, turned, wanted in (("left", turned_left, commanded_left), ("right", turned_right, commanded_right)):
         if len(turn) and (turned == 0 or turned < MIN_TURN_SHARE * wanted):
             problems.append(f"too little turning {name}: {math.degrees(turned):.0f}° of "
                             f"{math.degrees(wanted):.0f}° commanded")
+    if gap > COMMAND_TIMEOUT:
+        problems.append(f"commands {gap:.1f} s apart: steering efficiency and xICR are not reliable")
     if abs(result["left"] - result["right"]) > AGREE:
         problems.append(f"left and right differ by {100 * abs(result['left'] - result['right']):.1f} cm: "
                         "repeat the wiggle")
@@ -182,14 +199,19 @@ def _steps(times: np.ndarray, poses: np.ndarray) -> tuple[np.ndarray, np.ndarray
     return forward[turning], sideways[turning], turn[turning]
 
 
-def _commanded(times: np.ndarray, command_times, command_w) -> tuple[float, float]:
-    """Angle commanded left and right, radians, each command held until the next one or until the poses end."""
+def _commanded(times: np.ndarray, command_times, command_w) -> tuple[float, float, float]:
+    """Angle commanded left and right, radians, and the longest gap after a turning command, seconds.
+
+    Each command is held until the next one or the poses' end, at most COMMAND_TIMEOUT.
+    """
     sent, w = np.asarray(command_times, dtype=float).reshape(-1), np.asarray(command_w, dtype=float).reshape(-1)
     if not len(sent) or len(sent) != len(w):
-        return 0.0, 0.0
+        return 0.0, 0.0, 0.0
     end = max(sent[-1], times[-1]) if len(times) else sent[-1]
-    held = np.diff(np.append(sent, end)) * w
-    return float(held[held > 0].sum()), float(-held[held < 0].sum())
+    gaps = np.diff(np.append(sent, end))
+    held = np.minimum(gaps, COMMAND_TIMEOUT) * w
+    turning = gaps[w != 0]
+    return float(held[held > 0].sum()), float(-held[held < 0].sum()), float(turning.max()) if len(turning) else 0.0
 
 
 def _slope(x: np.ndarray, y: np.ndarray) -> float:

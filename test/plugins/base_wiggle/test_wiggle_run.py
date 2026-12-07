@@ -6,10 +6,13 @@ import asyncio
 import math
 from contextlib import contextmanager
 
+import numpy as np
 import pytest
 
+from husky_assembly_teleop.robot_interface.base import FollowerState
 from husky_assembly_teleop.robot_interface.mocap_state import POSE_TIMEOUT
-from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, WiggleRun, run_wiggle
+from husky_assembly_teleop.shared.base_wiggle import run as run_module
+from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, SLACK, WiggleRun, run_wiggle
 from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleSettings, command_at
 from husky_assembly_teleop.world.clearance import BASE_DRIVE, Clearance, ClearanceRefused
 
@@ -20,15 +23,17 @@ SERIAL = "a200-0806"
 CAUSE_AT = 3.0
 
 
-def run_with(lab, at=None, cancel_at: float | None = None) -> tuple[WiggleRun, asyncio.Task]:
+def run_with(lab, at=None, cancel_at: float | None = None,
+             settings: WiggleSettings = WiggleSettings()) -> tuple[WiggleRun, asyncio.Task]:
     """Run a wiggle in the lab's context as a task of its plugin.
 
     Args:
         lab: From `wiggle_lab`.
         at: Called every tick with the seconds since the task started, to change the world.
         cancel_at: Cancel the task this many seconds after it started, as Stop or a soft stop would.
+        settings: The wiggle's.
     """
-    ctx, run = lab.ctx, WiggleRun(SERIAL, WiggleSettings())
+    ctx, run = lab.ctx, WiggleRun(SERIAL, settings)
     start, step = ctx.t, ctx.step
 
     def tick(t: float) -> None:
@@ -148,24 +153,25 @@ def test_a_start_the_clearance_cannot_check_sends_nothing(wiggle_lab):
 
 
 def test_a_start_too_close_is_refused_before_anything_is_sent(wiggle_lab):
-    """The first check finds it too close and cancels the task (`refuse_first`): no turning twist goes out."""
+    """Nothing, not even a zero twist, goes out before the first check, which finds it too close (`refuse_first`)."""
     lab = wiggle_lab()
-    asked = []
+    asked, before = [], []
 
     @contextmanager
     def first_check_fails(serials, margin, **options):
-        asked.append(Clearance(tuple(serials), margin, refuse_first=options["refuse_first"]))
+        asked.append(Clearance(tuple(serials), margin, refuse_first=options["refuse_first"], checked=False))
         yield asked[-1]
 
     def refuse(seconds: float) -> None:
-        if seconds >= 0.2 and asked and not asked[-1].refused:
+        if seconds >= 0.5 and asked and not asked[-1].refused:
+            before.append(len(twists(lab)))
             asked[-1].problem, asked[-1].refused = "0806 is 3 cm from wall", True
             next(iter(lab.ctx._tasks)).cancel()
 
     lab.ctx.clearance = first_check_fails
     run, task = run_with(lab, refuse)
     assert task.cancelled() and run.outcome == "not sent: starts too close (0806 is 3 cm from wall)"
-    assert not turning_sent(lab) and run.estimate is None
+    assert before == [0] and not turning_sent(lab) and run.estimate is None
 
 
 def test_the_clearance_is_strict_about_the_arms_and_not_against_itself(wiggle_lab):
@@ -178,12 +184,12 @@ def test_the_clearance_is_strict_about_the_arms_and_not_against_itself(wiggle_la
 
 
 def test_a_robot_leased_elsewhere_is_not_driven(wiggle_lab):
-    """Another holder's lease: "not sent", no turning twist."""
+    """Another holder's lease: "not sent", and nothing at all published to its robot."""
     lab = wiggle_lab()
     lease = lab.ctx.take_lease([SERIAL], "something else")
     run, _ = run_with(lab)
     lease.release()
-    assert run.outcome.startswith("not sent: robot 0806 is leased by") and not turning_sent(lab)
+    assert run.outcome.startswith("not sent: robot 0806 is leased by") and twists(lab) == []
 
 
 def test_a_caller_holding_the_lease_keeps_it(wiggle_lab):
@@ -193,3 +199,65 @@ def test_a_caller_holding_the_lease_keeps_it(wiggle_lab):
     with lease.use():
         run, _ = run_with(lab)
     assert run.outcome == "done" and lab.robot.lease_slot.lease is lease
+
+
+def test_turning_lost_early_is_not_made_up_past_the_checked_sweep(wiggle_lab):
+    """The base ignores the first left turn: the right turn is stopped once past the angle and SLACK, not at -90°."""
+    lab = wiggle_lab()
+    settings = WiggleSettings()
+    limit = settings.angle + SLACK
+
+    def at(seconds: float) -> None:
+        lab.driver.deaf = seconds < 4.0
+
+    run, _ = run_with(lab, at)
+    assert run.outcome.startswith("aborted: turned -5")
+    assert run.outcome.endswith(f"from the start, past the checked ±{math.degrees(limit):.0f}°")
+    assert lab.driver.pose[2] - 0.3 > -limit - settings.rate * 0.1 - 1e-9, "at most one tick past the limit"
+    assert twists(lab)[-1] == (0.0, 0.0) and run.estimate is None
+
+
+def test_a_follower_driving_a_path_is_not_fought(wiggle_lab):
+    """The follower reports following (another monitor's path): nothing sent, nothing published."""
+    lab = wiggle_lab()
+    lab.base.state.follower = FollowerState(
+        controller="pure_pursuit", state="following", reason="", path_id=3, timed=False, piece=0, piece_count=1,
+        turning=False, progress=0.1, reference=np.zeros(3), lookahead=np.zeros(2), cross_track_error=0.0,
+        along_track_error=math.nan, yaw_error=0.0, command=np.zeros(2), update_time=lab.ctx.t, stamp=lab.ctx.t)
+    run, _ = run_with(lab)
+    assert run.outcome == "not sent: the follower is following a path" and twists(lab) == []
+
+
+@pytest.mark.parametrize("settings", [WiggleSettings(angle=0.0), WiggleSettings(rate=-0.2)])
+def test_settings_that_cannot_run_send_nothing(wiggle_lab, settings):
+    """A zero angle or a negative turn rate: "not sent", no exception, nothing published."""
+    lab = wiggle_lab()
+    run, _ = run_with(lab, settings=settings)
+    assert run.outcome.startswith("not sent: the angle and turn rate must be above 0") and twists(lab) == []
+
+
+def test_the_lease_is_held_through_the_ramp_down(wiggle_lab):
+    """After the last command, while it records the robot slowing down, nothing else may command it."""
+    lab = wiggle_lab()
+    held = []
+
+    def at(seconds: float) -> None:
+        if lab.base._cmd_vel.sent and twists(lab)[-1] == (0.0, 0.0) and seconds > WiggleSettings().duration:
+            held.append(lab.robot.lease_slot.lease is not None)
+
+    run, _ = run_with(lab, at)
+    assert run.outcome == "done" and len(held) >= RAMP_DOWN / 0.1 - 2 and all(held)
+
+
+def test_an_unexpected_error_while_driving_still_stops_the_base(wiggle_lab, monkeypatch):
+    """Whatever raises inside the drive, a zero twist goes out last."""
+    lab = wiggle_lab()
+
+    def failing(settings, seconds):
+        if seconds > 3.0:
+            raise RuntimeError("a bug")
+        return command_at(settings, seconds)
+
+    monkeypatch.setattr(run_module, "command_at", failing)
+    _, task = run_with(lab)
+    assert isinstance(task.exception(), RuntimeError) and turning_sent(lab) and twists(lab)[-1] == (0.0, 0.0)

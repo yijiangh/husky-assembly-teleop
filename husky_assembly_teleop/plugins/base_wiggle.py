@@ -3,10 +3,11 @@ The calibration wiggle's panel: turn a robot on the spot and show the turning ce
 
 Any plugin may run the wiggle itself (`shared/base_wiggle/`).
 
-- Start asks first; its second press checks the turn where the robot stands, then runs it. Stop ends it.
+- Start checks the turn where the robot stands, then asks; its second press checks again and runs it under the
+  robot's lease. Stop ends it.
 - The arms keep their pose and must be measured; other robots not measured make Start say so, and count as stand-ins.
-- With Record on, each run that sent something is saved under the Drive's data_experiment/base_exp/wiggle/; without
-  that folder Record is off and disabled.
+- With Record on, each run that sent something is saved under the Drive's data_experiment/base_wiggle/<robot>/;
+  without that folder Record is off and disabled.
 
 Run with:  plugins:="base_wiggle"
 """
@@ -28,6 +29,7 @@ from ..plugin_api.context import PluginContext
 from ..plugin_api.plugin import HuskyPlugin, register
 from ..robot_interface.base import PLATFORM_VELOCITY_CONTROLLER
 from ..robot_interface.mocap_state import pose_lost
+from ..robot_interface.robot_lease import NotLeased
 from ..shared.base_wiggle.run import RECORDING_FOLDER, WiggleRun, run_wiggle, save_run, sweep_problem
 from ..shared.base_wiggle.wiggle import WiggleSettings
 from ..ui.robot_buttons import RobotButtons
@@ -51,7 +53,9 @@ class BaseWigglePlugin(HuskyPlugin):
     def __init__(self):
         """No robot, no run yet."""
         self.serial: str | None = None
+        #: The run, and the check of the turn the first press of Start makes.
         self._task: asyncio.Task | None = None
+        self._asking: asyncio.Task | None = None
         #: The current or last wiggle, and a question or refusal shown until the next press.
         self._run: WiggleRun | None = None
         self._note = ""
@@ -81,12 +85,12 @@ class BaseWigglePlugin(HuskyPlugin):
             gui.add_html(section("wiggle", SECTION_CTRL))
             self._angle = gui.add_number("Angle °", 45.0, min=5.0, max=90.0, step=5.0,
                                          hint="Turned each way from where the robot stands")
-            self._rate = gui.add_number("Turn rate °/s", 15.0, min=5.0, max=45.0, step=1.0,
+            self._rate = gui.add_number("Turn rate °/s", 15.0, min=5.0, max=30.0, step=1.0,
                                         hint="Commanded turn rate, open loop")
             self._record = gui.add_checkbox("Record", initial_value=not problem, disabled=bool(problem),
-                                            hint=problem or f"Save each run to the Drive's {RECORDING_FOLDER}/wiggle/")
-            self._start = gui.add_button(START, hint=f"Turn the robot left, right and back where it stands, arms "
-                                                     f"still; Stop ends it. {self._press.hint}")
+                                            hint=problem or f"Save each run to the Drive's {RECORDING_FOLDER}/<robot>/")
+            self._start = gui.add_button(START, hint=f"Check the turn where the robot stands, then turn it left, right "
+                                                     f"and back, arms still; Stop ends it. {self._press.hint}")
             # ! Text that comes and goes BELOW the button.
             self._details = gui.add_html("")
         for serial, button in self._robots.buttons.items():
@@ -104,10 +108,12 @@ class BaseWigglePlugin(HuskyPlugin):
         self._press.forget()
 
     def _on_start(self, ctx: PluginContext) -> None:
-        """Stop the running wiggle, or ask, and start one on the second press."""
+        """Stop the running wiggle; else check the turn and ask, and on the second press start it."""
         if self.running:
             self._press.forget()
             self._task.cancel()
+            return
+        if self._asking is not None and not self._asking.done():
             return
         if problem := self._start_problem(ctx):
             self._note = f"not started: {problem}"
@@ -119,12 +125,13 @@ class BaseWigglePlugin(HuskyPlugin):
         question = f"turn {short_serial(self.serial)} ±{self._angle.value:g}° at {self._rate.value:g}°/s" + (
             f"; {len(others)} other robot{'s' if len(others) > 1 else ''} not measured: checked as stand-ins"
             if others else "")
-        if not self._press.press(ctx.now(), question):
-            self._note = f"Press Start again within {SECOND_PRESS_SECONDS:g} s to {question}"
-            return
-        self._note = ""
-        self._run = WiggleRun(self.serial, settings)
-        self._task = ctx.spawn(f"wiggle {self.serial}", self._wiggle(ctx, self._run, others))
+        if self._press.waiting(ctx.now()) != question:
+            self._note = "checking the turn"
+            self._asking = ctx.spawn(f"check wiggle {self.serial}", self._ask(ctx, self.serial, settings, question))
+        elif self._press.press(ctx.now(), question):
+            self._note = ""
+            self._run = WiggleRun(self.serial, settings)
+            self._task = ctx.spawn(f"wiggle {self.serial}", self._wiggle(ctx, self._run, others))
 
     def _start_problem(self, ctx: PluginContext) -> str:
         """Why no wiggle can start now, or ""."""
@@ -133,21 +140,33 @@ class BaseWigglePlugin(HuskyPlugin):
             return f"{short_serial(self.serial)} is leased by {robot.lease_slot.lease.holder}"
         return pose_lost(robot.base.mocap_id, robot.base.state, ctx.now())
 
-    # --- --- --- --- --- RUN (task) --- --- --- --- ---
+    # --- --- --- --- --- TASKS --- --- --- --- ---
+
+    async def _ask(self, ctx: PluginContext, serial: str, settings: WiggleSettings, question: str) -> None:
+        """First press: check the turn where the robot stands; ask for the second press only if it is clear."""
+        problem = await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, serial, settings)
+        if problem:
+            self._note = f"not started: {problem}"
+            return
+        # ! Last, after every refusal, so the second press is never asked for in vain.
+        self._press.press(ctx.now(), question)
+        self._note = f"Press Start again within {SECOND_PRESS_SECONDS:g} s to {question}"
 
     async def _wiggle(self, ctx: PluginContext, run: WiggleRun, others: frozenset[str]) -> None:
-        """Check the turn where the robot stands, run it, and save it if Record is on and anything was sent."""
+        """Hold the lease, check the turn again (the scene may have changed), run it, and save it if Record is on."""
         run.outcome = "checking the turn"
         try:
-            problem = await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, run.serial, run.settings)
+            with ctx.lease_robots([run.serial], "wiggle"):
+                if problem := await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, run.serial, run.settings):
+                    run.outcome = f"not sent: {problem}"
+                    return
+                await run_wiggle(ctx, run, others)
+        except NotLeased as refused:
+            run.outcome = f"not sent: {refused}"
         except asyncio.CancelledError:
-            run.outcome = "stopped"
+            if run.outcome == "checking the turn":
+                run.outcome = "stopped"
             raise
-        if problem:
-            run.outcome = f"not sent: {problem}"
-            return
-        try:
-            await run_wiggle(ctx, run, others)
         finally:
             if self._record.value and run.recording is not None and not run.outcome.startswith("not sent"):
                 self._save(ctx, run)
