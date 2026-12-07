@@ -463,7 +463,9 @@ def plot_times(rows: Sequence[Row], path: Path) -> bool:
                for name, color in colors.items() if any(group_of.get(row.kind, "other") == name for row in planned)]
     handles += [Line2D([], [], marker="o", linestyle="", ms=7, color=MUTED, label="solved"),
                 Line2D([], [], marker="x", linestyle="", ms=7, mew=2, color=MUTED, label="failed")]
-    calls.legend(handles=handles, loc="upper left", ncol=len(handles), frameon=False, fontsize=8, labelcolor=INK_2)
+    # * Beside the plot, not over it: failed calls sit at its top.
+    calls.legend(handles=handles, loc="upper left", bbox_to_anchor=(1.01, 1.0), frameon=False, fontsize=8,
+                 labelcolor=INK_2)
     # * Bottom: total time per kind, failed calls hatched.
     names = [name for name in colors if any(group_of.get(row.kind, "other") == name for row in planned)]
     for y, name in enumerate(names):
