@@ -81,6 +81,8 @@ from ...shared.assembly_tab.held_preview import held_bodies, held_drift
 from ...shared.assembly_tab.layout import GUIDE_PLOTS_X, plots_window
 from ...shared.assembly_tab.plan_plots import PlanPlots
 from ...shared.base_planner_contract import BasePlanRequest
+from ...shared.base_wiggle.run import sweep_problem
+from ...shared.base_wiggle.wiggle import WiggleSettings
 from ...shared.execution.basis import STALE_BASE, basis_of, stale_reason
 from ...shared.execution.moving import moving_reason, robot_moving
 from ...shared.execution.operator import PROMPT_ARM_S
@@ -102,12 +104,14 @@ from ...world.checks import BAD, GOOD, INFO, PENDING, WARN, Check
 from ...world.lab import station_of
 from .kinds import KINDS, HandKind, Kind, description
 from .parts import (ARM_ARRIVED, DRIVE, EXECUTED, GRIPPER, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, PARK, REFUSED,
-                    RETREAT, SERVO, GuidePart, arm_arrived, base_arrived, floor_pose, schedule_parts)
+                    RETREAT, SERVO, WIGGLE, GuidePart, arm_arrived, base_arrived, floor_pose, schedule_parts)
 
 if TYPE_CHECKING:
     from ...shared.arm_planner_contract import ArmPlannerContract
     from ...shared.assembly_run_contract import AssemblyRunContract
     from ...shared.base_planner_contract import BasePlannerContract
+    from ...shared.base_wiggle.store import Holding
+    from ...shared.base_wiggle_contract import BaseWiggleContract
     from ...shared.motion_planner_contract import MotionPlannerContract
     from ...shared.movement_exec_contract import MovementExecContract
     from ...shared.planner.timed_path import TimedPath
@@ -195,7 +199,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
     name = "assembly_guide"
     icon = viser.Icon.COMPASS
     tab_path = ("Assembly guide",)
-    requires = ("process", "assembly_run", "base_planner", "arm_planner", "motion_planner", "movement_exec")
+    requires = ("process", "assembly_run", "base_planner", "arm_planner", "motion_planner", "movement_exec",
+                "base_wiggle")
     experimental = True
 
     def setup(self, ctx: PluginContext) -> None:
@@ -574,7 +579,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * Its result is where the robot stands: one parked already has nothing to do (unless redone).
             return index not in self._reopened and self.at_end(ctx, part)
         # * A flagged drive is to do again, even when later parts ran.
-        return part.kind == DRIVE and index not in self._flagged and self._later_ran(ctx, index)
+        return part.kind in (DRIVE, WIGGLE) and index not in self._flagged and self._later_ran(ctx, index)
 
     def _later_ran(self, ctx: PluginContext, index: int) -> bool:
         """Whether the executor finished a later part of the same action: the drive before it happened then.
@@ -1299,6 +1304,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
                         raise
                     self._not_parked(ctx, index, str(error))
                     return
+            elif part.kind == WIGGLE:
+                await self._wiggle(ctx, part)
+                self._done.add(index)
             elif part.kind == MARK:
                 await self._mark(ctx, part)
             elif part.kind == REFUSED:
@@ -1413,6 +1421,36 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return
         if not self.at_end(ctx, part):
             raise RuntimeError(f"{self._drive_failure(ctx, planner, part, serial)}: Prepare again")
+
+    async def _wiggle(self, ctx: PluginContext, part: GuidePart) -> None:
+        """Turn the robot on the spot in its loading posture after Go, so the drive with the bar plans with its measure.
+
+        Always a fresh one, even while an earlier wiggle holds: every drive with a bar gets its own.
+        """
+        serial = self._acting(part)
+        wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        self.procedure.doing = "checking the turn"
+        if problem := await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, serial, WiggleSettings()):
+            raise RuntimeError(f"no wiggle here: {problem}")
+        unknown = await self._ask(ctx, None, f"Wiggle {self._who(serial)}, {part.label}: it turns ±45° on the spot and "
+                                             f"back, arms still, to measure its turning centre for the drive with the "
+                                             f"bar. Check nothing stands within reach; e-stop in hand, then Go.",
+                                  "wiggle", [robot_id(serial)], waits=bool(simulation_problem(ctx)))
+        self.procedure.doing = "wiggling"
+        run = await wiggles.wiggle(ctx, serial, unknown)
+        if not run.outcome.startswith("done"):
+            raise RuntimeError(f"the wiggle ended {run.outcome}")
+        if not (holding := wiggles.holding(ctx, serial)).holds:
+            raise RuntimeError(f"the wiggle measured nothing to drive with: {holding.problem}")
+        ctx.log_info(f"guide: {part.label}: {run.estimate.text}")
+
+    def wiggle_holding(self, ctx: PluginContext, part: GuidePart) -> Holding | None:
+        """Whether the acting robot's last wiggle holds for its arms now; None without the robot."""
+        serial = self.serial_for(part)
+        if serial is None or serial not in ctx.world.robots:
+            return None
+        wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        return wiggles.holding(ctx, serial)
 
     def _drive_failure(self, ctx: PluginContext, planner: BasePlannerContract, part: GuidePart, serial: str) -> str:
         """Why a drive did not end at its goal: how the run ended, else why the robot is not live, else how far off."""
@@ -2134,7 +2172,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if parks := self.undone_before(ctx, index, parks=True):
             checks.append(Check("not parked", WARN, "May stand in the way (parks are optional): " +
                                 ", ".join(self.parts[each].label for each in parks), str(len(parks))))
-        if part.kind not in (DRIVE, PARK, MARK, REFUSED) and (active := self._executor(ctx).active):
+        if part.kind not in (DRIVE, PARK, WIGGLE, MARK, REFUSED) and (active := self._executor(ctx).active):
             checks.append(Check("executor", WARN, f"The executor runs {active}"))
         if stale := self._stale(ctx, part):
             checks.append(Check("plan stale", BAD, f"{stale}: Go would be refused; Prepare again plans it anew"))
@@ -2198,6 +2236,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
             elif part.kind in (DRIVE, PARK):
                 checks.append(Check("not there", PENDING, "The robot is away from its parked pose and stow"
                                     if part.kind == PARK else "The base is away from the target"))
+        if part.kind == WIGGLE:
+            checks.append(Check("done", GOOD, "Done by the guide") if index in self._done else
+                          Check("wiggled", GOOD, "Later parts of its action ran in this run")
+                          if self._later_ran(ctx, index) else Check("not wiggled", PENDING, "Go wiggles"))
         return checks
 
     def _overview_html(self, ctx: PluginContext) -> str:

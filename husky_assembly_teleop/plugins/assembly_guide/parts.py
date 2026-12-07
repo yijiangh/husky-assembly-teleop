@@ -11,6 +11,7 @@ and the mark, and folds the ungrasp into the retreat it runs with. Pure: any thr
   procedure; Plan › Base moves it by hand if it must.
 * A robot with a loading station (`world.lab`) that carries its bar (the transfer workaround off) drives twice: to
   the station, where the arms travel to load and the bar is mounted, then to the action's start with the bar held.
+  Between the travel to load and the bar, it wiggles: the drive with the bar plans with the turning centre measured.
 * Parking is the simple rule for now: before an action of a robot, every other configured robot that holds no bar at
   the action's start stows its arms and drives to its parked pose (park.yaml), so it never stands in the way. A robot
   parked already has nothing to do. Actions by hand park nothing.
@@ -33,8 +34,9 @@ from ...shared.movement_exec_contract import (BASE_PART, BY_HAND_PART, HANDOFF_P
 from ...ui.pose_input import yaw_from_xyzw
 
 #: The kinds of part, each with its own controls in the panel (`kinds.py`).
-DRIVE, MOVE, HAND, SERVO, INSERT, RETREAT, GRIPPER, MARK, REFUSED, PARK = (
-    "drive", "move", "by hand", "servo", "insert", "retreat", "gripper", "mark done", "not supported", "park")
+DRIVE, MOVE, HAND, SERVO, INSERT, RETREAT, GRIPPER, MARK, REFUSED, PARK, WIGGLE = (
+    "drive", "move", "by hand", "servo", "insert", "retreat", "gripper", "mark done", "not supported", "park",
+    "wiggle")
 #: The executor's part kinds, as the guide's.
 KIND_OF = {MOTION_PART: MOVE, INSERT_PART: INSERT, RETREAT_PART: RETREAT, OPEN_PART: GRIPPER, HANDOFF_PART: GRIPPER,
            WITH_MOTION_PART: GRIPPER, BY_HAND_PART: HAND, BASE_PART: HAND, SERVO_PART: SERVO, REFUSED_PART: REFUSED}
@@ -59,12 +61,12 @@ class GuidePart:
 
     Attributes:
         action: Its action's id.
-        kind: DRIVE, MOVE, HAND, SERVO, INSERT, RETREAT, GRIPPER, MARK, REFUSED or PARK.
+        kind: DRIVE, MOVE, HAND, SERVO, INSERT, RETREAT, GRIPPER, MARK, REFUSED, PARK or WIGGLE.
         label: What happens, for the operator, e.g. "B21_J_insert: insert".
         movement: The movement selected for it in the process plugin (the step's primary for a servo; the action's
             last for Mark done), so the panels' Load (Step; Step joints, Step IK) loads its target.
         movement_index: That movement's index in its action.
-        step: The operator step it belongs to; None for the drive and Mark done.
+        step: The operator step it belongs to; None for the drive, the wiggle and Mark done.
         plans: The executor's parts it sends, in order (a retreat with its ungrasp).
         base: (x, y, yaw) the drive (or the parking) goes to, metres and radians; None for every other part.
         robot: The serial of the robot a PARK part moves; "" for every other part (the action's robot acts).
@@ -110,7 +112,8 @@ def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: b
 
     Parking the robots it does not use (with `park`), the drive to its start, each step's executor parts, Mark done.
     An action that carries its bar (a transfer with the bar held) by a robot with a loading station drives twice:
-    to the station before the travel to load, and to its start with the bar held before the transfer.
+    to the station before the travel to load, and to its start with the bar held before the transfer; it wiggles
+    right after the travel to load.
 
     Args:
         loaded: The loaded process (`LoadedProcess`).
@@ -167,6 +170,10 @@ def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: b
             sent = tuple(each for each in plans if each is plan or (id(each) in folded and plan is retreat))
             parts.append(GuidePart(action_id, KIND_OF[plan.kind], _label(movements[index].id, plan),
                                    movements[index].id, index, step, sent))
+            if carry is not None and plan.routine is Routine.FREE_TO_LOAD:
+                # * In the loading posture, before the bar goes on: the drive with the bar plans with its measure.
+                parts.append(GuidePart(action_id, WIGGLE, f"{movements[index].id}: wiggle", movements[index].id,
+                                       index))
     last = len(movements) - 1
     parts.append(GuidePart(action_id, MARK, f"mark {action_id} done", movements[last].id if movements else "", last))
     return parts

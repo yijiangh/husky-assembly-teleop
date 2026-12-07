@@ -19,7 +19,8 @@ from robot_lab import FakeRun, RobotLab
 from husky_assembly_teleop.shared.process_scene.live_scene import SceneNotShown
 from husky_assembly_teleop.plugins.assembly_guide import plugin as guide_module
 from husky_assembly_teleop.plugins.assembly_guide.parts import DRIVE, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, \
-    PARK, RETREAT
+    PARK, RETREAT, WIGGLE
+from husky_assembly_teleop.shared.base_wiggle.store import Holding
 from husky_assembly_teleop.world.checks import INFO, WARN
 from husky_assembly_teleop.plugins.assembly_guide.plugin import AUTO, AUTO_PLAN_TRIES, GOD, OFF, PREPARE_ZERO, REDO, \
     SAVE_BASE, AssemblyGuidePlugin, simulation_problem
@@ -2159,6 +2160,90 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert "class back" in lab.guide._carry_line.content and lab.guide._carry_stop.disabled
         assert [fields["data"]["event"] for _event, fields in lab.run.records][-2:] == [
             "carry_replan_started", "carry_replan_saved"]
+
+    asyncio.run(walk())
+
+
+async def at_once(function, *args, **kwargs):
+    """`run_in_thread` in place: the turn's check answers within the tick, however busy the machine."""
+    return function(*args, **kwargs)
+
+
+class Wiggles:
+    """The wiggle plugin: a wiggle ends at once with `outcome`; one done holds from then on."""
+
+    def __init__(self, outcome: str = "done → 20261207_180000_wiggle_sim"):
+        """No wiggle yet."""
+        self.outcome, self.calls, self.measured = outcome, [], False
+
+    def holding(self, _ctx, _serial):
+        """It holds once a wiggle was done."""
+        wiggle = SimpleNamespace(estimate=SimpleNamespace(text="turning centre -5.0 cm"))
+        return Holding(wiggle, "") if self.measured else Holding(None, "no wiggle stored")
+
+    async def wiggle(self, _ctx, serial, unknown_robots=()):
+        """End at once with the outcome given."""
+        self.calls.append(serial)
+        self.measured = self.outcome.startswith("done")
+        return SimpleNamespace(outcome=self.outcome, estimate=SimpleNamespace(text="turning centre -5.0 cm"))
+
+
+def test_the_wiggle_comes_after_the_travel_to_load_and_turns_on_go_once_its_turn_is_clear(monkeypatch):
+    """Before the bar goes on: a turn not clear fails at Prepare, nothing sent; clear, Go wiggles, and it is done."""
+    lab, _saved = carried(monkeypatch)
+    wiggles = lab.ctx.plugins["base_wiggle"] = Wiggles()
+    blocked = ["the turn comes within 25 cm of wall"]
+    monkeypatch.setattr(guide_module, "sweep_problem", lambda *_args: blocked[0] if blocked else "")
+    monkeypatch.setattr(lab.ctx, "run_in_thread", at_once)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        index = next(index for index, part in enumerate(guide.parts) if part.action == "B20_J" and part.kind == WIGGLE)
+        assert guide.parts[index - 1].routine is Routine.FREE_TO_LOAD and guide.parts[index + 1].kind == HAND
+        guide._done.update(range(guide._action_span("B20_J")[0], index))  # * the drive and the travel to load
+        guide._show(lab.ctx, index, select=False)
+        await lab.ticks()
+        assert "no wiggle stored" in guide.kinds[WIGGLE].live(lab.ctx, guide.part)[0].detail
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        outcome = guide.procedure.outcome
+        assert outcome.level == BAD and "no wiggle here: the turn comes within 25 cm of wall" in outcome.detail
+        assert wiggles.calls == [] and not guide.is_done(lab.ctx, guide.part, index)
+        blocked.clear()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert guide.procedure.prompt.startswith("Wiggle cindy (0806)") and wiggles.calls == []
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert wiggles.calls == [CINDY] and guide.procedure.outcome.label == "done"
+        assert guide.is_done(lab.ctx, guide.part, index)
+        assert guide.kinds[WIGGLE].live(lab.ctx, guide.part)[0].label == "wiggled"
+
+    asyncio.run(walk())
+
+
+def test_a_wiggle_that_measures_nothing_fails_its_part(monkeypatch):
+    """A wiggle stopped short fails the part with its outcome: the drive with the bar would have no turning centre."""
+    lab, _saved = carried(monkeypatch)
+    lab.ctx.plugins["base_wiggle"] = Wiggles("aborted: mocap lost")
+    monkeypatch.setattr(guide_module, "sweep_problem", lambda *_args: "")
+    monkeypatch.setattr(lab.ctx, "run_in_thread", at_once)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        index = next(index for index, part in enumerate(guide.parts) if part.kind == WIGGLE)
+        guide._done.update(range(guide._action_span("B20_J")[0], index))
+        guide._show(lab.ctx, index, select=False)
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        outcome = guide.procedure.outcome
+        assert outcome.level == BAD and "the wiggle ended aborted: mocap lost" in outcome.detail
+        assert not guide.is_done(lab.ctx, guide.part, index)
 
     asyncio.run(walk())
 
