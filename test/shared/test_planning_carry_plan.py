@@ -10,7 +10,7 @@ import pytest
 from planning_fixtures import purged_process
 
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import (
-    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, CarryReplan, read_carry)
+    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, read_carry)
 from husky_assembly_teleop.shared.assembly_planning.route_search import Refused
 from scaffolding_assembly_core.process.solutions import solved_against
 
@@ -147,3 +147,54 @@ def test_a_carry_being_planned_can_be_stopped_and_keeps_nothing(purged, tmp_path
         CarryReplan(str(tmp_path / "root"), purged.process, "B21_J", STATION, ANY_CLASS, script=tmp_path)
     with pytest.raises(Refused, match="no loading pose class 'sideways'"):
         CarryReplan(str(tmp_path / "root"), purged.process, "B20_J", STATION, "sideways", script=tmp_path)
+
+
+#: Stands in for tamp's script with the BiRRT: it reads the starts file, needs no roadmap, and writes the carry found
+#: (copied from `CARRY_FROM`) into --carry-dir; with "vertical" it finds none, as tamp says it.
+BIRRT_SCRIPT = """
+import json, pathlib, sys
+args = sys.argv[1:]
+starts, folder, wanted = (args[args.index(name) + 1] for name in ("--starts-file", "--carry-dir", "--cdfm-home-anchor"))
+folder = pathlib.Path(folder)
+assert pathlib.Path(starts).is_file() and not (folder / "roadmap.json.gz").exists()
+if wanted == "vertical":
+    print("[plan] M1 FAILED: carry_no_route (after 180.0 s)")
+    sys.exit(2)
+carry = json.loads(pathlib.Path("CARRY_FROM").read_text())
+carry["loading_class"] = wanted
+(folder / "carry.json").write_text(json.dumps(carry))
+"""
+
+
+@pytest.mark.slow
+def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_roadmap_would_be(purged, tmp_path):
+    """No roadmap, only the starts file; the carry found goes to the bar's folder, made then; a failure is said."""
+    root, work = tmp_path / "root", tmp_path / "work"
+    with pytest.raises(Refused, match="no loading poses for the BiRRT at .*starts.json"):
+        CarryReplan(str(root), purged.process, "B20_J", STATION, "back", script=tmp_path, planner="birrt")
+    with pytest.raises(Refused, match="no carry planner 'rrt'"):
+        CarryReplan(str(root), purged.process, "B20_J", STATION, "back", script=tmp_path, planner="rrt")
+    (root / STARTS_FILE).parent.mkdir(parents=True)
+    (root / STARTS_FILE).write_text("[]")
+    write_carry(purged, tmp_path / "found")
+    script = tmp_path / "scripts" / "plan.py"
+    script.parent.mkdir()
+    script.write_text(BIRRT_SCRIPT.replace("CARRY_FROM", str(next((tmp_path / "found").rglob(CARRY_FILE)))))
+    job = CarryReplan(str(root), purged.process, "B20_J", STATION, "back", work_root=work, script=script,
+                      planner="birrt")
+    folder = f"{purged.process.folder.name}__B20"
+    assert (f"--bar B20 --cdfm-backend birrt --starts-file {root / STARTS_FILE} --max-time 180 --seed 1 --carry-dir "
+            f"{work / 'prm' / folder} --goal frames --cdfm-home-anchor back --station -1.3000 -1.9000 180.00 "
+            "--save-carry") in " ".join(job.command) and "--prm-root" not in job.command
+    job.start()
+    assert ended(job) == 0
+    assert job.adopt().loading_class == "back" and job.target == root / "prm" / folder / CARRY_FILE
+    assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
+
+    failed = CarryReplan(str(root), purged.process, "B20_J", STATION, "vertical", work_root=work, script=script,
+                         planner="birrt")
+    failed.start()
+    assert ended(failed) == 2
+    with pytest.raises(Refused, match=r"no path from a loading pose .* in the time \(carry_no_route\); log: "):
+        failed.adopt()
+    assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"

@@ -3,7 +3,8 @@ A bar's carry planned ahead by tamp and kept beside the bar's roadmap: `<roadmap
 
 With the Transfer workaround off, the travel to load ends on its first row (the loading posture the robot can drive in
 with), and the held transfer is planned from there with its path as a seed. Written by husky_assembly_tamp's
-`scripts/plan_process_carry.py --save-carry`; read here, and planned again by that script (`CarryReplan`).
+`scripts/plan_process_carry.py --save-carry`, on the bar's roadmap or with the BiRRT; read here, and planned again by
+that script (`CarryReplan`).
 """
 
 from __future__ import annotations
@@ -29,9 +30,23 @@ from .route_search import Refused
 
 CARRY_FILE = "carry.json"
 CARRY_FORMAT = "husky_carry/1"
-#: The command that plans a bar's carry and keeps it, with the process folder, the bar and the station filled in.
-PLAN_COMMAND = ("husky_assembly_tamp's scripts/plan_process_carry.py <process folder> --bar {bar} --cdfm-backend prm "
-                "--goal frames --station X Y YAW_DEG --save-carry (HUSKY_BENCH_ROOT set)")
+#: Where the BiRRT's loading poses are, under the roadmap root: the starts file of tamp's `prm_carry_search.py`.
+STARTS_FILE = Path("prm/carry/carry_v1/starts.json")
+#: The BiRRT's time for its searches, seconds, and its random seed (the saved carries were planned with these).
+BIRRT_MAX_TIME = 180.0
+BIRRT_SEED = 1
+#: The command that plans a bar's carry and keeps it, by planner (`RunSettings.plan_cdfm_planner`), with the process
+#: folder, the bar and the station filled in.
+PLAN_COMMANDS = {
+    "prm": ("husky_assembly_tamp's scripts/plan_process_carry.py <process folder> --bar {bar} --cdfm-backend prm "
+            "--goal frames --station X Y YAW_DEG --save-carry (HUSKY_BENCH_ROOT set)"),
+    "birrt": ("husky_assembly_tamp's scripts/plan_process_carry.py <process folder> --bar {bar} --cdfm-backend birrt "
+              f"--goal frames --starts-file <roadmap root>/{STARTS_FILE} --station X Y YAW_DEG "
+              f"--max-time {BIRRT_MAX_TIME:.0f} --save-carry --carry-dir <roadmap root>/prm/<process folder>__{{bar}}"),
+}
+#: How each planner plans a carry again, for the operator.
+PLANNER_TEXTS = {"prm": "on the bar's roadmap: minutes, on half the cores",
+                 "birrt": f"with the BiRRT: up to {BIRRT_MAX_TIME / 60:.0f} min of search, on one core"}
 #: The classes of loading pose a carry can be planned for, as tamp names them, each in the operator's words;
 #: ANY_CLASS lets the planner choose.
 ANY_CLASS = "all"
@@ -53,6 +68,16 @@ REPLAN_FAILURES = {
     "prm_goal_unholdable": "the arms cannot hold the bar at the insert start from this base",
     "dense_check_collision": "the route found touches something in the final check",
     "goal_in_collision": "the bar collides at the insert start",
+    # * The BiRRT's (`--cdfm-backend birrt`).
+    "carry_goal_unholdable": "the arms cannot hold the bar at the insert start from this base",
+    "carry_no_class": "no class of loading pose was asked for",
+    "carry_no_loading_posture": "the arms cannot hold the bar at any loading pose of this class without a collision",
+    "carry_no_start_on_goal_solutions": "no loading posture of this class is on the arms' postures at the insert start",
+    "carry_starts_refused": "the base cannot drive in with any loading pose asked about",
+    "carry_goals_refused": "the insert or the retreat cannot follow from any end posture found",
+    "carry_no_route": "no path from a loading pose to the insert start was found in the time",
+    "carry_ends_refused": "every path found was refused after the search",
+    "carry_post_failed": "every path found failed the final check",
 }
 _FAILED = re.compile(r"FAILED: (\w+)")
 
@@ -107,13 +132,14 @@ def roadmap_folder(roadmap_root: str, process: Process, bar: str) -> Path:
     return Path(roadmap_root) / "prm" / f"{process.folder.name}__{bar.removeprefix('bars/')}"
 
 
-def read_carry(roadmap_root: str, process: Process, action_id: str) -> SavedCarry:
+def read_carry(roadmap_root: str, process: Process, action_id: str, planner: str = "prm") -> SavedCarry:
     """The saved carry of an action's bar.
 
     Args:
         roadmap_root: The folder holding `prm/`.
         process: The process.
         action_id: The jointing action, e.g. "B21_J".
+        planner: The planner whose command a refusal names, a key of PLAN_COMMANDS.
 
     Raises:
         Refused: No roadmap root, no file (with the command that makes it), not a carry of this action, or planned
@@ -121,7 +147,7 @@ def read_carry(roadmap_root: str, process: Process, action_id: str) -> SavedCarr
     """
     bar = process.actions[action_id].bar.removeprefix("bars/")
     file = roadmap_folder(roadmap_root, process, bar) / CARRY_FILE
-    again = f"plan it with {PLAN_COMMAND.format(bar=bar)}"
+    again = f"plan it with {PLAN_COMMANDS[planner].format(bar=bar)}"
     if not file.is_file():
         raise Refused(f"no saved carry for {bar} at {file}: {again}")
     try:
@@ -162,15 +188,16 @@ def carry_script() -> Path:
 
 
 class CarryReplan:
-    """One bar's carry planned again by tamp's script, as a process of its own; `adopt` keeps what it found.
+    """One bar's carry planned again by tamp's script, on the bar's roadmap or with the BiRRT; `adopt` keeps it.
 
-    - ! tamp writes scene files and plans beside the roadmap it reads, so it works on a copy under `work_root`; the
-      roadmap root (often the shared Drive) only gets the new carry.json, from `adopt`.
+    - ! tamp writes scene files and plans beside the roadmap it reads, so it works on a copy under `work_root` (the
+      BiRRT needs no roadmap); the roadmap root (often the shared Drive) only gets the new carry.json, from `adopt`.
     - `start`, then `poll` until it ended; `stop` ends it early. Main thread; a reader thread keeps its output.
 
     Attributes:
         bar: The bar, e.g. "B21".
         loading_class: The class of loading pose asked for, or ANY_CLASS.
+        planner: "prm" (the roadmap) or "birrt".
         target: The saved carry `adopt` replaces.
         log_file: Everything the script printed.
         command: The script's command line.
@@ -179,8 +206,10 @@ class CarryReplan:
 
     def __init__(self, roadmap_root: str, process: Process, action_id: str, station: tuple[float, float, float],
                  loading_class: str = ANY_CLASS, workers: int = REPLAN_WORKERS, work_root: Path = REPLAN_ROOT,
-                 script: Path | None = None):
-        """Check that the bar has a roadmap and the script exists; nothing is copied or started yet.
+                 script: Path | None = None, planner: str = "prm"):
+        """Check that the bar has a roadmap (the BiRRT: that the starts file exists) and the script exists.
+
+        Nothing is copied or started yet.
 
         Args:
             roadmap_root: The folder holding `prm/`.
@@ -189,30 +218,43 @@ class CarryReplan:
             station: (x, y, yaw) in metres and radians of the base where the bar is mounted: the drive in is
                 checked from there.
             loading_class: A key of LOADING_CLASSES, or ANY_CLASS.
-            workers: Worker processes.
+            workers: Worker processes of the roadmap planner.
             work_root: The local folder tamp works in.
             script: tamp's script; None finds it (`carry_script`).
+            planner: "prm" or "birrt" (`RunSettings.plan_cdfm_planner`).
 
         Raises:
-            Refused: No roadmap root, no roadmap of the bar, an unknown class, or no script.
+            Refused: No roadmap root, an unknown planner or class, no roadmap of the bar (the BiRRT: no starts file),
+                or no script.
         """
+        if planner not in PLAN_COMMANDS:
+            raise Refused(f"no carry planner {planner!r}")
         if loading_class != ANY_CLASS and loading_class not in LOADING_CLASSES:
             raise Refused(f"no loading pose class {loading_class!r}")
         self.bar = process.actions[action_id].bar.removeprefix("bars/")
         self.action, self.loading_class, self._process, self._root = action_id, loading_class, process, Path(work_root)
+        self.planner = planner
         self._source = roadmap_folder(roadmap_root, process, self.bar)
-        if not (self._source / ROADMAP_FILE).is_file():
+        starts = Path(roadmap_root) / STARTS_FILE
+        if planner == "prm" and not (self._source / ROADMAP_FILE).is_file():
             raise Refused(f"no roadmap of {self.bar} at {self._source}")
+        if planner == "birrt" and not starts.is_file():
+            raise Refused(f"no loading poses for the BiRRT at {starts} (the starts file of tamp's prm_carry_search.py)")
         script = script or carry_script()
         self.target = self._source / CARRY_FILE
         self._work = self._root / "prm" / self._source.name
-        self.log_file = self._root / "logs" / f"{self._source.name}__{loading_class}.log"
+        tag = f"{planner}_{loading_class}"
+        self.log_file = self._root / "logs" / f"{self._source.name}__{tag}.log"
+        if planner == "prm":
+            search = ("--cdfm-backend", "prm", "--prm-root", str(self._root), "--prm-workers", str(workers))
+        else:
+            search = ("--cdfm-backend", "birrt", "--starts-file", str(starts), "--max-time", f"{BIRRT_MAX_TIME:g}",
+                      "--seed", str(BIRRT_SEED), "--carry-dir", str(self._work))
         self.command = (
             "nice", "-n", str(REPLAN_NICE), sys.executable, str(script), str(process.folder), "--bar", self.bar,
-            "--cdfm-backend", "prm", "--goal", "frames", "--prm-root", str(self._root), "--prm-workers", str(workers),
-            "--cdfm-home-anchor", loading_class, "--station", f"{station[0]:.4f}", f"{station[1]:.4f}",
-            f"{math.degrees(station[2]):.2f}", "--save-carry", "--no-plot", "--save-dir",
-            str(self._root / "plans" / self._source.name), "--save-tag", loading_class)
+            *search, "--goal", "frames", "--cdfm-home-anchor", loading_class, "--station", f"{station[0]:.4f}",
+            f"{station[1]:.4f}", f"{math.degrees(station[2]):.2f}", "--save-carry", "--no-plot", "--save-dir",
+            str(self._root / "plans" / self._source.name), "--save-tag", tag)
         self._cwd = script.parent.parent
         self.last = ""
         self._reason = ""
@@ -221,7 +263,7 @@ class CarryReplan:
         self._stopped = False
 
     def start(self) -> None:
-        """Copy the roadmap's files to the work folder and start the script.
+        """Copy the roadmap's files (none for the BiRRT) to the work folder and start the script.
 
         Raises:
             Refused: If the files cannot be copied or the script cannot be started.
@@ -229,7 +271,7 @@ class CarryReplan:
         try:
             self._work.mkdir(parents=True, exist_ok=True)
             self.log_file.parent.mkdir(parents=True, exist_ok=True)
-            for pattern in ROADMAP_FILES:
+            for pattern in ROADMAP_FILES if self.planner == "prm" else ():
                 for file in self._source.glob(pattern):
                     shutil.copyfile(file, self._work / file.name)
             # * A carry left there by an earlier run is not this run's result.
@@ -307,6 +349,8 @@ class CarryReplan:
             raise Refused(f"{why}{label}; log: {self.log_file}")
         read_carry(str(self._root), self._process, self.action)
         try:
+            # * A bar the BiRRT planned first has no folder yet: made inside the roadmap root's `prm/`, never above.
+            self.target.parent.mkdir(exist_ok=True)
             shutil.copyfile(self._work / CARRY_FILE, self.target)
         except OSError as error:
             raise Refused(f"the new carry could not be written to {self.target}: {error}") from error

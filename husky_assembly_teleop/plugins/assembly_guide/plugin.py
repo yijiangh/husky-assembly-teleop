@@ -34,7 +34,8 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
   God end on a failure, a refusal, Cancel, a soft stop of any robot, another plugin's lease, a part picked in the
   process panel, the parts built again (a setting, the process), or a Mark done with doubts; the guide line says why.
 - An action that carries its bar from a loading station shows Loading pose: the class of the bar's saved carry, and
-  Plan carry again, which plans it again for a class the operator picks (`CarryReplan`) while the guide goes on.
+  Plan carry again, which plans it again for a class the operator picks with the run's CDFM planner (`CarryReplan`)
+  while the guide goes on.
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
   and what the robot holds at the part's start rides on the preview robot: a carried bar, with how well the two tools
   keep its grasp along the path.
@@ -69,9 +70,9 @@ from ...shared.arm_planner_contract import ArmPlanRequest
 from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
-from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, CarryReplan, SavedCarry,
-                                                    read_carry)
-from ...shared.assembly_planning.route_search import Refused
+from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, PLANNER_TEXTS, CarryReplan,
+                                                    SavedCarry, read_carry)
+from ...shared.assembly_planning.route_search import FreeSearch, Refused
 from ...shared.assembly_planning.tamp_route import IK_GOALS, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
                                               fallback_warning, offers_choice)
@@ -380,11 +381,12 @@ class AssemblyGuidePlugin(HuskyPlugin):
                     self, "loading_class", ANY_CLASS if value == ANY else str(value)), operator_only=True))
                 self._carry_plan = gui.add_button(
                     PLAN_CARRY, color=rgb(TEAL), icon=viser.Icon.REFRESH,
-                    hint="Plan the shown action's carry again on the bar's roadmap, from a loading pose of the Class "
-                         "the base can drive in with from the station, and keep it as the bar's saved carry. Takes "
-                         "minutes (15 or more when the roadmap does not connect) on half the cores, so run it "
-                         "while no robot moves; the guide goes on meanwhile. Nothing moves. Then show the travel to "
-                         f"load, {REDO}, and Prepare. " + self._replan_press.hint)
+                    hint="Plan the shown action's carry again with the run's CDFM planner, from a loading pose of "
+                         "the Class the base can drive in with from the station, and keep it as the bar's saved "
+                         f"carry: {PLANNER_TEXTS['prm']} (15 or more when the roadmap does not connect), or "
+                         f"{PLANNER_TEXTS['birrt']}. Run it while no robot moves; the guide goes on meanwhile. "
+                         f"Nothing moves. Then show the travel to load, {REDO}, and Prepare. "
+                         + self._replan_press.hint)
                 self._carry_stop = gui.add_button(STOP_CARRY, color=rgb(FAIL), icon=viser.Icon.PLAYER_STOP,
                                                   disabled=True,
                                                   hint="End the planning; the saved carry stays as it was")
@@ -666,14 +668,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if again or action not in self._loading:
             run = self._run(ctx)
             try:
-                self._loading[action] = read_carry(self._roadmap_root(ctx), run.view.process.process, action)
+                search = self._search(ctx)
+                self._loading[action] = read_carry(search.roadmap_root, run.view.process.process, action,
+                                                   search.cdfm_planner)
             except Refused as refused:
                 self._loading[action] = str(refused)
         return self._loading[action]
 
-    def _roadmap_root(self, ctx: PluginContext) -> str:
-        """The folder holding the roadmaps and saved carries, from the run's Advanced planning settings."""
-        return run_search(self._run(ctx).view.settings, ctx.config.drive_root).roadmap_root
+    def _search(self, ctx: PluginContext) -> FreeSearch:
+        """The run's Advanced planning settings: the held transfer's planner, the roadmaps and saved carries' folder."""
+        return run_search(self._run(ctx).view.settings, ctx.config.drive_root)
 
     # --- --- --- --- --- THE SAVED CARRY, PLANNED AGAIN --- --- --- --- ---
 
@@ -691,20 +695,24 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._refuse(ctx, PLAN_CARRY, f"no loading station of {self._who(serial)} in the lab file")
             return
         try:
-            replan = CarryReplan(self._roadmap_root(ctx), self._run(ctx).view.process.process, part.action, station,
-                                 self.loading_class)
+            search = self._search(ctx)
+            replan = CarryReplan(search.roadmap_root, self._run(ctx).view.process.process, part.action, station,
+                                 self.loading_class, planner=search.cdfm_planner)
             asked = f"{part.action} {self.loading_class}"
             if not self._replan_press.press(ctx.now(), asked):
-                self._refuse(ctx, PLAN_CARRY, f"plans {replan.bar}'s carry again ({self._class_text()}): minutes, "
-                                              f"on half the cores; a carry found replaces {replan.target}", ask=True)
+                self._refuse(ctx, PLAN_CARRY, f"plans {replan.bar}'s carry again ({self._class_text()}) "
+                                              f"{PLANNER_TEXTS[replan.planner]}; a carry found replaces "
+                                              f"{replan.target}", ask=True)
                 return
             replan.start()
         except Refused as refused:
             self._refuse(ctx, PLAN_CARRY, str(refused))
             return
         self._replan, self._replan_end = replan, None
-        ctx.log_info(f"guide: planning {replan.bar}'s carry again ({self._class_text()}); log: {replan.log_file}")
-        self._record(ctx, "carry_replan_started", part, loading_class=self.loading_class, log=str(replan.log_file))
+        ctx.log_info(f"guide: planning {replan.bar}'s carry again ({self._class_text()}) "
+                     f"{PLANNER_TEXTS[replan.planner]}; log: {replan.log_file}")
+        self._record(ctx, "carry_replan_started", part, loading_class=self.loading_class, planner=replan.planner,
+                     log=str(replan.log_file))
 
     def stop_carry(self, ctx: PluginContext) -> None:
         """Stop planning's press: end the carry being planned; `_follow_replan` says so once it ended."""
@@ -2053,7 +2061,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * The time goes in the line below: a chip whose text keeps changing loses its tooltip.
             minutes, seconds = divmod(int(replan.seconds), 60)
             chips += check_chip(Check(f"planning {replan.bar}", PENDING,
-                                      f"{self._class_text(replan.loading_class)}; log: {replan.log_file}"))
+                                      f"{self._class_text(replan.loading_class)}, {PLANNER_TEXTS[replan.planner]}; "
+                                      f"log: {replan.log_file}"))
             last = f"{minutes}:{seconds:02d}  {replan.last}"
         elif self._replan_end is not None:
             chips += check_chip(self._replan_end)
