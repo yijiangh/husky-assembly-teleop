@@ -655,20 +655,21 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return None
         goal = spec.goal_joints or {}
         if spec.routine is Routine.FREE_TO_LOAD and not goal:
-            loading = self._loading_goal(ctx, part.action)
+            loading = self._loading_goal(ctx, part)
             goal = loading if isinstance(loading, dict) else {}
         names = [name for arm in spec.arms for name in arm.joints]
         return {name: goal[name] for name in names} if names and all(name in goal for name in names) else None
 
-    def _loading_goal(self, ctx: PluginContext, action: str, again: bool = False) -> dict[str, float] | str:
-        """The loading posture of an action's bar, or why there is none.
+    def _loading_goal(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> dict[str, float] | str:
+        """The loading posture of a part's bar, or why there is none.
 
-        Its saved carry's first row, each joint by whole turns the short way from the arms now (`SavedCarry.near`).
+        Its saved carry's first row, each joint by whole turns the short way from the part's arms now
+        (`SavedCarry.near`).
         """
-        carry = self._saved_carry(ctx, action, again)
+        carry = self._saved_carry(ctx, part.action, again)
         if not isinstance(carry, SavedCarry):
             return carry
-        serial = next((self.serial_for(part) for part in self.parts if part.action == action), None)
+        serial = self.serial_for(part)
         robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
         if robot is None or not set(carry.joint_names) <= set(robot.joints):
             return carry.start
@@ -1839,7 +1840,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         authored = spec.ik_reference or {}
         if part.routine is Routine.FREE_TO_LOAD and not authored:
             # * The process leaves the loading posture open: it is the first row of the bar's saved carry.
-            authored = self._loading_goal(ctx, part.action, again=True)
+            authored = self._loading_goal(ctx, part, again=True)
             if isinstance(authored, str):
                 raise RuntimeError(f"no loading posture: {authored}")
         reference = {name: authored[name] for name in names if name in authored}
