@@ -96,7 +96,8 @@ class BaseWigglePlugin(HuskyPlugin):
             self._record = gui.add_checkbox("Record", initial_value=not problem, disabled=bool(problem),
                                             hint=problem or f"Keep each run's recording, and the runs not done, in "
                                                             f"the Drive's {RECORDING_FOLDER}/<robot>/; every wiggle "
-                                                            f"that ends done is stored there anyway")
+                                                            f"that ends done is stored there anyway, simulated "
+                                                            f"ones too")
             self._start = gui.add_button(START, hint=f"Check the turn where the robot stands, then turn it left, right "
                                                      f"and back, arms still; Stop ends it. {self._press.hint}")
             # ! Text that comes and goes BELOW the button.
@@ -208,8 +209,9 @@ class BaseWigglePlugin(HuskyPlugin):
         robot = ctx.scene.snapshot.robots.get(robot_id(serial))
         arms = ctx.world.robots[serial].arms
         now = measured_arms(robot.joints, robot.unmeasured, arms) if robot is not None else dict.fromkeys(arms)
-        return holding(self._store.latest(serial), time.time(), now,
-                       ctx.world.robots[serial].base.simulation is not None)
+        # * A simulated base's wiggles never stand in for the real one's, nor the other way round.
+        simulated = ctx.world.robots[serial].base.simulation is not None
+        return holding(self._store.latest(serial, simulated), time.time(), now, simulated)
 
     # --- --- --- --- --- DRAW --- --- --- --- ---
 
@@ -261,4 +263,6 @@ class BaseWigglePlugin(HuskyPlugin):
         found = newest.estimate
         measured = (f"turning centre {100 * found.turning_centre:.1f} cm, xICR {100 * found.x_icr:.1f} cm"
                     if newest.measured else "no turning centre")
+        if newest.measured and found.problem:
+            measured += f", in doubt: {found.problem}"
         return f"{len(wiggles)}{where}, newest {(time.time() - newest.time) / 3600:.1f} h ago: {measured}"

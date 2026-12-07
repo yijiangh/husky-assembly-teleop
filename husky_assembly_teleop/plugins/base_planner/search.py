@@ -99,10 +99,10 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
         result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
     if result.path is not None:
         model = planned_model(settings)
-        slowed_path = narrowed(world, own, result.path, settings.margin, close, model, settings.x_icr_spread, abort,
-                               settings.true_x_icr)
+        slowed_path, unfinished = narrowed(world, own, result.path, settings.margin, close, model,
+                                           settings.x_icr_spread, abort, settings.true_x_icr)
         result = (replace(result, path=slowed_path) if slowed_path is not None
-                  else PlanResult(None, "cancelled", result.seconds))
+                  else PlanResult(None, unfinished or "cancelled", result.seconds))
     if result.path is None and stand_ins.warnings:
         result = replace(result, reason=f"{result.reason} ({unmeasured(list(stand_ins.warnings))})")
     return BaseSearch(result, goal_here, moved, tuple(stand_ins.warnings), labelled)
@@ -178,8 +178,12 @@ def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[t
 
 
 def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
-             spread: float, abort: threading.Event | None = None, true_x_icr: float | None = None) -> BasePath | None:
+             spread: float, abort: threading.Event | None = None,
+             true_x_icr: float | None = None) -> tuple[BasePath | None, str]:
     """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
+
+    ! A path the simulated follower does not finish with some xICR of the range is refused, whichever algorithm found
+      it: the follower would circle it.
 
     Measures the true clearance up to `margin` along each leg (every NARROW_STEP), and along the path as the follower,
     assuming its model, drives it with the true xICR and both ends of the range `spread` (`follow.followed`), each
@@ -200,7 +204,8 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
         true_x_icr: The robot's true xICR (a wiggle's), metres; None for the model's.
 
     Returns:
-        BasePath | None: The path slowed, with its margin and close list; None if aborted.
+        tuple: The path slowed, with its margin and close list, and ""; or None and why the follower does not finish it,
+            or None and "" if aborted.
     """
     points = path.points
     at_points = np.full(len(points), margin)
@@ -212,7 +217,7 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
 
     for i in range(len(points) - 1):
         if abort is not None and abort.is_set():
-            return None
+            return None, ""
         poses = [tuple(points[i])] + densify([points[i], points[i + 1]], NARROW_STEP, NARROW_STEP)
         least, where = world.clearance(own, poses, margin)
         if where is not None:
@@ -221,11 +226,13 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
             note(poses)
     x_true = true_xicr(model["xICR"], true_x_icr)
     for icr in sorted({*xicr_range(x_true, spread), x_true}):
-        trace, _ = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
+        trace, why = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
+        if why:
+            return None, f"the path as followed (xICR {icr:+.3f} m) does not finish ({why})"
         poses = thinned(trace, NARROW_STEP, NARROW_STEP)
         for pose, index in zip(poses, trace_indices(points, poses)):
             if abort is not None and abort.is_set():
-                return None
+                return None, ""
             least, where = world.clearance(own, [tuple(pose)], margin)
             if where is not None:
                 at_points[index] = min(at_points[index], least)
@@ -233,4 +240,4 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
     nearest = tuple(sorted(((object_id, world.snapshot.label(object_id), kept) for object_id, kept in close.items()),
                            key=lambda item: item[2]))
     least = min([margin, *close.values()])
-    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest)
+    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest), ""

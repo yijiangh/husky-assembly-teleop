@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import threading
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -154,6 +155,22 @@ def test_the_contract_says_whether_the_wiggle_holds_for_the_arms_now(wiggle_lab,
     assert contract.holding(lab.ctx, SERIAL).problem == "the arms moved since the last wiggle (right elbow 12° off)"
     lab.ctx.scene.snapshot = Scene()
     assert contract.holding(lab.ctx, SERIAL).problem == "left_ur_arm not measured now"
+
+
+@pytest.mark.safety
+def test_a_newer_wiggle_of_a_simulated_base_leaves_the_real_ones_holding(wiggle_lab, tmp_path, monkeypatch):
+    """Sim and real wiggles share the Drive: the real base's newest real wiggle still holds; a sim base gets its own."""
+    lab = wiggle_lab(centre=-0.05)
+    plugin, start = open_panel(lab, tmp_path, monkeypatch)
+    joints = {name: value for arm in arm_joints(lab.robot).values() for name, value in arm.items()}
+    lab.ctx.scene.snapshot = SimpleNamespace(robots={robot_id(SERIAL): SimpleNamespace(joints=joints,
+                                                                                       unmeasured=frozenset())})
+    press_twice(lab, plugin, start)
+    real = plugin._store.latest(SERIAL)
+    plugin._store.add(replace(real, simulated=True, time=real.time + 60.0))
+    assert plugin.holding(lab.ctx, SERIAL).wiggle is real and plugin.holding(lab.ctx, SERIAL).holds
+    lab.base._simulated = lambda: object()
+    assert plugin.holding(lab.ctx, SERIAL).wiggle.simulated
 
 
 @pytest.mark.safety

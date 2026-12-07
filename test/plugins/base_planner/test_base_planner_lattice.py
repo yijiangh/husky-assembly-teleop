@@ -450,7 +450,7 @@ def test_parks_in_a_passage_only_the_narrow_margin_fits_and_slows_there(world, r
     np.testing.assert_allclose(result.path.start[:2], start[:2], atol=1e-6)
     for pose in result.path.points:
         assert world.hit_by(alice, tuple(pose), narrow - 0.005) is None
-    slow = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
+    slow, _ = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
     assert slow.speed_scale is not None and slow.speed_scale.min() < 1.0 and slow.speed_scale[0] == 1.0
     assert narrow - 0.01 <= slow.margin < margin and slow.close
     assert slow.duration > result.path.duration
@@ -466,7 +466,7 @@ def test_a_path_between_two_posts_keeps_each_closer_and_each_gets_its_own_cleara
     right = _box_at_gap(world, robots, alice, "right", (0.0, -3.0, 0.0), 0.07, (0.0, 1.0))
     world.sync(_snapshot(robots, [left, right]))
     path = timed_path([(-1.5, -3.0, 0.0), (1.5, -3.0, 0.0)])
-    slow = narrowed(world, alice, path, 0.10, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
+    slow, _ = narrowed(world, alice, path, 0.10, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
     kept = {object_id: margin for object_id, _label, margin in slow.close}
     assert set(kept) == {left.id, right.id} and kept[left.id] <= 0.06 and kept[right.id] <= 0.07
     assert {label for _id, label, _margin in slow.close} == {"left", "right"}

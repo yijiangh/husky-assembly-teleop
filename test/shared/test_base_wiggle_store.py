@@ -110,6 +110,7 @@ def test_a_wiggle_holds_for_joints_within_the_tolerance_and_not_beyond():
 @pytest.mark.parametrize("wiggle, now, arms, simulated, problem", [
     (None, AT, ARMS, False, "no wiggle stored"),
     ("no centre", AT, ARMS, False, "the last wiggle measured no turning centre"),
+    ("doubt", AT, ARMS, False, "the last wiggle is in doubt: left and right differ by 4.0 cm"),
     ("ok", AT + MAX_AGE + 60.0, ARMS, False, "the last wiggle is 12.0 h old (at most 12 h)"),
     ("ok", AT - 60.0, ARMS, False, "the last wiggle's time is later than this computer's clock"),
     ("ok", AT, {**ARMS, "left_ur_arm": None}, False, "left_ur_arm not measured now"),
@@ -117,9 +118,11 @@ def test_a_wiggle_holds_for_joints_within_the_tolerance_and_not_beyond():
     ("ok", AT, ARMS, True, "the last wiggle was on a real base"),
 ])
 def test_a_wiggle_does_not_hold(wiggle, now, arms, simulated, problem):
-    """None stored, no turning centre, too old (or from the future), an arm not measured now, a sim base."""
+    """None stored, no turning centre, in doubt, too old (or from the future), an arm not measured now, a sim base."""
     if wiggle == "no centre":
         wiggle = record(estimate=replace(found(), turning_centre=math.nan))
+    elif wiggle == "doubt":
+        wiggle = record(estimate=replace(found(), problem="left and right differ by 4.0 cm"))
     elif wiggle == "ok":
         wiggle = record()
     held = holding(wiggle, now, arms, simulated)
@@ -143,6 +146,29 @@ def test_only_the_newest_wiggle_counts():
     assert holding(store.latest(SERIAL), AT, ARMS, False).holds
     store.add(record(estimate=replace(found(), x_icr=math.nan)))
     assert holding(store.latest(SERIAL), AT, ARMS, False).problem == "the last wiggle measured no turning centre"
+
+
+@pytest.mark.safety
+def test_the_newest_wiggle_of_a_simulated_or_a_real_base():
+    """A newer sim wiggle does not hide the real base's: each kind has its own newest."""
+    store = WiggleStore()
+    store.add(record(started="2026-12-07T15:00:00+0100"))
+    store.add(replace(record(), simulated=True))
+    assert store.latest(SERIAL).simulated and store.latest(SERIAL, True).simulated
+    real = store.latest(SERIAL, False)
+    assert not real.simulated and real.started == "2026-12-07T15:00:00+0100"
+    assert holding(real, AT, ARMS, False).holds
+
+
+@pytest.mark.parametrize("arms", [None, [1.0], {"left_ur_arm": 1.0}])
+def test_a_damaged_arm_joints_entry_is_skipped_on_load(arms, tmp_path):
+    """An experiment.json edited by hand so its arm joints are not each arm's joints: skipped, with a log line."""
+    folder = save_run(tmp_path, run(), recording=False)
+    path = folder / "experiment.json"
+    path.write_text(json.dumps({**json.loads(path.read_text()), "arm_joints": arms}))
+    logs = []
+    assert WiggleStore().load(tmp_path, logs.append) == 0
+    assert len(logs) == 1 and "TypeError" in logs[0] and "arm_joints" in logs[0]
 
 
 def test_measured_arms_from_a_robots_joints():

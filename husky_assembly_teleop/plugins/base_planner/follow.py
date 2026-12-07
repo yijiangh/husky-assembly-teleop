@@ -11,8 +11,8 @@ import math
 import numpy as np
 from crl_husky.follow_sim import followed
 
-#: How far the true turning centre may be from the follower model's, either way, metres, as crl_husky's xICR. The
-#: planners' default; the deviated models put the true xICR at both ends.
+#: How far the true turning centre may be from the one checked around (the follower model's, or a wiggle's), either
+#: way, metres, as crl_husky's xICR. The planners' default; the deviated models put the true xICR at both ends.
 XICR_SPREAD = 0.05
 #: The model groups, in report order.
 EXACT, DEVIATED = "exact model", "deviated models"

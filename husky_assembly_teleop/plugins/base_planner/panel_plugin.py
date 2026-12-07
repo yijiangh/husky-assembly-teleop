@@ -445,16 +445,20 @@ class BasePlannerPanel(PlannerPanel):
     def _stow_chip(self, ctx: PluginContext, out: str) -> str:
         """The arms out of stow: calm when the plan (else the next one) is checked with a wiggle that holds."""
         plan = self._api.plan
-        planned = plan is not None and plan.path is not None and plan.request.serial == self.serial
+        # * A sent or stale plan says nothing of the arms now: the wiggle that holds now does.
+        planned = (plan is not None and plan.path is not None and plan.request.serial == self.serial
+                   and plan.state == "ready")
         wiggle = self._planner.wiggle_used(plan) if planned else self._planner.wiggle_holding(ctx, self.serial)
         if wiggle is not None and wiggle.holds:
             # * The plan's mode, else the next plan's: whether the follower takes a model now.
             mode = (wiggle_mode(plan.path) if planned else
                     WIGGLE_MODEL if getattr(ctx.world.robots[self.serial].base, "takes_model", False) else OWN_MODEL)
             found, age = wiggle.wiggle.estimate, (time.time() - wiggle.wiggle.time) / 3600
+            how = ("the follower drives with the wiggle's model" if mode == WIGGLE_MODEL else
+                   "the follower keeps its own model: a path that turns much may be refused as not finished")
             return chip(f"wiggled {found.turning_centre * 100:+.1f} cm", OK,
-                        f"{out}; wiggled {age:.1f} h ago, arms within {math.degrees(JOINT_TOLERANCE):g}°: checked with "
-                        f"its xICR {found.x_icr * 100:+.1f} cm; {mode}")
+                        hover(f"{how}; {out}, wiggled {age:.1f} h ago, arms within "
+                              f"{math.degrees(JOINT_TOLERANCE):g}°"))
         if wiggle is None:
             return chip("arm not stowed", BUSY, f"{out}: the base would drive with it out, so Commit asks twice.\n"
                                                 "Stow it in Plan › Arm (Load Stow).")

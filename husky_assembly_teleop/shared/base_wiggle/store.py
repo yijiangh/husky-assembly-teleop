@@ -14,7 +14,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Callable, Collection, Iterable
 
-from ...drive import SIM
+from ...drive import marked_sim
 from ..assembly_planning.joints import arm_joint_names
 from ..recordings.runs import DESCRIPTION
 from .wiggle import WiggleEstimate, WiggleSettings
@@ -58,14 +58,17 @@ class WiggleRecord:
         Raises:
             KeyError, TypeError, ValueError: If the description is not a wiggle's.
         """
+        arms = description["arm_joints"]
+        if not isinstance(arms, dict) or not all(isinstance(joints, (dict, type(None))) for joints in arms.values()):
+            raise TypeError(f"arm_joints is not a dict of each arm's joints: {arms!r}")
         found = description["estimate"]
         estimate = None if found is None else WiggleEstimate(
             **{name: math.nan if value is None else value for name, value in found.items()})
         started = description["started"]
         return cls(serial=description["robot"], started=started,
                    time=datetime.strptime(started, "%Y-%m-%dT%H:%M:%S%z").timestamp(),
-                   simulated=description.get("environment") == SIM, settings=WiggleSettings(**description["settings"]),
-                   arms=description["arm_joints"], outcome=description["outcome"], estimate=estimate, folder=folder)
+                   simulated=marked_sim(description), settings=WiggleSettings(**description["settings"]),
+                   arms=arms, outcome=description["outcome"], estimate=estimate, folder=folder)
 
     @property
     def measured(self) -> bool:
@@ -98,8 +101,9 @@ def holding(wiggle: WiggleRecord | None, now: float, arms: dict[str, dict[str, f
             simulated: bool) -> Holding:
     """Whether `wiggle`, a robot's newest, holds for it now.
 
-    It holds when it measured a turning centre, on a base as simulated as this one, at most MAX_AGE ago, and every arm
-    is measured now and was then, no joint more than JOINT_TOLERANCE from where it was.
+    It holds when it measured a turning centre without doubt, on a base as simulated as this one, at most MAX_AGE ago,
+    and every arm is measured now and was then, no joint more than JOINT_TOLERANCE from where it was. It does not look
+    at what the robot holds.
 
     Args:
         wiggle: The robot's newest stored wiggle, or None.
@@ -111,6 +115,8 @@ def holding(wiggle: WiggleRecord | None, now: float, arms: dict[str, dict[str, f
         return Holding(None, "no wiggle stored")
     if not wiggle.measured:
         return Holding(wiggle, "the last wiggle measured no turning centre")
+    if wiggle.estimate.problem:
+        return Holding(wiggle, f"the last wiggle is in doubt: {wiggle.estimate.problem}")
     if wiggle.simulated != simulated:
         return Holding(wiggle, f"the last wiggle was on a {'simulated' if wiggle.simulated else 'real'} base")
     age = now - wiggle.time
@@ -189,9 +195,9 @@ class WiggleStore:
         """The robot's wiggles, oldest first."""
         return list(self._wiggles.get(serial, ()))
 
-    def latest(self, serial: str) -> WiggleRecord | None:
-        """The robot's newest wiggle; None without one."""
-        wiggles = self._wiggles.get(serial)
+    def latest(self, serial: str, simulated: bool | None = None) -> WiggleRecord | None:
+        """The robot's newest wiggle, of a simulated base or a real one if `simulated` is given; None without one."""
+        wiggles = [wiggle for wiggle in self._wiggles.get(serial, ()) if simulated in (None, wiggle.simulated)]
         return wiggles[-1] if wiggles else None
 
 
