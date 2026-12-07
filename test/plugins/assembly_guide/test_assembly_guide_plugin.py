@@ -39,7 +39,7 @@ from husky_assembly_teleop.plugins.arm_planner.planner import ArmPath
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
-from husky_assembly_teleop.shared.process_contract import Selection, offset_drive, offset_target
+from husky_assembly_teleop.shared.process_contract import Carry, Selection, offset_drive, offset_target
 from husky_assembly_teleop.shared.runs.runs import DONE
 from husky_assembly_teleop.world.checks import BAD, Check
 from scaffolding_assembly_core.geometry import Pose
@@ -66,13 +66,17 @@ class Process:
         """Select `movement`."""
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
-        self.base_offsets, self.saves = {}, []
+        self.base_offsets, self.saves, self.saved_carries = {}, [], []
         self.at_target = False
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 
     def request_show(self, at_target: bool) -> None:
         """Draw at the target or the start."""
         self.at_target = at_target
+
+    def request_saved_carry(self, action_id, carries) -> None:
+        """Keep what the panel is asked to draw."""
+        self.saved_carries.append((action_id, tuple(carries)))
 
     def drive_target(self, action_id, rhino):
         """The contract's rule, on the base offsets (`ProcessContract.base_offsets`)."""
@@ -2126,6 +2130,31 @@ def test_loading_pose_shows_only_for_an_action_that_carries_its_bar(monkeypatch)
         assert "Loading pose" in guide_module.description(lab.guide.kinds[DRIVE], lab.guide.part)
 
     asyncio.run(shown())
+
+
+def test_the_process_panel_draws_the_shown_action_with_its_saved_carry(monkeypatch):
+    """Its first row from the travel to load's end, its last from the transfer's; given again only once read again."""
+    lab, _saved = carried(monkeypatch)
+    rows = {"B20_J": ((0.1,), (0.15,), (0.2,))}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), ("joint",), rows[action], None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+
+    async def walk():
+        await lab.ticks()
+        assert lab.process.saved_carries == [("B20_J", (
+            Carry("B20_J", "B20_J_load", "robots/cindy", {"joint": 0.1}, "saved carry"),
+            Carry("B20_J", "B20_J_transfer", "robots/cindy", {"joint": 0.2}, "saved carry")))], "once"
+        del rows["B20_J"]
+        lab.guide._saved_carry(lab.ctx, "B20_J", again=True)
+        await lab.ticks()
+        assert lab.process.saved_carries[1:] == [("B20_J", ())], "none any more: drawn as authored"
+
+    asyncio.run(walk())
 
 
 def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_the_carry_found(monkeypatch):

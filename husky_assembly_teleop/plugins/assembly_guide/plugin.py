@@ -36,6 +36,8 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
 - An action that carries its bar from a loading station shows Loading pose: the class of the bar's saved carry, and
   Plan carry again, which plans it again for a class the operator picks with the run's CDFM planner (`CarryReplan`)
   while the guide goes on.
+- The process panel draws the shown action's travel to load and transfer with its bar's saved carry, as they run: the
+  loading posture from the travel to load's end, the posture before insert from the transfer's (`request_saved_carry`).
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
   and what the robot holds at the part's start rides on the preview robot: a carried bar, with how well the two tools
   keep its grasp along the path.
@@ -67,6 +69,7 @@ from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
 from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ...shared.arm_planner_contract import ArmPlanRequest
+from ...shared.process_contract import Carry
 from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
@@ -238,6 +241,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._replan_end: Check | None = None
         self._replan_press = SecondPress()
         self._followed: tuple[str, str] | None = None
+        #: The action and the saved carry (by identity) last given to the process panel to draw.
+        self._drawn_carry: tuple[str, SavedCarry | str | None] | None = None
         self._asked: tuple[str, str, float] | None = None
         #: The part the process was last asked to draw at its start or target.
         self._show_asked_for: GuidePart | None = None
@@ -661,19 +666,20 @@ class AssemblyGuidePlugin(HuskyPlugin):
         return {name: goal[name] for name in names} if names and all(name in goal for name in names) else None
 
     def _loading_goal(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> dict[str, float] | str:
-        """The loading posture of a part's bar, or why there is none.
+        """The loading posture of a part's bar, its saved carry's first row (`_near_carry`); or why there is none."""
+        carry = self._near_carry(ctx, part, again)
+        return carry.start if isinstance(carry, SavedCarry) else carry
 
-        Its saved carry's first row, each joint by whole turns the short way from the part's arms now
-        (`SavedCarry.near`).
-        """
+    def _near_carry(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> SavedCarry | str:
+        """A part's saved carry, turned to start nearest its arms now (`SavedCarry.near`); or why there is none."""
         carry = self._saved_carry(ctx, part.action, again)
         if not isinstance(carry, SavedCarry):
             return carry
         serial = self.serial_for(part)
         robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
         if robot is None or not set(carry.joint_names) <= set(robot.joints):
-            return carry.start
-        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names)).start
+            return carry
+        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names))
 
     def _saved_carry(self, ctx: PluginContext, action: str, again: bool = False) -> SavedCarry | str:
         """The saved carry of an action's bar, or why there is none.
@@ -2040,6 +2046,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self.kinds[part.kind].show(ctx, part)
             set_changed(self._description, content=description(self.kinds[part.kind], part))
         self._draw_carry(ctx, now)
+        self._draw_saved_carry(ctx)
         self._notes.content = self._notes_html(ctx, now)
         self._list.content = self._list_html(ctx)
         self._draw_ghost(ctx)
@@ -2116,6 +2123,27 @@ class AssemblyGuidePlugin(HuskyPlugin):
             chips += check_chip(self._replan_end)
             last = self._replan_end.detail
         set_changed(self._carry_line, content=chip_row("carry", chips) + note(escape(last)))
+
+    def _draw_saved_carry(self, ctx: PluginContext) -> None:
+        """Have the process panel draw the shown action with its bar's saved carry, given again once it was read again.
+
+        The loading posture from the travel to load's end, the posture before insert from the held transfer's; for an
+        action without both, nothing.
+        """
+        part = self.part
+        moves = {each.routine: each for each in self.parts if part is not None and each.action == part.action}
+        load, transfer = moves.get(Routine.FREE_TO_LOAD), moves.get(Routine.TRANSFER_HELD)
+        if load is None or transfer is None:
+            return
+        saved = self._saved_carry(ctx, part.action)
+        if self._drawn_carry is not None and self._drawn_carry[0] == part.action and self._drawn_carry[1] is saved:
+            return
+        self._drawn_carry = (part.action, saved)
+        carry = self._near_carry(ctx, load)
+        robot = self._run(ctx).view.process.process.actions[part.action].robot
+        self._process(ctx).request_saved_carry(part.action, () if isinstance(carry, str) else (
+            Carry(part.action, load.movement, robot, carry.start, "saved carry"),
+            Carry(part.action, transfer.movement, robot, carry.end, "saved carry")))
 
     def _guide_chips(self, ctx: PluginContext) -> str:
         """The guide's own line: a press that did nothing, the mode, what runs and where, the last outcome."""

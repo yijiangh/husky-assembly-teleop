@@ -187,3 +187,38 @@ def test_with_the_workaround_the_carry_follows_the_order_shown(purged):
         ("B22_J_transfer", True), ("B22_J_place_bar", False), ("B22_J_grasp", False), ("B22_J_insert", False))] == \
         [1.234] * 4
     assert "joints from plan" in plugin._details.content
+
+
+def test_a_saved_carry_draws_the_load_and_the_transfer_under_the_live_carry(purged):
+    """Without the workaround, the loading posture shows from the load's end, the end posture from the transfer's.
+
+    The insert's own target stays; a live carry shows over it; with the workaround, neither shows.
+    """
+    plugin, ctx = _set_up(purged.process)
+    plugin.set_transfer_as_free(ctx, False)
+    cindy, pan = plugin._shown.actions["B22_J"].robot, "left_ur_arm_shoulder_pan_joint"
+    plugin.request_saved_carry("B22_J", (Carry("B22_J", "B22_J_load", cindy, {pan: 1.0}, "saved carry"),
+                                         Carry("B22_J", "B22_J_transfer", cindy, {pan: 2.0}, "saved carry")))
+    plugin._drawing = SimpleNamespace(shown=[], visible=True,
+                                      show=lambda state, joints, *_args: plugin._drawing.shown.append(joints))
+    index = {movement.id: number for number, (_action, movement) in enumerate(plugin._movements)}
+
+    def drawn(movement_id: str, at_target: bool = False) -> float | None:
+        """Cindy's left pan as drawn at a movement's start or target."""
+        plugin.select(index[movement_id])
+        plugin.at_target, plugin._stale = at_target, True
+        plugin.draw(ctx)
+        return plugin._drawing.shown[-1].get(cindy, {}).get(pan)
+
+    assert drawn("B22_J_load") not in (1.0, 2.0)
+    assert [drawn(movement_id, at_target) for movement_id in ("B22_J_load", "B22_J_place_bar", "B22_J_grasp")
+            for at_target in (False, True)][1:] == [1.0] * 5
+    assert drawn("B22_J_transfer") == 1.0 and drawn("B22_J_transfer", True) == 2.0 and drawn("B22_J_insert") == 2.0
+    assert "joints from saved carry" in plugin._details.content
+    assert drawn("B22_J_insert", True) not in (1.0, 2.0), "its own target joints"
+    plugin.request_carry(Carry("B22_J", "B22_J_transfer", cindy, {pan: 3.0}, "plan"))
+    assert drawn("B22_J_transfer") == 1.0 and drawn("B22_J_transfer", True) == 3.0
+    assert "joints from plan" in plugin._details.content
+    plugin.request_carry(None)
+    plugin.set_transfer_as_free(ctx, True)
+    assert drawn("B22_J_place_bar") != 1.0 and drawn("B22_J_transfer", True) != 2.0

@@ -4,7 +4,8 @@ What the process plugin offers others: its selected movement (`Selection`), read
 It also says whether the process's obstacles from Rhino count in collision checks (`obstacles_collide`), and whether
 the transfer workaround is on (`transfer_as_free`), and where the build stands (`placement`: one rigid move of the
 build, obstacles included; the floor stays, robot bases stay on it). Others may show each action's mark in its row
-(`request_marks`), and an action's later movements with joints found live (`request_carry`, a `Carry`).
+(`request_marks`), an action's later movements with joints found live (`request_carry`, a `Carry`), and an action's
+load and transfer with its bar's saved carry (`request_saved_carry`).
 An action's base offset (Save base; the run keeps it, `RunSettings.base_offsets`) moves a drive to its start from
 Rhino's base (`drive_target`).
 
@@ -17,7 +18,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Protocol
+from typing import Mapping, Protocol, Sequence
 
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import IdMap
@@ -211,6 +212,14 @@ class ProcessContract(Protocol):
 
         Replaces the carry given before; a new process starts without one. A carry for the selected movement turns
         the panel to its target, so the goal found shows at once. ! Main thread only.
+        """
+
+    def request_saved_carry(self, action_id: str, carries: Sequence[Carry]) -> None:
+        """Draw an action's movements with its bar's saved carry: each `Carry` as `request_carry`'s, in order.
+
+        Replaces what was given for the action before; () draws it as authored again. Drawn under the carry of
+        `request_carry`, and not while the transfer workaround is on; a new process starts without any.
+        ! Main thread only.
         """
 
     def request_show(self, at_target: bool) -> None:
