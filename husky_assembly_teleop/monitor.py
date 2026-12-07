@@ -37,7 +37,7 @@ from .world.clearance import (TRIPS_KEPT, WATCH_EVERY, Clearance, ClearanceCheck
 from .world.stand_ins import unknown_robots
 from .world.kinematics import Kinematics
 from .plugin_api.plugin import HuskyPlugin, UnknownPluginError, load_plugins
-from .robot_interface.robot import HuskyRobotInterface
+from .robot_interface.robot import HOLD_ANSWER_DEADLINE, HuskyRobotInterface
 from .robot_interface.connections import RosConnections
 from .robot_interface.mocap import subscribe_mocap
 from .robot_interface.mocap_relay import MocapRelayInterface
@@ -650,8 +650,16 @@ class HuskyMonitor(Node):
                                       f"cleaning up after {self._config.shutdown_grace} s; "
                                       f"tearing down without them")
                 self._close(loaded)
+            # * A hold just asked of an arm relay gets its answer, or its deadline, while ROS still runs.
+            robots = self._world.robots.values()
+            give_up = time.monotonic() + 2 * HOLD_ANSWER_DEADLINE
+            while any(robot.hold_pending for robot in robots) and time.monotonic() < give_up:
+                await asyncio.sleep(self._config.tick_period)
         finally:
             keep_alive.cancel()
+            # ! After this nothing answers: a hold still pending goes to each arm now.
+            for robot in self._world.robots.values():
+                robot.settle_hold("the monitor shuts down")
             self._release()
 
     async def _keep_alive(self) -> None:

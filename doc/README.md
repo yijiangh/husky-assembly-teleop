@@ -20,6 +20,7 @@ needed to run the new monitor.
 | [fake_lab_test_manual.md](lab/fake_lab_test_manual.md) | The same test against three simulated robots, a fake Motive and the relay on one PC, isolated on Zenoh; known issues; `scripts/fake_lab/tmux.sh`. |
 | [real_lab_short_manual.md](lab/real_lab_short_manual.md) | The real-lab test, short: what runs where, the plain commands to start it (`scripts/lab_tmux.sh real` types them into tmux panes), the steps of the first three bars. |
 | [fake_lab_short_manual.md](lab/fake_lab_short_manual.md) | The fake-lab test, short: the plain commands on a laptop in its own domain, a scratch Drive, what differs from the lab. |
+| [arm_sync_test_manual.md](lab/arm_sync_test_manual.md) | Cindy's two arms through the arm relay, on the real robot before `yh/dual_arm_sync` lands: starts, holds, speed sliders, stops and restarts with empty tools, then one bar. Builds on the short manual. |
 | [lab_tools_test_manual.md](lab/lab_tools_test_manual.md) | The operator's tools (the tool0 jog, the live plots, the relay's base offset, Check tool0, Rhino bar lines, the Exec plots, the compliant parts and more), tested in simulation and on a robot. |
 | [simulation_manual.md](lab/simulation_manual.md) | Simulated robots and mocap: one robot, several, realistic mocap, base experiments, every argument, what is not simulated. |
 | [bar_check_manual.md](lab/bar_check_manual.md) | Measuring the joints on built bars by hand with `scripts/bar_check.py`: what to measure, the bar list, which joint to nudge, the log in the process folder. |

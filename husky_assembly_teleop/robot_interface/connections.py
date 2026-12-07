@@ -13,6 +13,7 @@ import traceback
 from typing import Callable
 
 from rclpy.action import ActionClient
+from rclpy.clock import Clock, ClockType
 from rclpy.node import Node
 from rclpy.qos import QoSProfile
 from rclpy.serialization import deserialize_message
@@ -94,9 +95,17 @@ class RosConnections:
         self._destroyers.append(lambda: self._node.destroy_client(entity))
         return entity
 
-    def timer(self, period: float, callback):
-        """Create a timer, as `Node.create_timer`, with a guarded callback."""
-        entity = self._node.create_timer(period, self._guarded(f"timer {callback.__qualname__}", callback))
+    def timer(self, period: float, callback, steady: bool = False):
+        """Create a timer, as `Node.create_timer`, with a guarded callback.
+
+        Args:
+            period: Seconds between calls.
+            callback: Called each period.
+            steady: Run on the steady clock, not the node's: a step of the ROS clock, or a stalled /clock under
+                `use_sim_time`, then neither delays nor hastens it.
+        """
+        entity = self._node.create_timer(period, self._guarded(f"timer {callback.__qualname__}", callback),
+                                         clock=Clock(clock_type=ClockType.STEADY_TIME) if steady else None)
         self._destroyers.append(lambda: self._node.destroy_timer(entity))
         return entity
 

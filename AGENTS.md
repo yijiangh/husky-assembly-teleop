@@ -119,7 +119,7 @@ python3 -m pytest -m "" --old-scripts         # also the old calibration scripts
   test under `test/experiments/` is slow. Tests under `test/plugins/<name>/` are marked `<name>` by `conftest.py`.
 - Slow inputs that never change (random planned paths) are made once and kept in a file next to the tests
   (`test/retime_random_paths.json`).
-- Helpers for several folders sit in `test/` itself and import by name: `repo_paths.py`, `*_fixtures.py`, `robot_fakes.py` (a node with a settable clock, service clients and publishers that keep what they get, an arm with its real checks, all without ROS), `plugin_fakes.py` (a plugin context ticking ROS time, real robot interfaces without ROS, drivers that follow what is sent) and `robot_lab.py` (Alice, Belle and Cindy as such robots, live in the snapshot).
+- Helpers for several folders sit in `test/` itself and import by name: `repo_paths.py`, `*_fixtures.py`, `robot_fakes.py` (a node with a settable clock, service and action clients and publishers that keep what they get, an arm with its real checks, all without ROS), `plugin_fakes.py` (a plugin context ticking ROS time, real robot interfaces without ROS, drivers that follow what is sent) and `robot_lab.py` (Alice, Belle and Cindy as such robots, live in the snapshot).
 
 ## Branches
 

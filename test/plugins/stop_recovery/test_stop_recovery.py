@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from crl_husky_msgs.action import FollowMultiArmTrajectory
+from plugin_fakes import RelayDriver
 from robot_lab import RobotLab
 
 from husky_assembly_teleop.plugins.stop_recovery import plugin as stop_recovery
@@ -207,6 +209,45 @@ def test_a_two_arm_robot_moves_both_arms_back_together(tmp_path):
         for name, arm in lab.cindy.arms.items():
             assert np.allclose(arm.joint_vector(), before[name], atol=1e-6)
         assert message(plugin, CINDY).startswith("Back at")
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.safety
+def test_a_move_back_the_arm_relay_refuses_ends_at_once_with_its_line(tmp_path):
+    """The relay refuses the goal: Go back says so within ticks, not after its timeout; nothing moved or held."""
+    lab, plugin = started(tmp_path)
+    relay = RelayDriver(lab.cindy)
+    relay.refuse = FollowMultiArmTrajectory.Result.SPEED_SCALING_DIFFERS
+    lab.drivers.insert(0, relay)
+
+    async def scenario():
+        await stop_and_sag(lab, plugin, CINDY)
+        await press_twice(lab, plugin, CINDY)
+        await ticks(lab, plugin, 0.2)
+        assert message(plugin, CINDY) == f"Go back refused: the arm relay refused the move: {RelayDriver.REFUSED}"
+        assert not plugin._moving_back(CINDY) and sent(lab, CINDY) == 0 and not relay.holds.calls
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.safety
+def test_a_move_back_the_arm_relay_cuts_short_is_held_with_its_line(tmp_path):
+    """The relay stops the motion (an arm gave up): Go back ends at once with its line, each arm held again."""
+    lab, plugin = started(tmp_path)
+    relay = RelayDriver(lab.cindy)
+    lab.drivers.insert(0, relay)
+
+    async def scenario():
+        await stop_and_sag(lab, plugin, CINDY)
+        await press_twice(lab, plugin, CINDY)
+        await ticks(lab, plugin, 0.5)
+        relay.end(FollowMultiArmTrajectory.Result.ARM_ABORTED, "the left arm gave up")
+        await ticks(lab, plugin, 0.2)
+        assert message(plugin, CINDY) == "Held: the arm relay stopped the move: the left arm gave up"
+        assert not plugin._moving_back(CINDY)
+        # * Each arm: its half of the goal, the relay's brake, then the monitor's own hold.
+        assert [len(arm._trajectory.messages) for arm in lab.cindy.arms.values()] == [3, 3]
 
     asyncio.run(scenario())
 

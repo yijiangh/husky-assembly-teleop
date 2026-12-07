@@ -588,7 +588,8 @@ class ArmInterface:
         state: Measured state, written only by callbacks.
         controllers: Tracks and switches this arm's controllers.
         end_effector: The tool on its flange, or None for a bare arm.
-        trajectories_sent: Fired with each `SentTrajectory`, holds and multi-arm messages (one per arm) included.
+        trajectories_sent: Fired with each `SentTrajectory`, holds and multi-arm messages (one per arm) included;
+            not for the braking the robot's arm relay sends (`HuskyRobotInterface.holds_asked`).
         targets_sent: Fired with each `SentTarget`, holds included; none in test mode, where nothing is sent.
         wrenches_sent: Fired with each `SentWrench`, the zero wrench of a hold included.
         stiffness_unrestored: The stiffness to set back after a part changed it, until the controller confirms it.
@@ -906,6 +907,16 @@ class ArmInterface:
         if sent:
             log.info(f"arm {self.config.name}: hold sent")
         return sent
+
+    def relay_holds(self) -> bool:
+        """Do the rest of `hold` when the robot's relay brakes this arm (`HuskyRobotInterface.hold`): zero the wrench.
+
+        Returns:
+            bool: Whether the arm's own braking trajectory could go out now: its joint state is fresh and finite.
+        """
+        if not self.config.cartesian_test_mode:
+            self._publish_wrench(np.zeros(3), np.zeros(3))
+        return self._stop_point() is not None
 
     def send_jog_point(self, positions: Sequence[float], lead: float = TOOL_JOG_LEAD) -> bool:
         """Send one joint point to reach in `lead` seconds, replacing the controller's goal: a jog while held.

@@ -1,4 +1,8 @@
-"""Sending a motion to fake arms that follow it: arrived, refused, timed out, stopped short, cancelled, a dry run."""
+"""Sending a motion to fake arms that follow it: arrived, refused, timed out, stopped short, cancelled, a dry run.
+
+Cindy's motions go out on the old topic and each arm holds by itself, unless the lab has a relay (`Lab(relay=True)`):
+then they are goals, and the relay holds both arms of a goal it runs.
+"""
 
 from __future__ import annotations
 
@@ -6,12 +10,13 @@ import asyncio
 
 import numpy as np
 import pytest
-from plugin_fakes import ArmDriver, FakeContext, fake_arm, fake_node, fake_robot, lease_to_test
+from crl_husky_msgs.action import FollowMultiArmTrajectory
+from plugin_fakes import ArmDriver, FakeContext, RelayDriver, fake_arm, fake_node, fake_robot, lease_to_test
 
 from husky_assembly_teleop.robot_interface.robot_lease import take_lease
 from husky_assembly_teleop.shared.execution.send import (ARRIVED, ARRIVE_MARGIN, DRY_RUN, ENDED, HOLD_NOT_SENT,
-                                                         REFUSED, STOPPED, TIMEOUT, motion_command, planned_command,
-                                                         send_motion)
+                                                         REFUSED, RESULT_WAIT, STOPPED, TIMEOUT, motion_command,
+                                                         planned_command, send_motion)
 from husky_assembly_teleop.robot_interface.arm import JOINT_MOVE_MAX_SPEED
 from husky_assembly_teleop.shared.execution.retime import (SPLIT_ACCELERATION, executed_limits, retime,
                                                            sampled_limits)
@@ -19,14 +24,15 @@ from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_name
 
 pytestmark = pytest.mark.safety
 
+Result = FollowMultiArmTrajectory.Result
 START = np.array([0.0, -1.5, 1.5, 0.0, 0.5, 0.0])
 CINDY_ARMS = ("left_ur_arm", "right_ur_arm")
 
 
 class Lab:
-    """Cindy (two arms) and Alice (one), at START, each arm driven by an `ArmDriver`."""
+    """Cindy (two arms) and Alice (one), at START, each arm driven by an `ArmDriver`; `relay` is Cindy's, if any."""
 
-    def __init__(self, **driver):
+    def __init__(self, relay: bool = False, **driver):
         """Build the robots; `driver` options go to every arm's driver (follow, silent_from, speed)."""
         self.ctx = FakeContext(step=self.tick)
         node = fake_node(self.ctx.now, self.ctx.logs)
@@ -35,11 +41,24 @@ class Lab:
         self.alice = lease_to_test(fake_robot(node, "a200-0804", [fake_arm(node, "ur_arm", START)]))
         self.drivers = [ArmDriver(arm, robot, **driver) for robot in (self.cindy, self.alice)
                         for arm in robot.arms.values()]
+        self.relay = RelayDriver(self.cindy) if relay else None
+        # * The holds the monitor itself sent each of Cindy's arms: the relay's braking is not among them.
+        self.own_holds = {name: [] for name in CINDY_ARMS}
+        for name, arm in self.cindy.arms.items():
+            arm.trajectories_sent.attach(lambda record, name=name: record.hold and self.own_holds[name].append(record))
 
     def tick(self, t: float) -> None:
-        """Every arm moves and reports."""
+        """The relay answers, then every arm moves and reports."""
+        if self.relay is not None:
+            self.relay.tick(t)
         for driver in self.drivers:
             driver.tick(t)
+
+    def ticks(self, count: int) -> None:
+        """Let `count` more ticks pass after a send returned."""
+        for _ in range(count):
+            self.ctx.t += 0.1
+            self.tick(self.ctx.t)
 
     def run(self, robot, command, **options):
         """Send and wait, inside an event loop."""
@@ -318,3 +337,201 @@ def test_the_record_is_json():
     record = json.loads(json.dumps({"command": command.as_record(), "outcome": outcome.as_record()}))
     assert record["command"]["arms"] == list(CINDY_ARMS) and record["outcome"]["status"] == ARRIVED
     assert command.travel == pytest.approx(0.3)
+
+
+# --- --- --- --- --- THROUGH THE RELAY --- --- --- --- ---
+
+def test_with_a_relay_both_arms_arrive_through_one_goal():
+    """The motion is one goal, nothing on the old topic; the relay's SUCCESSFUL and the joints at the end: ARRIVED."""
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    command = motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0)
+    outcome = lab.run(lab.cindy, command)
+    assert outcome.status == ARRIVED and max(outcome.end_error.values()) < np.radians(0.5)
+    sent, = lab.relay.client.goals
+    assert np.allclose([point.velocities for point in sent.goal.trajectory1.points], command.arms[0].velocities)
+    assert np.allclose(sent.goal.trajectory2.points[-1].positions, command.arms[1].positions[-1])
+    assert not lab.cindy._multi_arm.messages and lab.relay.held == 0
+
+
+def test_arriving_waits_for_the_relays_result_so_the_next_motion_is_taken():
+    """The relay ends its goal a tick after the arms arrive: ARRIVED only then, and a motion sent at once runs."""
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    start = lab.ctx.t
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0))
+    assert outcome.status == ARRIVED and lab.cindy.multi_arm_goal.status == Result.SUCCESSFUL
+    for arm in lab.cindy.arms.values():  # * the arm's own "still moving" guard is not what this test is about
+        arm.state.is_executing, arm.state.last_motion_time = False, None
+    # * The relay takes the goal a tick after the send, so its result comes two to three ticks after the time is up.
+    assert 3.0 + RelayDriver.END_LAG <= lab.ctx.t - start < 3.0 + RESULT_WAIT
+    back = motion_command("a200-0806", CINDY_ARMS, names, rows[::-1], 3.0)
+    assert lab.run(lab.cindy, back).status == ARRIVED and len(lab.relay.client.goals) == 2
+
+
+def test_arriving_waits_only_so_long_for_a_result_that_never_comes():
+    """A result lost on the way: ARRIVED by the joints once RESULT_WAIT has passed, as on the old topic."""
+    lab = Lab(relay=True)
+    lab.relay.END_LAG = 60.0
+    names, rows = cindy_path()
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0))
+    assert outcome.status == ARRIVED and lab.cindy.multi_arm_goal.status is None
+    assert 3.0 + RESULT_WAIT <= outcome.seconds < 3.0 + 2 * RESULT_WAIT
+
+
+def test_a_result_that_is_not_successful_with_the_arms_at_the_end_is_the_cut_short_case():
+    """The relay ends the goal ARM_ABORTED while its result is waited for: STOPPED and held, not ARRIVED."""
+    lab = Lab(relay=True)
+    lab.relay.END_LAG = 60.0
+    names, rows = cindy_path()
+    start = lab.ctx.t
+
+    def cut() -> str:
+        """Not a watch: the relay ends the goal just after the motion's time is up."""
+        if lab.ctx.t >= start + 3.15 and lab.relay.held == 0:
+            lab.relay.end(Result.ARM_ABORTED, "the right arm gave up")
+        return ""
+
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0), watch=cut)
+    assert outcome.status == STOPPED and "the arm relay stopped the motion: the right arm gave up" in outcome.reason
+    assert max(outcome.end_error.values()) < np.radians(0.5)
+
+
+def test_on_sent_waits_for_the_relays_first_feedback():
+    """With a relay the motion counts as sent once the relay feeds it, a tick after sending, not at the send."""
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    start, said = lab.ctx.t, []
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0),
+                      on_sent=lambda: said.append(lab.ctx.t - start))
+    assert outcome.status == ARRIVED and said == [pytest.approx(0.1)]
+
+
+def test_on_sent_is_at_the_send_on_the_old_topic_and_for_one_arm():
+    """No goal to wait for: sent is said before the first tick."""
+    lab = Lab()
+    names, rows = cindy_path()
+    start, said = lab.ctx.t, []
+    lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 1.0),
+            on_sent=lambda: said.append(lab.ctx.t - start))
+    lab.run(lab.alice, motion_command("a200-0804", ("ur_arm",), arm_joint_names("ur_arm"),
+                                      np.array([START, START + 0.1]), 1.0), on_sent=lambda: said.append("alice"))
+    assert said == [0.0, "alice"]
+
+
+def test_on_sent_is_called_for_a_goal_never_fed_once_it_ends_otherwise_than_refused():
+    """Feedback lost: an arrival by the joints still says sent, once, before the outcome."""
+    lab = Lab(relay=True)
+    lab.relay.feeds = False
+    names, rows = cindy_path()
+    said = []
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0),
+                      on_sent=lambda: said.append(1))
+    assert outcome.status == ARRIVED and said == [1]
+
+
+@pytest.mark.parametrize("status", [None, Result.SPEED_SCALING_DIFFERS, Result.ARM_REJECTED, Result.INVALID])
+def test_a_goal_the_relay_refuses_is_refused_with_its_line_within_a_tick(status):
+    """Not taken (None), or ended at once with a refusing status: REFUSED a tick after sending, nothing held or sent."""
+    lab = Lab(relay=True)
+    lab.relay.accept, lab.relay.refuse = status is not None, status
+    names, rows = cindy_path()
+    start, said = lab.ctx.t, []
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0),
+                      on_sent=lambda: said.append(1))
+    assert outcome.status == REFUSED and not outcome.ok and outcome.end is None and not outcome.holds
+    assert "arm relay refused the motion" in outcome.reason and not said
+    assert (RelayDriver.REFUSED if status is not None else "did not take the goal") in outcome.reason
+    assert lab.ctx.t - start == pytest.approx(0.1) and lab.relay.held == 0 and not lab.relay.holds.calls
+    assert outcome.seconds == pytest.approx(0.1) and not any(lab.own_holds.values())
+
+
+def test_a_goal_sent_while_the_relay_still_brakes_is_refused_as_busy():
+    """Right after a hold the relay is busy: the motion is REFUSED with its line, nothing moves."""
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    command = motion_command("a200-0806", CINDY_ARMS, names, rows, 4.0)
+    start = lab.ctx.t
+    assert lab.run(lab.cindy, command, until=lambda: lab.ctx.t >= start + 0.95).status == ENDED
+    lab.ticks(1)
+    for arm in lab.cindy.arms.values():
+        arm.state.is_executing, arm.state.last_motion_time = False, None
+    here = np.concatenate([arm.joint_vector() for arm in lab.cindy.arms.values()])
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, np.array([here, rows[-1]]), 2.0))
+    assert outcome.status == REFUSED and RelayDriver.BUSY in outcome.reason
+
+
+def test_with_neither_the_action_server_nor_a_reader_of_the_old_topic_the_motion_is_refused():
+    """No arm relay on the robot: REFUSED at once with that reason, not "stopped short" after the motion's time."""
+    lab = Lab(relay=True)
+    lab.relay.client.ready, lab.cindy._multi_arm.subscribers = False, 0
+    names, rows = cindy_path()
+    start, said = lab.ctx.t, []
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 3.0),
+                      on_sent=lambda: said.append(1))
+    assert outcome.status == REFUSED and "no arm relay on a200-0806" in outcome.reason
+    assert lab.ctx.t == start and not said and not lab.cindy._multi_arm.messages
+
+
+@pytest.mark.parametrize("status", [Result.ARM_ABORTED, Result.SPEED_SCALING_DIVERGED, Result.HELD])
+def test_a_goal_the_relay_cuts_short_stops_at_once_with_its_line_and_is_held_again(status):
+    """The relay ends the goal a second in: STOPPED in that tick with its line, not a timeout; each arm held again.
+
+    The goal is over, so the relay is not asked: each arm's own hold goes out at once.
+    """
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    start = lab.ctx.t
+
+    def cut() -> str:
+        """Not a watch: the relay ends the goal once a second has passed."""
+        if lab.ctx.t >= start + 0.95 and lab.relay.held == 0:
+            lab.relay.end(status, "the left arm gave up")
+        return ""
+
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 4.0), watch=cut)
+    assert outcome.status == STOPPED and not outcome.ok
+    assert "the arm relay stopped the motion: the left arm gave up; every arm held" == outcome.reason
+    assert outcome.seconds == pytest.approx(1.0) and outcome.holds == {"left_ur_arm": True, "right_ur_arm": True}
+    assert not lab.relay.holds.calls and [len(holds) for holds in lab.own_holds.values()] == [1, 1]
+    assert outcome.end_error["left_ur_arm"] > np.radians(1.0)
+
+
+def test_a_successful_goal_whose_arms_are_short_of_the_end_is_still_stopped():
+    """The relay's SUCCESSFUL does not count as arriving: arms short of the end are STOPPED and held, as before."""
+    lab = Lab(relay=True, follow=0.5)
+    names, rows = cindy_path()
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 2.0))
+    assert lab.cindy.multi_arm_goal.status == Result.SUCCESSFUL
+    assert outcome.status == STOPPED and "short of the end" in outcome.reason
+    assert not lab.relay.holds.calls and [len(holds) for holds in lab.own_holds.values()] == [1, 1]
+
+
+def test_with_a_relay_an_ended_motion_is_held_by_one_request():
+    """`until` true a second in: one hold asked of the relay, which brakes both arms; the monitor sends no hold."""
+    lab = Lab(relay=True)
+    names, rows = cindy_path()
+    start = lab.ctx.t
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 4.0),
+                      until=lambda: lab.ctx.t >= start + 0.95)
+    assert outcome.status == ENDED and outcome.holds == {"left_ur_arm": True, "right_ur_arm": True}
+    lab.ticks(4)
+    assert len(lab.relay.holds.calls) == 1 and lab.relay.held == 1 and not any(lab.own_holds.values())
+    assert lab.cindy.multi_arm_goal.status == Result.HELD
+    stopped = [arm.joint_vector() for arm in lab.cindy.arms.values()]
+    lab.ticks(5)
+    assert np.allclose(stopped, [arm.joint_vector() for arm in lab.cindy.arms.values()], atol=1e-6)
+
+
+@pytest.mark.parametrize("answer, ticks", [(False, 1), (None, 3)])
+def test_a_hold_the_relay_refuses_or_never_answers_reaches_each_arm(answer, ticks):
+    """After a cancel-like end, a relay that refuses the hold (next tick) or stays silent (0.3 s): each arm's own."""
+    lab = Lab(relay=True)
+    lab.relay.hold_answer = answer
+    names, rows = cindy_path()
+    start = lab.ctx.t
+    outcome = lab.run(lab.cindy, motion_command("a200-0806", CINDY_ARMS, names, rows, 4.0),
+                      until=lambda: lab.ctx.t >= start + 0.95)
+    assert outcome.status == ENDED and not any(lab.own_holds.values())
+    lab.ticks(ticks)
+    assert [len(holds) for holds in lab.own_holds.values()] == [1, 1] and lab.relay.held == 0

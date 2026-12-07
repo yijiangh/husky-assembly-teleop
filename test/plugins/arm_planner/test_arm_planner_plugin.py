@@ -13,7 +13,9 @@ from unittest.mock import MagicMock
 import numpy as np
 import pytest
 from planning_fixtures import ALICE, BELLE, CINDY, purged_process, robot_config
-from plugin_fakes import WATCHES, ArmDriver, FakeContext, fake_arm, fake_node, fake_robot, watch_clearance
+from crl_husky_msgs.action import FollowMultiArmTrajectory
+from plugin_fakes import (WATCHES, ArmDriver, FakeContext, RelayDriver, fake_arm, fake_node, fake_robot,
+                          watch_clearance)
 from robot_fakes import lease_test_robots, wait_ticks_until
 from robot_lab import RobotLab
 
@@ -69,7 +71,7 @@ class FakeCtx:
                                 tracking_valid=True, tracked=True)
         self.world = SimpleNamespace(robots={SERIAL: SimpleNamespace(
             config=SimpleNamespace(serial=SERIAL), arms={ARM: arm}, base=SimpleNamespace(mocap_id=5, state=mocap),
-            lease=None)})
+            lease=None, hold=lambda: {ARM: arm.hold()})})
         robot = RobotObject(robot_id(SERIAL), SimpleNamespace(movable_joints=()), pose(0.0, 0.0, 0.0), {})
         self.scene = SimpleNamespace(snapshot=Scene(robots={robot.id: robot}))
         self.kinematics = SimpleNamespace(joints=lambda _serial: self.joints,
@@ -341,6 +343,40 @@ def test_execute_reports_an_arm_that_refuses_the_path():
     (sent, message), = answers
     assert not sent and "refused" in message and not arm._trajectory.messages
     assert (_chip(planner).label, _chip(planner).level) == ("refused", BAD)
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("refuse", [None, FollowMultiArmTrajectory.Result.ARM_REJECTED])
+def test_a_two_arm_commit_is_answered_sent_only_once_the_arm_relay_runs_it(refuse):
+    """The relay runs the goal: "sent" at its first feedback. It refuses: never "sent", its line, nothing moved."""
+    drivers, other = [], "right_ur_arm"
+    ctx = FakeContext(name="arm_planner", step=lambda t: [driver.tick(t) for driver in drivers], snapshot=Scene(
+        robots={robot_id(SERIAL): RobotObject(robot_id(SERIAL), robot_config(CINDY).model, Pose(), {})}))
+    node = fake_node(ctx.now, ctx.logs)
+    arms = [fake_arm(node, name, START) for name in (ARM, other)]
+    ctx.world.robots[SERIAL] = robot = fake_robot(node, SERIAL, arms)
+    relay = RelayDriver(robot)
+    relay.refuse = refuse
+    drivers += [relay, *(ArmDriver(arm, robot) for arm in arms)]
+    path = replace(ArmPath.along([*NAMES, *arm_joint_names(other)], np.array([[*START, *START], [*GOAL, *START]])),
+                   margins=ARM_PLAN_MARGINS)
+    plan = Plan(1, ArmPlanRequest(SERIAL, ARM, tuple(GOAL), also=((other, tuple(START)),)), "ready", path=path)
+    planner, answers = ArmPlannerPlugin(), []
+
+    async def commit():
+        with ctx.lease_robots([SERIAL], "commit plan 1"):
+            planner._clearance[plan.id] = False
+            await planner.execute(ctx, plan, lambda *answer: answers.append((*answer, len(relay.client.goals))))
+
+    asyncio.run(commit())
+    if refuse is None:
+        assert answers == [(True, f"sent to {SERIAL} {ARM}", 1)] and _chip(planner).label == "done"
+        assert np.allclose(arms[0].joint_vector(), GOAL, atol=1e-3)
+    else:
+        (sent, message, _goals), = answers
+        assert not sent and "arm relay refused the motion" in message and RelayDriver.REFUSED in message
+        assert (_chip(planner).label, _chip(planner).level) == ("refused", BAD)
+        assert not any(arm._trajectory.messages for arm in arms)
 
 
 @pytest.mark.safety

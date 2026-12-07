@@ -373,6 +373,38 @@ def test_shutdown_tears_down_in_reverse_order_once_and_waits_for_cleanup(monkeyp
     assert all(view.cleared for view in monitor._viz.views.values()) and monitor._viz.stopped
 
 
+class HoldingRobot:
+    """A robot with a hold asked of its arm relay, answered after `pumps` more pumps of ROS, or never (None)."""
+
+    def __init__(self, monitor_of, pumps: int | None):
+        """Pending from the start; `monitor_of()` is the monitor, whose pumps it counts."""
+        self._pumped, self.pumps, self.settled, self.pending_at_release = monitor_of, pumps, [], None
+
+    @property
+    def hold_pending(self) -> bool:
+        """Whether the answer is still out."""
+        return not self.settled and (self.pumps is None or self._pumped() < self.pumps)
+
+    def settle_hold(self, why: str) -> None:
+        """Keep the call, and whether the hold was still pending then."""
+        self.settled.append((why, self.hold_pending))
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("pumps, pending_when_settled", [(5, False), (None, True)])
+def test_shutdown_settles_a_hold_asked_of_an_arm_relay_before_ros_stops(monkeypatch, pumps, pending_when_settled):
+    """ROS keeps running until the relay answered the hold; one it never answers goes to each arm before the release."""
+    monkeypatch.setattr(monitor_module, "HOLD_ANSWER_DEADLINE", 0.02)
+    pumped, order = [0], []
+    robot = HoldingRobot(lambda: pumped[0], pumps)
+    monitor = build(monkeypatch, Recorder("a", []), robots=[robot])
+    monitor._pump_ros = lambda: pumped.__setitem__(0, pumped[0] + 1) or 0
+    monitor._executor = SimpleNamespace(shutdown=lambda: order.append(("released", len(robot.settled))))
+    asyncio.run(monitor.shutdown())
+    assert robot.settled == [("the monitor shuts down", pending_when_settled)] and order == [("released", 1)]
+    assert pumps is None or pumped[0] >= pumps
+
+
 def test_a_teardown_that_raises_does_not_stop_the_others(monkeypatch):
     """Every set-up plugin is torn down even if one teardown raises; the error is logged."""
     calls = []
