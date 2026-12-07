@@ -101,6 +101,8 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
         self._motions: dict[tuple[str, str], Check] = {}
         # ! Worker thread only (sync, search, close).
         self._world = MirrorPool()
+        #: How long each search may take, seconds (`ArmPlannerContract.time_limit`).
+        self.time_limit = TIME_LIMIT
 
     def plan_margin(self, plan: Plan[ArmPlanRequest]) -> float | None:
         """What the path keeps from everything but its clamped pairs (`PlanMargins.unclamped`); None without a path.
@@ -133,6 +135,7 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
         tracked = live.robots[robot_id(serial)].base_tracked
         base = floor_pose(snapshot.robots[robot_id(serial)].base)
         loading = serial not in self._loaded
+        limit = self.time_limit
         # The other robots not measured and their stand-ins, from the worker (`with_stand_ins`).
         others: list[str] = []
         # A failed search's note and where it was saved, or why not, from the worker, for the log.
@@ -145,7 +148,8 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
                 return PlanResult(None, f"{short_serial(serial)} can't be planned for: {'; '.join(problems)}", 0.0)
             stand_ins = with_stand_ins(snapshot, {robot_id(serial)})
             others[:] = stand_ins.warnings
-            result = plan_arms(self._world.sync(stand_ins.scene, serial), stand_ins.scene, arms, goal, abort)
+            result = plan_arms(self._world.sync(stand_ins.scene, serial), stand_ins.scene, arms, goal, abort,
+                               limit)
             if result.path is None and result.detail:
                 failed.append(result.detail)
                 try:
@@ -176,8 +180,9 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
 
         return Search(label=f"plan {serial} {what}",
                       message=f"planning for {short_serial(serial)} {what}…{notes}"
-                      + (" (loading the models first)" if loading else ""),
-                      work=work, time_limit=TIME_LIMIT + WAIT_MARGIN + (LOAD_ALLOWANCE if loading else 0.0),
+                      + (" (loading the models first)" if loading else "")
+                      + (f" (up to {limit / 60:g} min)" if limit != TIME_LIMIT else ""),
+                      work=work, time_limit=limit + WAIT_MARGIN + (LOAD_ALLOWANCE if loading else 0.0),
                       accepted=accepted, finished=finished)
 
     def set_duration(self, plan_id: int, seconds: float) -> None:
