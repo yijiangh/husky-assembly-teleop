@@ -45,7 +45,6 @@ def main() -> None:
     for name, start, end in zip(names, problem.start, goal):
         print(f"  {name:36s} {math.degrees(start):+8.1f} -> {math.degrees(end):+8.1f} deg")
 
-    planner.TIME_LIMIT = args.seconds
     pool = MirrorPool()
     try:
         if args.window:
@@ -53,7 +52,7 @@ def main() -> None:
         for attempt in range(args.tries):
             began = time.time()
             result = planner.plan_arms(pool.sync(problem.scene, problem.serial), problem.scene, problem.arms, goal,
-                                       threading.Event())
+                                       threading.Event(), args.seconds)
             if result.path is None:
                 print(f"try {attempt + 1}: no path in {time.time() - began:.1f} s: {result.reason}")
                 if result.detail:

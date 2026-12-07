@@ -26,7 +26,7 @@ from ...shared.assembly_planning.joints import LIFT_JOINT, arm_joint_names, with
 from ...shared.planner.timed_path import TimedPath
 from ...shared.planner.plan_margins import ARM_PLAN_MARGINS, PlanMargins, part_name
 from ...shared.planner.planner_search import PlanResult
-from ...shared.planner.rrt_connect import connect
+from ...shared.planner.rrt_connect import MAX_ITERATIONS, connect
 from ...robot_interface.arm import UR_JOINT_LIMITS
 from ...shared.execution.retime import Retimed, retime
 from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror
@@ -37,8 +37,8 @@ JOINT_STEP = 0.05
 #: How finely a path found is checked again before it is kept, radians per joint: a pass closer than its margin can
 #: fall between two of the search's checks (the tool moves centimetres in one JOINT_STEP).
 VERIFY_STEP = 0.005
-#: Give up searching after this long, seconds: longer than the shared 20 s (`planner_search.TIME_LIMIT`), as a free
-#: move of both arms between built bars can take most of it.
+#: Give up searching after this long by default, seconds: longer than the shared 20 s (`planner_search.TIME_LIMIT`),
+#: as a free move of both arms between built bars can take most of it. A longer limit allows more tries in proportion.
 TIME_LIMIT = 60.0
 #: Searches the shortest path is kept from, and seconds after which no new one starts once a path is found.
 ATTEMPTS = 3
@@ -253,7 +253,7 @@ def plan_arm(mirror: CompasFabMirror, scene: Scene, arm_name: str, goal: Sequenc
 
 
 def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], goal: Sequence[float],
-              abort: threading.Event) -> PlanResult[ArmPath]:
+              abort: threading.Event, time_limit: float | None = None) -> PlanResult[ArmPath]:
     """Plan a collision-free joint path for one or several arms together, from where they are to `goal`.
 
     One search over all their joints (twelve for Cindy's two arms), so each arm keeps clear of the other on the way.
@@ -261,7 +261,7 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
     The path keeps ARM_PLAN_MARGINS from everything, the robot itself included; a pair its start or target is
     already closer for keeps as much as it has there (`PlanMargins.clamped_at`, `ArmPath.margins`).
     A path found is checked again every VERIFY_STEP (`fine_hit`) and searched for again until one holds those
-    margins, within TIME_LIMIT. A failed search says what blocked it in `PlanResult.detail` (`search_note`).
+    margins, within `time_limit`. A failed search says what blocked it in `PlanResult.detail` (`search_note`).
 
     Args:
         mirror: The robot's mirror, synced to `scene`.
@@ -269,11 +269,15 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
         arm_names: Which arms, e.g. ("left_ur_arm", "right_ur_arm").
         goal: Six joint values per arm, radians, UR driver order, the arms after each other.
         abort: Set from the main thread to end the search early.
+        time_limit: Give up after this long, seconds; None: TIME_LIMIT. Above TIME_LIMIT the search may also try
+            that many times more often (`MAX_ITERATIONS`), so more time finds more.
 
     Returns:
         PlanResult[ArmPath]: The path, or why there is none.
     """
     started = time.time()
+    time_limit = TIME_LIMIT if time_limit is None else time_limit
+    tries = round(MAX_ITERATIONS * max(1.0, time_limit / TIME_LIMIT))
     names = [name for arm in arm_names for name in arm_joint_names(arm)]
     start = tuple(float(mirror.state.robot_configuration[name]) for name in names)
     goal = tuple(float(value) for value in goal)
@@ -314,11 +318,11 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
         return pair is not None
 
     # * A path is kept only once checked finely (VERIFY_STEP); else the search runs again in the time left.
-    deadline, straight, broken = started + TIME_LIMIT, True, None
+    deadline, straight, broken = started + time_limit, True, None
     while True:
         corners = connect(start, goal, _distance, lambda: tuple(np.random.uniform(low, high)), _extend, collides,
                           abort, time_limit=max(0.0, deadline - time.time()), attempts=ATTEMPTS,
-                          improve_time=IMPROVE_TIME, straight=straight)
+                          improve_time=IMPROVE_TIME, straight=straight, max_iterations=tries)
         if corners.states is None:
             reason = corners.reason if broken is None or corners.reason == "cancelled" else (
                 f"every path found came closer than its margin between {part_name(broken[0])} and "
