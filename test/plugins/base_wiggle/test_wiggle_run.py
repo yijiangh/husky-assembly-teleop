@@ -123,13 +123,15 @@ def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
     monkeypatch.setattr(run_module, "with_stand_ins", lambda scene, own: SimpleNamespace(scene=scene))
     robot = SimpleNamespace(base=SimpleNamespace(position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0)))
     floor = SimpleNamespace(id=floor_id("obstacles"))
-    snapshot = Scene(tick=0, time=0.0, bodies={floor.id: floor}, world_poses={}, robots={robot_id(SERIAL): robot})
+    ground = SimpleNamespace(id="ground/WG0")
+    snapshot = Scene(tick=0, time=0.0, bodies={floor.id: floor, ground.id: ground}, world_poses={},
+                     robots={robot_id(SERIAL): robot})
     settings = WiggleSettings(angle=math.radians(60.0))
     assert run_module.sweep_problem(snapshot, SERIAL, settings) == ""
-    # * Twice: without the floor at the full margin, then with it at the stop (a turn on the spot changes no height).
+    # * Twice: without the floor and the process's ground at the full margin, then with them at the stop.
     assert [(list(scene.bodies), round(margin, 3)) for scene, margin in synced] == [
         ([], round(BASE_DRIVE.stop + 2 * run_module.MAX_CENTRE * math.sin(checked_angle(settings) / 2), 3)),
-        ([floor.id], BASE_DRIVE.stop)]
+        ([floor.id, ground.id], BASE_DRIVE.stop)]
     yaw = checked[0][:, 2]
     assert yaw.max() == pytest.approx(checked_angle(settings)) and yaw.min() == pytest.approx(-checked_angle(settings))
 

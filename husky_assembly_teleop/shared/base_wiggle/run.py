@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Collection, ContextManager
 import numpy as np
 
 from scaffolding_assembly_core.ids import robot_id
+from scaffolding_assembly_core.process.types import GROUND_PREFIX
 from ...config import short_serial
 from ...drive import environment, started_at
 from ...plugin_api import signals
@@ -150,7 +151,8 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
 
     The whole robot counts, arms and what it holds included; its arms must be measured, other robots not measured
     count as their stand-ins. The margin is the clearance's stop plus how far the tracked point may wander about a
-    turning centre MAX_CENTRE off it; the floor keeps the stop alone, a turn on the spot changes no height.
+    turning centre MAX_CENTRE off it; the floor and the process's ground keep the stop alone, a turn on the spot
+    changes no height.
     ! Blocking, a PyBullet mirror of its own: run it on a worker (`ctx.run_in_thread`).
     """
     if settings.problem:
@@ -167,8 +169,9 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
     poses = poses[np.unique(poses[:, 2].round(4), return_index=True)[1]]
     world = BaseCollisionWorld()
     try:
-        # * Everything but the floor at the full margin, then the floor too at the stop.
-        standing = {body_id: body for body_id, body in scene.bodies.items() if not is_floor(body_id)}
+        # * Everything but the floor and the process's ground at the full margin, then those too at the stop.
+        standing = {body_id: body for body_id, body in scene.bodies.items()
+                    if not (is_floor(body_id) or body_id.startswith(GROUND_PREFIX))}
         for checked_scene, kept in ((replace(scene, bodies=standing), margin), (scene, BASE_DRIVE.stop)):
             world.sync(checked_scene)
             hit = world.path_hit(own, poses, kept)
