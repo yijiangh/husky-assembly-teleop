@@ -212,12 +212,15 @@ def plot_plan(folder: str | Path) -> Path:
 
 
 def settings_line(settings: dict) -> str:
-    """A plan's settings as one short line, e.g. "x_icr_spread 0.05  follower_model alice_tiles_2  margin 0.05"."""
+    """A plan's settings as one short line, e.g. "x_icr_spread 0.05  follower_model alice_tiles_2  margin 0.05".
+
+    Settings left unset (None) are left out.
+    """
     def value(item):
         if isinstance(item, (list, tuple)):
             return "..".join(f"{part:g}" if isinstance(part, float) else str(part) for part in item)
         return f"{item:g}" if isinstance(item, float) else str(item)
-    return "  ".join(f"{key} {value(item)}" for key, item in settings.items())
+    return "  ".join(f"{key} {value(item)}" for key, item in settings.items() if item is not None)
 
 
 def deviation(run: dict) -> tuple[np.ndarray, np.ndarray]:

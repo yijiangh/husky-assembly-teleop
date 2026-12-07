@@ -11,8 +11,8 @@ import math
 import numpy as np
 from crl_husky.follow_sim import followed
 
-#: How far the true turning centre may be from the follower model's, either way, metres, as crl_husky's xICR. The
-#: planners' default; the deviated models put the true xICR at both ends.
+#: How far the true turning centre may be from the one checked around (the follower model's, or a wiggle's), either
+#: way, metres, as crl_husky's xICR. The planners' default; the deviated models put the true xICR at both ends.
 XICR_SPREAD = 0.05
 #: The model groups, in report order.
 EXACT, DEVIATED = "exact model", "deviated models"
@@ -30,9 +30,14 @@ def thinned(trace: np.ndarray, position_step: float, yaw_step: float) -> np.ndar
     return np.array(kept)
 
 
-def xicr_range(x_model: float, spread: float) -> tuple[float, float]:
-    """The lowest and highest xICR a path is checked for: `spread` metres either side of the follower model's."""
-    return x_model - spread, x_model + spread
+def xicr_range(centre: float, spread: float) -> tuple[float, float]:
+    """The lowest and highest xICR a path is checked for: `spread` metres either side of the true `centre`."""
+    return centre - spread, centre + spread
+
+
+def true_xicr(x_model: float, measured: float | None) -> float:
+    """The robot's true xICR a path is checked around: `measured` (a wiggle's), else the follower model's `x_model`."""
+    return x_model if measured is None else measured
 
 
 def model_groups(poses, model: dict, linear_speed: float, angular_speed: float,

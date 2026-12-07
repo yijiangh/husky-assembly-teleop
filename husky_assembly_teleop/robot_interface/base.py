@@ -15,6 +15,10 @@ try:
     from crl_husky_msgs.msg import BasePathScaled
 except ImportError:  # ? crl_husky_msgs built before speed scales: every slowed path goes out slow as a whole
     BasePathScaled = None
+try:
+    from crl_husky_msgs.msg import BasePathModel
+except ImportError:  # ? crl_husky_msgs built before path models: no path goes out with a model (`takes_model`)
+    BasePathModel = None
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
 from rcl_interfaces.msg import ParameterType
@@ -46,6 +50,12 @@ FOLLOWER_STATES = ("idle", "following", "done", "aborted")
 
 #: A follower silent for this long, seconds, is not running.
 FOLLOWER_SILENT_AFTER = 1.0
+
+try:
+    from crl_husky.pure_pursuit import MODEL_RANGES
+except ImportError:  # ? crl_husky before path models: a copy of its pure_pursuit.MODEL_RANGES
+    MODEL_RANGES = {"x_icr": (-0.5, 0.5), "speed_efficiency": (0.2, 2.0), "steering_efficiency": (0.2, 2.0),
+                    "cmd_delay_sec": (0.0, 1.0)}
 
 
 @dataclass
@@ -135,7 +145,7 @@ class SentPath:
         speed_caps: Linear (m/s) and angular (rad/s) caps sent with it; 0 keeps the follower's own.
         update_time: ROS time it was sent, seconds.
         stamp: The same; the monitor's clock, also in the message's header.
-        message: The BasePath, or the BasePathScaled carrying it, exactly as sent; or None.
+        message: The BasePath, or the BasePathScaled or BasePathModel carrying it, exactly as sent; or None.
     """
 
     path_id: int
@@ -280,6 +290,9 @@ class BaseInterface:
         # * Paths slowed in parts; a follower that applies the scales subscribes here (`send_path`).
         self._scaled_path = (self._ros.publisher(BasePathScaled, f"{namespace}/base_path_scaled")
                              if BasePathScaled is not None else None)
+        # * Paths with a robot model of their own; a follower that applies it subscribes here (`takes_model`).
+        self._model_path = (self._ros.publisher(BasePathModel, f"{namespace}/base_path_model")
+                            if BasePathModel is not None else None)
         # * Newest-only unless a recording listens: decoding is most of their cost.
         self._ros.subscription(BaseFollowerState, f"{namespace}/base_follower/state", self._on_follower,
                                MESSAGE_QUEUE, newest_only=self.follower_reports)
@@ -382,8 +395,13 @@ class BaseInterface:
         self._publish_twist(0.0, 0.0)
         return self.controllers.deactivate_all()
 
+    @property
+    def takes_model(self) -> bool:
+        """Whether the follower takes a robot model with a path now: it listens on base_path_model."""
+        return self._model_path is not None and self._model_path.get_subscription_count() > 0
+
     def send_path(self, x, y, yaw, t=None, max_linear_speed: float = 0.0, max_angular_speed: float = 0.0,
-                  speed_scale=None) -> int:
+                  speed_scale=None, model: dict | None = None) -> int:
         """Hand a world-frame floor path to the onboard follower, replacing the one it follows.
 
         ! The follower drives through cmd_vel, so the base only moves while the velocity controller is active.
@@ -398,13 +416,17 @@ class BaseInterface:
             speed_scale: Per pose, in (0, 1]: scales both caps on the steps next to it (narrow passages); None: 1.
                 Goes out as a BasePathScaled if the follower listens for one; else the plain path goes out with both
                 caps lowered by the smallest scale, the whole path slow (`scaled_as` says which).
+            model: The robot model the follower drives this path with, instead of its own: "name" and the
+                MODEL_RANGES values, e.g. {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.14, ...}; None keeps
+                its own. Goes out as a BasePathModel, with the speed scales; never as a plain path.
 
         Returns:
             int: The path's id, as in `state.follower.path_id`.
 
         Raises:
             ValueError: If x, y, yaw (and t, speed_scale) differ in length or hold a value that is not finite, a speed
-                scale is outside (0, 1], or the follower may not take a path now (`follow_problem`); nothing is sent.
+                scale is outside (0, 1], the model is not one (a value outside MODEL_RANGES), the follower may not take
+                a path now (`follow_problem`), or takes no model with one (`takes_model`); nothing is sent.
             RobotStopped: If the robot is soft stopped.
             NotLeased: If the running code does not have the robot's lease.
         """
@@ -421,8 +443,12 @@ class BaseInterface:
             raise ValueError("speed scales must lie in (0, 1]")
         if scales and min(caps) <= 0.0:
             raise ValueError("a path slowed in parts needs both speed caps")
+        if model is not None:
+            _check_model(model)
         if problem := self.follow_problem():
             raise ValueError(problem)
+        if model is not None and not self.takes_model:
+            raise ValueError("the follower takes no robot model with a path (nothing listens on base_path_model)")
         message = BasePath()
         message.header.stamp = self._node.get_clock().now().to_msg()
         message.header.frame_id = "mocap_world"
@@ -430,11 +456,19 @@ class BaseInterface:
         message.x, message.y, message.yaw = columns[:3]
         message.t = columns[3] if t is not None else []
         message.max_linear_speed, message.max_angular_speed = caps
+        if model is not None:
+            modelled = BasePathModel()
+            modelled.path, modelled.speed_scale, modelled.model = message, scales, model["name"]
+            for name in MODEL_RANGES:
+                setattr(modelled, name, float(model[name]))
+            self.scaled_as = "per pose" if scales else ""
+            self._publish_path(message, len(columns[0]), t is not None, modelled, self._model_path)
+            return message.id
         if scales and self._scaled_path is not None and self._scaled_path.get_subscription_count() > 0:
             scaled = BasePathScaled()
             scaled.path, scaled.speed_scale = message, scales
             self.scaled_as = "per pose"
-            self._publish_path(message, len(columns[0]), t is not None, scaled)
+            self._publish_path(message, len(columns[0]), t is not None, scaled, self._scaled_path)
             return message.id
         if scales:
             # * Never faster than planned: a follower without speed scales drives all of it at the slowest.
@@ -448,8 +482,8 @@ class BaseInterface:
     def stop_path(self) -> None:
         """Tell the onboard follower to stop and drop its path (an empty path).
 
-        Also on base_path_scaled if a follower listens there: the stop then comes after any slowed path sent before it
-        (the two topics keep no order between them).
+        Also on base_path_scaled and base_path_model if a follower listens there: the stop then comes after any path
+        sent there before it (the topics keep no order between them).
         """
         message = BasePath()
         message.header.stamp = self._node.get_clock().now().to_msg()
@@ -458,6 +492,10 @@ class BaseInterface:
             scaled = BasePathScaled()
             scaled.path = message
             self._scaled_path.publish(scaled)
+        if self.takes_model:
+            modelled = BasePathModel()
+            modelled.path = message
+            self._model_path.publish(modelled)
         self._publish_path(message, 0, False)
 
     def _publish_twist(self, linear: float, angular: float) -> None:
@@ -468,16 +506,13 @@ class BaseInterface:
         now = self._node.get_clock().now().nanoseconds * 1e-9
         self.twists_sent.fire(SentTwist(np.array([linear, angular]), now, now))
 
-    def _publish_path(self, message: BasePath, waypoints: int, timed: bool, scaled=None) -> None:
-        """Publish a path message (as `scaled`, a BasePathScaled, if given), then fire `paths_sent` with that."""
-        if scaled is not None:
-            self._scaled_path.publish(scaled)
-        else:
-            self._base_path.publish(message)
+    def _publish_path(self, message: BasePath, waypoints: int, timed: bool, outer=None, publisher=None) -> None:
+        """Publish a path message, or `outer` carrying it on `publisher`, then fire `paths_sent` with what went out."""
+        (publisher or self._base_path).publish(outer if outer is not None else message)
         sent = message.header.stamp.sec + 1e-9 * message.header.stamp.nanosec
         self.paths_sent.fire(SentPath(int(message.id), waypoints, int(timed),
                                       np.array([message.max_linear_speed, message.max_angular_speed]), sent, sent,
-                                      scaled if scaled is not None else message))
+                                      outer if outer is not None else message))
 
     def _on_estop(self, message: Bool) -> None:
         """Store whether the platform's emergency stop is engaged."""
@@ -564,6 +599,16 @@ class BaseInterface:
         self.state.battery_charging = message.power_supply_status == BatteryState.POWER_SUPPLY_STATUS_CHARGING
         self.state.battery_health = int(message.power_supply_health)
         self.state.battery_update_time = self._node.get_clock().now().nanoseconds * 1e-9
+
+
+def _check_model(model: dict) -> None:
+    """Raise ValueError unless `model` holds a "name" and exactly the MODEL_RANGES values, each finite and in range."""
+    if set(model) != {"name", *MODEL_RANGES}:
+        raise ValueError(f"a robot model holds a name and {', '.join(MODEL_RANGES)}, not {', '.join(sorted(model))}")
+    for name, (low, high) in MODEL_RANGES.items():
+        value = float(model[name])
+        if not (math.isfinite(value) and low <= value <= high):
+            raise ValueError(f"model {name} {value:g} is outside {low:g} to {high:g}")
 
 
 def parameter_value(value):

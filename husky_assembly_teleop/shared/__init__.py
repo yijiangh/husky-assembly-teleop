@@ -28,6 +28,7 @@ What plugins share with each other: contracts, data types, base classes and help
                               assembly_run share: its bands, button icons and plot windows
   assembly_planning/          the assembly's planning: the process as steps, routines, planning scenes, IK and
                               collision checks on a mirror pool, the tamp route
+  base_wiggle/                the calibration wiggle: a turn on the spot that measures the base's turning centre
   bars/                       a process bar measured by mocap: marker layouts, Motive asset ids, the fit, its
                               deviation from the design and the servo's correction
   execution/                  running a planned movement on the robots: timing, sending, tools, the operator's

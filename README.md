@@ -330,6 +330,7 @@ floor: **Floor calibration** in `mocap_probe` ([floor_calibration_manual.md](doc
 | Plugin | Where | Also loads | In short |
 |---|---|---|---|
 | `calibration` | **Calibration**; phone **Calibration** | `arm_planner`, `collisions` | Calibrates a robot's base rigid body by sweeping one arm's first two joints, Setup to Apply. Experimental. |
+| `base_wiggle` | **Base wiggle** | | Measures a base's turning centre in its current arm pose with a short turn on the spot, and stores every wiggle for the base planner. Experimental. |
 
 ## Experiments
 
