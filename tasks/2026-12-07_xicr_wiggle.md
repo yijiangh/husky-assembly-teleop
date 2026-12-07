@@ -88,5 +88,10 @@ must match her `base_model` within about 1 cm before another pose is trusted.
 - Committed on `yh/base_wiggle`, not pushed: 80567de7 (schedule and estimate), cc59366d (run and panel), 8c547669 (a
   reviewer's findings fixed). Tested through the fakes only.
 - Runs land in `data_experiment/base_wiggle/<serial>/<date>_<time>_wiggle_<sim|real>/`.
-- Not done: a wiggle in the fake lab (needs Start pressed in the panel), anything on a robot.
+- Fake lab, Cindy alone, sim model `xICR:=-0.10` (steering efficiency 0.979), fake Motive's noise, default wiggle:
+  xICR -10.0 cm, turning centre -10.2 cm left and right, steering efficiency 0.979, no problem flagged; saved under
+  the scratch Drive's `data_experiment/base_wiggle/a200-0806/`. Start was pressed by a script calling the button's
+  callbacks, not in a browser.
+- `data_experiment/base_wiggle/` exists on the real Drive and on the scratch Drive.
+- Not done: the panel looked at in a browser, anything on a robot.
 - Not verified: the real platform's command timeout (the simulator's is 0.5 s).
