@@ -70,7 +70,7 @@ Everything in test manual 0.3, for Cindy only. In addition:
 
 | what | note |
 |---|---|
-| both branches `yh/dual_arm_sync`, pushed | **!** Precondition: crl-husky's is not pushed yet; without the push only the PC it was written on has it (1.a) |
+| both branches `yh/dual_arm_sync` on this PC | local branches, not pushed: Cindy gets crl-husky by `upload.sh` (1.b). Another PC needs them pushed first |
 | both of Cindy's teach pendants in reach | steps 4–6 move their speed sliders |
 | two people | one at the page, one at Cindy with her remote e-stop |
 | free space around Cindy | both arms swing between their stow pose and a pose in front of her (2.0) |
@@ -159,10 +159,10 @@ too.
 
 **▶ any terminal on this PC**
 ```bash
-cd ~/Code/ros2_ws_next/src/crl-husky && git status --short && git fetch origin \
-  && git switch --detach origin/yh/dual_arm_sync && git log -1 --oneline
-cd ~/Code/ros2_ws_next/src/husky-assembly-teleop && git status --short && git fetch origin \
-  && git switch --detach origin/yh/dual_arm_sync && git log -1 --oneline
+cd ~/Code/ros2_ws_next/src/crl-husky && git status --short \
+  && git switch --detach yh/dual_arm_sync && git log -1 --oneline
+cd ~/Code/ros2_ws_next/src/husky-assembly-teleop && git status --short \
+  && git switch --detach yh/dual_arm_sync && git log -1 --oneline
 ###
 ```
 
@@ -171,7 +171,7 @@ lines down (Part 4).
 
 **If not:**
 - a file is listed (` M ...`): the checkout has changes of someone's. Stop and ask.
-- *invalid reference: origin/yh/dual_arm_sync*: the branch is not pushed (0.3).
+- *invalid reference: yh/dual_arm_sync*: this PC does not have the branch (0.3).
 
 **▶ the same terminal**
 ```bash
