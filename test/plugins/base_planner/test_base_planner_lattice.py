@@ -532,11 +532,12 @@ def test_a_target_moves_for_room_only_when_no_path_reaches_it_as_asked(world, ro
     goal, serial = (0.0, -2.0, 0.0), robots[0].serial
     post = _box_at_gap(world, robots, alice, "post", goal, 0.03, (0.0, 1.0))
     snapshot = _snapshot(robots, [post])
-    asked = []
+    asked, kept = [], []
 
     class Refusing:
         def plan(self, world, own, start, goal, abort, settings, debug):
             asked.append(tuple(goal))
+            kept.append(dict(world._keeping[2]))
             return lattice.PlanResult(None, f"refused {len(asked)}", 0.1)
 
     found = search_base(world, snapshot, serial, (0.0, -3.0, 0.0), goal, Refusing(), Settings(margin=0.10),
@@ -544,6 +545,8 @@ def test_a_target_moves_for_room_only_when_no_path_reaches_it_as_asked(world, ro
     # * As asked first, then moved; both refused: the goal and the reason of the one asked for stay.
     assert asked[0] == goal and len(asked) == 2 and asked[1] != goal
     assert (found.goal, found.moved, found.result.reason) == (goal, "", "refused 1")
+    # * The moved target keeps the smaller margin of what the target as asked is close to.
+    assert all(0.0 < close[post.id] < 0.03 for close in kept)
 
     class Finding:
         def plan(self, world, own, start, goal, abort, settings, debug):

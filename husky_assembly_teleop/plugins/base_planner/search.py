@@ -95,7 +95,9 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
 
     def planned(goal_here: tuple[float, float, float]) -> tuple[PlanResult, dict[str, float]]:
         """The path to `goal_here`, slowed where it is narrow, and the margins its ends keep, by label."""
-        close = end_margins(world.close_objects(own, (start, goal_here), narrow), narrow < settings.margin)
+        # * The target as asked is measured too: what it is close to keeps its smaller margin on the way to a moved
+        #   one, which has the most room around, so every move leaving it has less.
+        close = end_margins(world.close_objects(own, (start, goal, goal_here), narrow), narrow < settings.margin)
         with world.keeping(own, narrow, close):
             result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
         if result.path is not None:
