@@ -28,6 +28,7 @@ from ...robot_interface.soft_stop import MotionRefused
 from ...ui.pose_input import yaw_from_xyzw
 from ...world.base_collision import BaseCollisionWorld
 from ...world.clearance import BASE_DRIVE, Clearance, ClearanceRefused, clearance_problem
+from ...world.lab import is_floor
 from ...world.stand_ins import with_stand_ins
 from ..assembly_planning.joints import arm_joint_names
 from ..planner.planner_service import PlannerService
@@ -149,8 +150,8 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
 
     The whole robot counts, arms and what it holds included; its arms must be measured, other robots not measured
     count as their stand-ins. The margin is the clearance's stop plus how far the tracked point may wander about a
-    turning centre MAX_CENTRE off it. ! Blocking, a PyBullet mirror of its own: run it on a worker
-    (`ctx.run_in_thread`).
+    turning centre MAX_CENTRE off it; the floor keeps the stop alone, a turn on the spot changes no height.
+    ! Blocking, a PyBullet mirror of its own: run it on a worker (`ctx.run_in_thread`).
     """
     if settings.problem:
         return settings.problem
@@ -166,11 +167,16 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
     poses = poses[np.unique(poses[:, 2].round(4), return_index=True)[1]]
     world = BaseCollisionWorld()
     try:
-        world.sync(scene)
-        hit = world.path_hit(own, poses, margin)
+        # * Everything but the floor at the full margin, then the floor too at the stop.
+        standing = {body_id: body for body_id, body in scene.bodies.items() if not is_floor(body_id)}
+        for checked_scene, kept in ((replace(scene, bodies=standing), margin), (scene, BASE_DRIVE.stop)):
+            world.sync(checked_scene)
+            hit = world.path_hit(own, poses, kept)
+            if hit is not None:
+                return f"the turn comes within {kept * 100:.0f} cm of {hit.name(hit.pairs[0][1])}"
     finally:
         world.close()
-    return "" if hit is None else f"the turn comes within {margin * 100:.0f} cm of {hit.name(hit.pairs[0][1])}"
+    return ""
 
 
 def checked_angle(settings: WiggleSettings) -> float:
