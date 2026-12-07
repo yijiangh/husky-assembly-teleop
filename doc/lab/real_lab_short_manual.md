@@ -78,7 +78,8 @@ the same command re-attaches.
 
 **2.0 Before each session.**
 - Tell everyone in the lab that this test drives the robots.
-- A fake-lab monitor on this laptop holds ports 8080/8081: stop it.
+- A fake lab started from `fake_lab_short_manual.md` or `lab_tmux.sh fake` (port 8090) may keep running; one on
+  ports 8080/8081 (`scripts/fake_lab/` by default) must stop.
 - Each robot's base powered on.
 - Each robot's remote e-stop paired and in reach.
 - Each arm's teach pendant: powered on, brakes released, **Remote** mode, speed slider at **100 %** (slower, a motion
