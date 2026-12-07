@@ -95,3 +95,27 @@ must match her `base_model` within about 1 cm before another pose is trusted.
 - `data_experiment/base_wiggle/` exists on the real Drive and on the scratch Drive.
 - Not done: the panel looked at in a browser, anything on a robot.
 - Not verified: the real platform's command timeout (the simulator's is 0.5 s).
+
+## The store, the planner and the follower (2026-12-07, branch `yh/base_wiggle_store`)
+
+Decisions (user): every wiggle is stored; with the arms out of stow a wiggle is needed, and the base planner uses it
+without complaint while the arms did not move since; the follower uses it too.
+
+- **Real runs, Cindy:** stowed turning centre +0.7 cm (15°/s, 4 runs) and +1.0 cm (30°/s, 3 runs), steering efficiency
+  0.975; carry pose -12.8 cm, efficiency 1.10, xICR -14.1 cm (4 runs). Her model file says xICR -1.7 cm: her base frame
+  calibration was redone on 10 Nov, after the 30 Oct spins it was fitted on (cause of the shift not confirmed).
+- **Store:** `shared/base_wiggle/store.py`; the run folders' `experiment.json` are the store, written for every done
+  wiggle (Record only adds the recording). A wiggle holds when it is the robot's newest of the same kind (real or
+  simulated), done without a problem, under 12 h old, and no arm joint moved over 3°.
+- **Planner, arms out of stow, a wiggle holds:**
+  - the follower takes a model (it listens on `base_path_model`, crl-husky `hs/drive-model`): planned for a follower
+    with the wiggle's xICR and steering efficiency, the path sent as `BasePathModel`;
+  - it takes none (today's robots): the wiggle as the true turning centre, the follower simulated on its own model.
+    With Cindy's carry numbers only near-straight drives and small turns plan; the rest is refused as not finishing.
+- **Fake lab** (sim base xICR -0.141, steering 1.10, arms at the carry pose, the follower from `hs/drive-model`):
+  wiggle -12.8 cm / xICR -14.1 cm; two drives of 2 m with turns planned in model mode, the follower logged the model,
+  both ended 1 mm and 0.1° from the goal. Start, plan and commit were made by a script, not in a browser.
+- crl-husky `hs/drive-model`: `jg/ros2` merged in locally (d487918), built in `worktrees/drive_model_overlay`; not
+  pushed, not on the robots.
+- Open: the follower uses xICR as a geometric offset (1.3 cm off the turning centre at efficiency 1.10; the planner's
+  simulation has the same); the store is read once at start; nothing of this branch has run on a real robot.
