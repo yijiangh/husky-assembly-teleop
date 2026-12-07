@@ -193,6 +193,8 @@ class FakeContext:
     #: the `survivors`: the real `PluginContext` code.
     join = PluginContext.join
     _cancel_for_soft_stop = PluginContext._cancel_for_soft_stop
+    #: Recording for a `with` block: the real `PluginContext` code, on `trace` and `untrace` below.
+    record = PluginContext.record
 
     def __init__(self, robots: tuple = (), plugins: dict | None = None, snapshot: Scene | None = None,
                  step: Callable[[float], None] = lambda _t: None, drive_root=None, name: str = "a plugin"):
@@ -235,8 +237,9 @@ class FakeContext:
         self.view.set_robot_opacity = lambda serial, opacity: self.view.faded.append((serial, opacity))
         #: (level, message) per log line.
         self.logs: list[tuple[str, str]] = []
-        #: The traces `trace` records, sampled at every `next_tick`.
+        #: The traces `trace` records, sampled at every `next_tick`, and the listeners on their events.
         self._traces: list[Trace] = []
+        self._listeners: dict[Trace, list] = {}
 
     def now(self) -> float:
         """ROS time, seconds."""
@@ -342,15 +345,20 @@ class FakeContext:
         await self.wait_until(lambda: self.t >= until)
 
     def trace(self, *signals, max_samples: int = 1000) -> Trace:
-        """Record `signals` as the monitor would: sampled at every `next_tick`."""
+        """Record `signals` as the monitor would: tick signals at every `next_tick`, message signals on each message."""
         trace = Trace(signals, max_samples)
         self._traces.append(trace)
+        self._listeners[trace] = [(event, partial(trace.take, event)) for event in trace.events]
+        for event, listener in self._listeners[trace]:
+            event.attach(listener)
         return trace
 
     def untrace(self, trace: Trace) -> None:
         """Stop recording `trace`."""
         if trace in self._traces:
             self._traces.remove(trace)
+        for event, listener in self._listeners.pop(trace, ()):
+            event.detach(listener)
 
     def log_info(self, message: str, topic: str = "") -> None:
         """Keep the line; the topic is not kept."""

@@ -118,6 +118,7 @@ follows its plan a little off does not trip it:
 | An arm along a plan: the arm planner's **Commit**, calibration's **Go** (moves and sweeps) | 1 cm, 5 cm from the floor (sweeps: 1 cm, the floor included) | 5 mm |
 | An arm by hand: robot_control's joint and tool0 jogs, calibration's tool pad | (no plan) | 5 mm |
 | A base along a plan: the base planner's **Commit**, base_exp's **Start** | 10 cm (the **Margin**) | 5 cm |
+| A base turning on the spot: base_wiggle's **Start** | 15 cm (checked before it turns) | 5 cm |
 | A base by hand: every D-pad (robot_control, calibration, phone) | (no plan) | 5 cm |
 | Assembly **Exec**, a plain motion along its plan | contact only | contact |
 
@@ -144,7 +145,7 @@ follows its plan a little off does not trip it:
   its buttons) says what is in the way. Before the press, the chip already shows while the robot stands that close.
 - **The Clearance box**, below each set of buttons, ticked at start. Untick it to move out of a tight spot: the buttons
   turn amber and nothing soft stops the robot. One box covers a robot's buttons on the laptop and the phone alike.
-  base_exp has none: its runs always keep their clearance.
+  base_exp and base_wiggle have none: their runs always keep their clearance.
 - **Other robots not measured** (mocap lost, no joint states) are checked as stand-ins where they were last seen. An
   arm's Commit or Go takes a robot whose only unknown parts are arms out of the moving arm's reach without asking; any
   other makes the button ask for a second press. A base drive always asks (its Commit and Start): driving changes the
@@ -191,7 +192,7 @@ More in the README, "Examples".
 | Assembly | `assembly_steps`, `movement_exec`, `assembly_guide`, `assembly_run`, `doc`, `process`, `motion_planner` |
 | Driving and planning | `robot_control`, `base_planner_panel`, `base_planner`, `arm_planner_panel`, `arm_planner`, `obstacles`, `collisions` |
 | Mocap | `mocap_streams`, `mocap_bars`, `frame_check`, `mocap_probe` |
-| Calibration | `calibration`, and **Floor calibration** in `mocap_probe` |
+| Calibration | `calibration`, `base_wiggle`, and **Floor calibration** in `mocap_probe` |
 | Experiments | `base_exp` |
 | Development | `debug_gizmo`, `example_*` |
 
@@ -297,6 +298,10 @@ Tracks the probe and records points with it, e.g. obstacle corners; exports JSON
 #### `calibration`
 
 Calibrates a robot's base rigid body (`base_mocap_from_base_footprint`, what the mocap relay applies) by sweeping one arm's first two joints, guided step by step: Setup, Marker error (drive with the D-pad; refine in Motive if too large), Sweeps (collision-checked by the arm planner; the colliding takes are listed in the **Collisions** tab), Record (each take planned to its start, then sampled once still), Solve (the old pipeline's math), Validate, Apply (reloads the relay), then optionally Tip offset and Punch, and an Overview of the result and its figures; the session goes to `data_experiment/calibration_data/<date>/` on the Drive, where the relay finds it. Next only once the step's checks pass. Progress is saved after every change: after a crash or restart, choosing the arm offers to resume its unfinished run. The takes are predefined, taken from the old monitor (`data/calibration/sweeps.yaml`); a simulated robot's sessions stay in `<Drive>/data_experiment/sim/calibration_data/domain_<ROS_DOMAIN_ID>/<YYYYMMDD>/`, where the relay finds them for a fake Motive's bodies ([simulation_manual.md](simulation_manual.md)). `scripts/solve_calibration.py` solves a session again offline, and with `--old-scripts` compares it with the old pipeline's scripts run on it. Loads `arm_planner` and `collisions`. Experimental, not yet tried on a robot. How to run: [calibration_manual.md](calibration_manual.md).
+
+#### `base_wiggle`
+
+Measures a base's turning centre (xICR) in its current arm pose: a turn on the spot, left by the **Angle** (45°), right by twice it and back, at the **Turn rate** (15°/s), open loop, about 14 s, the arms holding still. **Start** asks first; the second press checks that the turn keeps 15 cm from everything where the robot stands (the whole robot, arms included; other robots not measured as stand-ins), then turns; it reads **Stop** while it runs. The run keeps a 5 cm clearance with every arm measured (a start that close is refused, nothing sent) and stops with a zero twist on mocap lost, the e-stop or the velocity controller stopping. Below the button: the outcome and what mocap measured: the turning centre (also per direction), xICR, the forward creep, and "repeat the wiggle" when the two directions differ by over 1 cm. With **Record** each run goes to `data_experiment/base_exp/wiggle/` on the Drive: experiment.json (settings, arm joints, outcome, estimate) beside the recording. Other plugins run it through `shared/base_wiggle/`. In the strip. Experimental, not yet tried on a robot.
 
 ### Experiments
 
