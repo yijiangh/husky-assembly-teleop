@@ -573,8 +573,8 @@ class Route(RouteSearch):
             targets: Arm -> world pose of its tool0 instead of the process's targets: a servo pass's, solved near the
                 live joints instead of the authored goal, and only on their branch (`SERVO_MAX_MOVE`).
             near: Joints to solve the process's targets next to, and to unwrap next to, instead of the authored goal
-                and the start. A held transfer on the roadmap takes its saved carry's end posture by itself, the
-                one its insert was checked from: the seed ends there.
+                and the start. A held transfer takes its saved carry's end posture by itself, the one its
+                insert was checked from and on the loading posture's IK solutions, so a search can join the two.
 
         Returns:
             dict[str, float]: Goal values by joint name, one per name in `names`.
@@ -625,23 +625,23 @@ class Route(RouteSearch):
         return roadmap_folder(self.search.roadmap_root, self.process, self.spec.bar)
 
     def saved_carry(self) -> SavedCarry | None:
-        """The held bar's saved carry, the seed of its roadmap plan; None when it is not a roadmap plan or has none.
+        """The held bar's saved carry: its end is the goal's posture, its path the roadmap's seed; None without one.
 
         Read once per route, with a line why there is none. Warns when the arms are not at its loading posture: the
-        plan then starts beside the seed, not on it.
+        plan then starts beside the carry's start, not on it.
         """
         if self._carry is not _UNREAD:
             return self._carry
         self._carry = None
-        if self.spec.routine is not Routine.TRANSFER_HELD or self.search.cdfm_planner != "prm":
+        if self.spec.routine is not Routine.TRANSFER_HELD:
             return None
         try:
             carry = read_carry(self.search.roadmap_root, self.process, self.spec.action)
         except Refused as refused:
-            self.log(f"the roadmap alone, without a seed: {refused}")
+            self.log(f"no saved carry, the goal is solved next to the authored one: {refused}")
             return None
         if tuple(self.names) != carry.joint_names:
-            self.log(f"the roadmap alone, without a seed: {carry.file} is for other joints")
+            self.log(f"no saved carry, the goal is solved next to the authored one: {carry.file} is for other joints")
             return None
         off = max(abs(self.start[name] - value) for name, value in carry.start.items())
         if off > LOADING_POSTURE_NEAR:

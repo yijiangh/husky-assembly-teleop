@@ -571,6 +571,25 @@ def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch,
 
 
 @pytest.mark.slow
+def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, mirrors, monkeypatch, tmp_path):
+    """With a saved carry the goal's IK is solved next to the carry's end, not next to the authored goal."""
+    start = design_scene(purged, "B20_J_transfer").robots[CINDY_ID].joints
+    action, transfer = movement(purged, "B20_J_transfer")
+    end = {name: value + 0.01 for name, value in transfer.target.robots[action.robot].joints.items()}
+    path = _saved_carry(purged, tmp_path, [start, end])
+    references, solve = [], tamp_route.solve_ik
+
+    def solve_ik(*args, reference=None, **options):
+        references.append(reference)
+        return solve(*args, reference=reference, **options)
+
+    monkeypatch.setattr(tamp_route, "solve_ik", solve_ik)
+    route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(roadmap_root=str(tmp_path)))
+    assert route.ok and not any("backend" in call or "prm_options" in call for call in calls)
+    assert [references[0][name] for name in HELD_JOINTS] == pytest.approx(path[-1])
+
+
+@pytest.mark.slow
 def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors, monkeypatch):
     """The default planner: three tries of tamp's search, no backend asked, seeded apart; the reason names them."""
     route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(),
