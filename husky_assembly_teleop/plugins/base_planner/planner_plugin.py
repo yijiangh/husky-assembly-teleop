@@ -286,8 +286,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,
-                      # * The lattice searches both ways, each up to TIME_LIMIT.
-                      time_limit=2.0 * TIME_LIMIT + WAIT_MARGIN, accepted=accepted, finished=finished)
+                      # * The lattice searches both ways, each up to TIME_LIMIT; twice when the target as asked has
+                      #   no path and it is tried moved for room (`search_base`).
+                      time_limit=4.0 * TIME_LIMIT + WAIT_MARGIN, accepted=accepted, finished=finished)
 
     def stale_reason(self, ctx: PluginContext, plan: Plan[BasePlanRequest]) -> str:
         """Stale once the base moves away from the plan's start, or an arm moves from where it was planned."""
