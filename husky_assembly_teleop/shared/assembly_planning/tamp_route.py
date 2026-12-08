@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 import numpy as np
 from husky_assembly_tamp.motion_planner.api import (_arm_joint_names, plan_constrained_dual_arm,
@@ -38,7 +38,7 @@ from ...world.kinematics import stow_joints
 from ...world.lab import is_floor
 from ..planner.plan_margins import ARM_PLAN_MARGINS, MarginRule, PlanMargins, mirror_parts, tool_arms
 from .process_steps import LoadedProcess, Step
-from .carry_plan import SavedCarry, read_carry, roadmap_folder
+from .carry_plan import SavedCarry, read_carry, roadmap_folder, station_in
 from .collision import collisions, world_frame_fk
 from .ik import solve_ik
 from .joints import arm_joint_names, turn_limits, unwrap_to_nearest
@@ -79,6 +79,8 @@ PRM_SEEDED_WORKERS = min(8, max(1, (os.cpu_count() or 2) // 2))
 PRM_SCENE_CACHE = Path.home() / ".cache" / "husky_assembly_teleop" / "prm_scenes"
 #: A robot loading further than this from the station its saved carry's drive in was checked from is warned about, m.
 STATION_NEAR = 0.3
+#: The most pairs a failed held transfer's reason names of those tamp found overlapping at the goal (`_mate_note`).
+MATE_PAIRS = 3
 #: Arms further than this (largest joint) from the saved carry's loading posture are warned about before the carry.
 LOADING_POSTURE_NEAR = math.radians(2.0)
 #: A held transfer's right flange may end this far from its target before the grasp counts as mismatched, metres.
@@ -113,7 +115,7 @@ def run_search(settings, drive_root: Path | None) -> FreeSearch:
     root = settings.plan_roadmap_root or (str(drive_root / PRM_BENCH) if drive_root else "")
     return FreeSearch(settings.plan_max_time, settings.plan_max_iterations, settings.plan_joint_resolution,
                       settings.plan_tries, settings.plan_swept_check, cdfm_planner=settings.plan_cdfm_planner,
-                      roadmap_root=root)
+                      roadmap_root=root, placement=settings.placement_pose)
 
 
 def plan_movement(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, snapshot: Scene,
@@ -168,7 +170,7 @@ def plan_movement(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, sn
                    ik_skip=ik_skip)
     if carry is not None:
         log(f"the loading posture is the first row of {carry.file} (class: {carry.loading_class or 'not recorded'})")
-        route.warnings.extend(_off_station(carry, route.robot.base))
+        route.warnings.extend(_off_station(carry, route.robot.base, route.search.placement))
     return replace(route.planned(route.run), seconds=time.monotonic() - started)
 
 
@@ -247,16 +249,23 @@ def _route(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, snapshot:
                  goal_poses=goal_poses, linear_step=linear_step, search=search, tree=tree, ik_skip=ik_skip)
 
 
-def _off_station(carry: SavedCarry, base: Pose | None) -> list[str]:
-    """A warning when the robot loads away from the station its saved carry's drive in was checked from."""
+def _off_station(carry: SavedCarry, base: Pose | None, placement: Pose = Pose()) -> list[str]:
+    """A warning when the robot loads away from the station its saved carry's drive in was checked from.
+
+    Args:
+        carry: The saved carry; its station is in the process's frame as authored.
+        base: The robot's base in the world, or None.
+        placement: Where the build stands (`FreeSearch.placement`): it brings the station into the world.
+    """
     if carry.station is None:
         return ["the saved carry's loading posture was not checked for the drive in (planned without a station)"]
     if base is None:
         return []
-    off = math.hypot(float(base.position[0]) - carry.station[0], float(base.position[1]) - carry.station[1])
+    station = station_in(placement, carry.station)
+    off = math.hypot(float(base.position[0]) - station[0], float(base.position[1]) - station[1])
     if off <= STATION_NEAR:
         return []
-    return [f"the robot stands {off:.2f} m from the station ({carry.station[0]:.2f}, {carry.station[1]:.2f}) the "
+    return [f"the robot stands {off:.2f} m from the station ({station[0]:.2f}, {station[1]:.2f}) the "
             f"saved carry's drive in was checked from"]
 
 
@@ -269,6 +278,20 @@ def _roadmap_note(info: Mapping) -> str:
     edges = ", ".join(f"{count} {verdict}" for verdict, count in sorted(verdicts.items()))
     gap = prm.get("best_gap_left_mm")
     return f"; route edges: {edges}" + (f"; the best route left breaks the holding by {gap:.0f} mm" if gap else "")
+
+
+def _mate_note(info: Mapping, terms: Callable[[Sequence], list[tuple[str, str]]]) -> str:
+    """Which parts tamp found overlapping at the goal (`goal_touches_pending_mate`), for the reason's text; else "".
+
+    Args:
+        info: tamp's report of the failed plan.
+        terms: Puts tamp's pairs into process ids (`RouteSearch.terms`).
+    """
+    hits = (info.get("strict_contacts") or {}).get("goal_hits") or []
+    if not hits:
+        return ""
+    more = f" and {len(hits) - MATE_PAIRS} more" if len(hits) > MATE_PAIRS else ""
+    return f": at the goal {pairs_text(terms([tuple(hit) for hit in hits[:MATE_PAIRS]]))}{more} overlap"
 
 
 def _seed_note(info: Mapping) -> str:
@@ -452,7 +475,8 @@ class Route(RouteSearch):
                           f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
-                            f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")
+                            f"(tamp: {info.get('failure_reason', 'no reason')}{_mate_note(info, self.terms)}"
+                            f"{_roadmap_note(info)})")
             self.note(failures[-1], tries)
         budget = "1 try on the roadmap" if prm else f"{tries} tries of {HELD['max_time']:.0f} s"
         raise Refused(f"{self.planner}: {'; '.join(failures)} ({budget})")

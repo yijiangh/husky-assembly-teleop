@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 
 from husky_assembly_teleop.experiments.assembly_plan_check import perturbed, run_check, select_actions, write_solutions
 from husky_assembly_teleop.shared.assembly_planning import route_search, search_tree, tamp_route
-from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT
+from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT, SavedCarry
 from husky_assembly_teleop.shared.assembly_planning.ik import branches, fitting_solver, ssik_unavailable
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.movement import Routine, classify
@@ -29,7 +29,7 @@ from husky_assembly_teleop.shared.assembly_planning.route_search import FreeSear
 from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
-from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR
+from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _mate_note, _off_station
 from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
 from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
@@ -560,6 +560,28 @@ def test_the_travel_to_load_ends_on_the_saved_carrys_first_row(purged, configs, 
     assert any("m from the station (3.00, 0.50)" in warning for warning in route.warnings)
 
 
+def test_the_saved_carrys_station_is_compared_where_the_build_stands():
+    """The carry's station is in the process's frame: with the build placed, the robot is at it in the world."""
+    carry = SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), (0.5, -2.0, 0.0), (0.0,) * 7)
+    placement = Pose((1.0, 0.0, 0.0), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    assert _off_station(carry, Pose((3.0, 0.5, 0.0)), placement) == []
+    assert "3.54 m from the station (3.00, 0.50)" in _off_station(carry, Pose((0.5, -2.0, 0.0)), placement)[0]
+    assert _off_station(carry, Pose((0.5, -2.0, 0.0))) == [], "the build as authored"
+
+
+def test_a_goal_touching_the_pending_mate_names_the_parts_that_overlap():
+    """The pairs tamp reports go into the reason in process ids, three at most; any other failure adds nothing."""
+    terms = lambda pairs: [tuple(side.replace("a200-0806", "cindy") for side in pair) for pair in pairs]  # noqa: E731
+    info = {"failure_reason": "goal_touches_pending_mate",
+            "strict_contacts": {"allowances_removed": 4, "goal_hits": [["bars/B20/joint_1", "bars/B12/joint_3"]]}}
+    assert _mate_note(info, terms) == ": at the goal bars/B20/joint_1 with bars/B12/joint_3 overlap"
+    info["strict_contacts"]["goal_hits"] = [["robots/a200-0806/tool", f"bars/B{index}"] for index in range(5)]
+    assert _mate_note(info, terms) == (": at the goal robots/cindy/tool with bars/B0; robots/cindy/tool with bars/B1; "
+                                       "robots/cindy/tool with bars/B2 and 2 more overlap")
+    assert _mate_note({"failure_reason": "birrt_failed", "strict_contacts": {"allowances_removed": 4}}, terms) == ""
+    assert _mate_note({"failure_reason": "birrt_failed"}, terms) == ""
+
+
 @pytest.mark.slow
 def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch, tmp_path):
     """The bar's saved carry is the roadmap plan's seed, on several workers with a local scene folder.
@@ -692,6 +714,10 @@ def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors,
     assert [call["random_seed"] for call in calls] == [0, 9973, 2 * 9973]
     assert not any("backend" in call or "prm_options" in call or "seed_path" in call for call in calls)
     assert route.result.reason.endswith("(tamp: birrt_failed) (3 tries of 120 s)")
+    hits = {"allowances_removed": 2, "goal_hits": [["bars/B20", "bars/B12"]]}
+    route, _calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(),
+                                   (None, {"failure_reason": "goal_touches_pending_mate", "strict_contacts": hits}))
+    assert "(tamp: goal_touches_pending_mate: at the goal bars/B20 with bars/B12 overlap)" in route.result.reason
 
 
 @pytest.mark.slow

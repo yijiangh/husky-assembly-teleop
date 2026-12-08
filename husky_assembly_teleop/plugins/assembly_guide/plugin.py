@@ -64,7 +64,7 @@ from typing import TYPE_CHECKING, Collection
 
 import viser
 
-from scaffolding_assembly_core.geometry import Pose
+from scaffolding_assembly_core.geometry import Pose, invert
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.process.solutions import Trajectory
 
@@ -81,7 +81,7 @@ from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
 from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, PLANNER_TEXTS, CarryReplan,
-                                                    SavedCarry, read_carry)
+                                                    SavedCarry, read_carry, station_in)
 from ...shared.assembly_planning.route_search import FreeSearch, Refused
 from ...shared.assembly_planning.tamp_route import IK_GOALS, STATION_NEAR, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
@@ -154,6 +154,9 @@ GOD_PAUSE = 0.3
 #: Back, Next and Redo from here: Back and Next as narrow arrows (`step_buttons_css`).
 REDO = "Redo from here"
 SAVE_BASE = "Save base"
+#: Said while building the parts again waits for the procedure that runs (`AssemblyGuidePlugin.follow`).
+BUILD_WAITS = ("The process changed (the build's placement or a setting) while a part runs or waits for Go: the "
+               "parts still show it as it was. Cancel applies it to the parts")
 #: What Save base is called on the drive to the loading station: it keeps the action's own station there.
 SAVE_STATION = "Save base: station"
 #: The Station row: its options beside the robot's stations' names. AUTO: the guide chooses; CUSTOM, there only while
@@ -227,6 +230,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._flagged_by: dict[int, GuidePart] = {}
         #: What the parts were built from; the selection last followed; a selection asked for (action, movement, at).
         self._built: tuple | None = None
+        #: Whether building the parts again waits for what runs to end (`follow`): the notes say so meanwhile.
+        self._build_waits = False
         #: Action -> its bar's saved carry, or why there is none (`_saved_carry`).
         self._loading: dict[str, SavedCarry | str] = {}
         #: The actions that carry their bar from a loading station; the class Plan carry again asks for; the carry
@@ -736,6 +741,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return
         try:
             search = self._search(ctx)
+            # ! tamp reads the process as authored: the station goes there in that frame, out of the placed build's.
+            station = station_in(invert(self._process(ctx).placement), station)
             replan = CarryReplan(search.roadmap_root, self._run(ctx).view.process.process, part.action, station,
                                  self.loading_class, planner=search.cdfm_planner)
             asked = f"{part.action} {self.loading_class}"
@@ -809,7 +816,12 @@ class AssemblyGuidePlugin(HuskyPlugin):
         key = (process.transfer_as_free, self.park_idle, frozenset(self._named))
         new = self._built is None or loaded is not self._built[0] or self._built[1:] != key
         if new and self._built is not None and self.procedure.running:
-            return  # * Built again once what runs ends: its part's index must hold until then.
+            # * Built again once what runs ends: its part's index must hold until then. Said once, and in the notes.
+            if not self._build_waits:
+                self._build_waits = True
+                ctx.log_warn(f"guide: {BUILD_WAITS}")
+            return
+        self._build_waits = False
         picked = (selection.action.id, selection.movement.id)
         if self._asked is not None:
             action, movement, at = self._asked
@@ -2404,7 +2416,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         chips = check_chip(Check(pick_text(action, pick), INFO if own or choice.room else WARN, detail))
         if self._choosing == action:
             chips += check_chip(Check("checking room", PENDING, "Checking where the wiggle has room"))
-        checked = carry.station if isinstance(carry, SavedCarry) else None
+        # * The carry's station is in the process's frame as authored: compared in the world, as the build stands.
+        checked = station_in(self._process(ctx).placement, carry.station) \
+            if isinstance(carry, SavedCarry) and carry.station is not None else None
         if checked is not None and math.hypot(checked[0] - station[0], checked[1] - station[1]) > STATION_NEAR:
             chips += check_chip(Check("carry from another station", WARN,
                                       f"The saved carry's drive in was checked from {station_text(checked)}: "
@@ -2758,6 +2772,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         html = note(escape(procedure.prompt), CURRENT) if procedure.prompt and owner is part else ""
         if (refusal := self.refusal(now)) is not None:
             html += warning(escape(f"{refusal.label}: {refusal.detail}"))
+        if self._build_waits:
+            html += warning(escape(f"{BUILD_WAITS}."))
         outcome = self._outcome_of(self.index)
         if (outcome is not None and outcome.detail and outcome.level in (BAD, WARN)
                 and not self.is_done(ctx, part, self.index)):
