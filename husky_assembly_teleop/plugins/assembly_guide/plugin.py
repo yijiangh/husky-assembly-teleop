@@ -36,9 +36,13 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
 - An action that carries its bar from a loading station shows Loading pose: the class of the bar's saved carry, and
   Plan carry again, which plans it again for a class the operator picks with the run's CDFM planner (`CarryReplan`)
   while the guide goes on.
-- The loading station is the robot's from the lab file, or the action's own: Save base on the drive to the loading
-  station keeps where the robot stands as that action's station (`save_station`; the process plugin holds it, the run
-  keeps it). The folder's station line says which; the parts are built again with it.
+- The loading station is one of the robot's named stations from the lab file, or a spot of the action's own. The
+  Station row picks one by name for the shown action, Save base on the drive to the loading station keeps where the
+  robot stands (`save_station`); the process plugin holds the pick, the run keeps it. With none picked the guide
+  chooses (`stations.py`): the nearest to the drive with the bar's target with room to wiggle, checked when the drive
+  to the station is shown and again before it is planned, the nearest unchecked until then. Its choice is kept like a
+  pick once that drive is sent, at its end or done, or a later part of the action starts: nothing moves the station
+  under a bar being loaded. The Loading pose folder's station line says which station, and who chose.
 - The process panel draws the shown action's travel to load and transfer with its bar's saved carry, as they run: the
   loading posture from the travel to load's end, the posture before insert from the transfer's (`request_saved_carry`).
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
@@ -72,7 +76,7 @@ from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
 from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ...shared.arm_planner_contract import ArmPlanRequest
-from ...shared.process_contract import Carry, station_text
+from ...shared.process_contract import OPERATOR, Carry, StationPick, pick_text, station_text
 from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
@@ -107,8 +111,9 @@ from ...ui.style import (BUSY, CURRENT, FAIL, OK, SECTION_CTRL, block, check_chi
                          chip_row, note, section, warning)
 from ...world.arm_reach import out_of_reach
 from ...world.checks import BAD, GOOD, INFO, PENDING, WARN, Check
-from ...world.lab import station_of
+from ...world.lab import stations_of
 from .kinds import KINDS, HandKind, Kind, description
+from .stations import StationChoice, choose, provisional, room_problems
 from .parts import (ARM_ARRIVED, DRIVE, EXECUTED, GRIPPER, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, PARK, REFUSED,
                     RETREAT, SERVO, WIGGLE, GuidePart, arm_arrived, base_arrived, floor_pose, schedule_parts)
 
@@ -151,6 +156,9 @@ REDO = "Redo from here"
 SAVE_BASE = "Save base"
 #: What Save base is called on the drive to the loading station: it keeps the action's own station there.
 SAVE_STATION = "Save base: station"
+#: The Station row: its options beside the robot's stations' names. AUTO: the guide chooses; CUSTOM, there only while
+#: it is in force: where the robot stood at Save base; NO_STATIONS, alone: the shown action loads at no station.
+AUTO_STATION, CUSTOM_STATION, NO_STATIONS = "Auto", "custom", "—"
 NAV_STYLE = f"<style>{step_buttons_css(44)}</style>"
 #: The parts the process panel draws at their movement's target (where the arms go); every other at its start.
 SHOWN_AT_TARGET = frozenset((MOVE, SERVO, INSERT, RETREAT))
@@ -224,6 +232,19 @@ class AssemblyGuidePlugin(HuskyPlugin):
         #: The actions that carry their bar from a loading station; the class Plan carry again asks for; the carry
         #: being planned again, or the last one; how that one ended, as a chip.
         self._carrying: frozenset[str] = frozenset()
+        #: Serial -> the robot's loading stations by name, as the lab file has them this tick (`follow`).
+        self._named: dict[str, dict[str, tuple[float, float, float]]] = {}
+        #: Each carried action's drive to its station and its drive with the bar, by index.
+        self._station_parts: dict[str, int] = {}
+        self._carry_parts: dict[str, int] = {}
+        #: Action -> the guide's own choice of a station, checked for room, while the action has none of its own;
+        #: the action whose choice is being checked; the action whose station drive was last shown with none.
+        self._choices: dict[str, StationChoice] = {}
+        self._choosing: str | None = None
+        self._choice_shown: str | None = None
+        #: Action -> the station in force when the guide last looked: its drive's result goes with it
+        #: (`_follow_stations`).
+        self._stations_seen: dict[str, tuple[float, float, float]] = {}
         self.loading_class = ANY_CLASS
         self._replan: CarryReplan | None = None
         self._replan_end: Check | None = None
@@ -332,6 +353,15 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                                  "in this run, and in runs that take its settings. On the drive to "
                                                  "the loading station: keep it as this action's own loading "
                                                  "station instead, where its bar is loaded. Press twice")
+                # ! Always there, so nothing below it moves: NO_STATIONS alone for an action that loads at none.
+                self._station_row = ChoiceRow(
+                    ctx, gui, "Station", (NO_STATIONS,), None, height=None,
+                    hint="Where the shown action's bar is loaded, among its robot's loading stations in the lab "
+                         "file. Auto: the guide chooses the nearest to the drive with the bar's target that has "
+                         "room to wiggle, and says which. A name: this action loads there, kept by the run. Pick it "
+                         "on the drive to the loading station, then Prepare drives there. custom shows while the "
+                         f"spot kept with {SAVE_STATION} is in force",
+                    on_choose=lambda option: self.pick_station(ctx, option))
             # * The shown part's chips, a line each: what it needs, how it stands now, its result; then what runs.
             self._chips = gui.add_html("")
             self._guide_line = gui.add_html("")
@@ -773,9 +803,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._carrying = frozenset()
             return
         # ! The loaded process by identity: comparing it would walk the whole process.
-        stations = {robot.serial: station for robot in ctx.config.robots
-                    if (station := station_of(ctx.config.data_directory, ctx.config.lab, robot.serial)) is not None}
-        key = (process.transfer_as_free, self.park_idle, stations, dict(process.stations))
+        self._named = {robot.serial: named for robot in ctx.config.robots
+                       if (named := stations_of(ctx.config.data_directory, ctx.config.lab, robot.serial))}
+        # * Which robots have a station decides the parts; which station each action loads at, `_follow_stations`.
+        key = (process.transfer_as_free, self.park_idle, frozenset(self._named))
         new = self._built is None or loaded is not self._built[0] or self._built[1:] != key
         if new and self._built is not None and self.procedure.running:
             return  # * Built again once what runs ends: its part's index must hold until then.
@@ -785,72 +816,214 @@ class AssemblyGuidePlugin(HuskyPlugin):
             if picked != (action, movement) and ctx.now() - at < SELECT_WAIT:
                 return
             self._asked = None
-            self._followed = picked
-        built = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle, *key[2:]) \
-            if new else []
-        moved = self._only_moved(loaded, key, built) if new else None
+            if not new:
+                self._followed = picked
         if new:
             if self._built is not None:
-                self._end_auto(ctx, "the parts were built again (a setting, a loading station or the process "
-                                    "changed): choose Auto again from the part to go on")
-            self._built = (loaded, *key)
-            self._loading.clear()
-            self._goal = self._basis = None
-        if moved is not None:
-            # * Only a loading station moved: the part shown stays shown, a pick made meanwhile is followed below.
-            self._restation(built, moved)
-        elif new:
-            self._followed = picked
+                self._end_auto(ctx, "the parts were built again (a setting or the process changed): choose Auto "
+                                    "again from the part to go on")
+            self._built, self._followed = (loaded, *key), picked
             self._names = {serial: robot.name for robot in loaded.process.robots.values()
                            if (serial := find_robot_serial(ctx.config.robots, robot.serial or ""))}
             self._outcomes.clear()
-            self.parts = built
+            self._loading.clear()
+            self._goal = self._basis = None
+            # * Built with any station of the robot: `_follow_stations` puts each drive on its action's.
+            self.parts = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle,
+                                        {serial: next(iter(named.values())) for serial, named in self._named.items()})
             self.serials = {action: serial_of(loaded, action, ctx.config.robots) for action in loaded.process.schedule}
             self._carrying = frozenset(part.action for part in self.parts if part.carrying)
+            self._carry_parts = {part.action: index for index, part in enumerate(self.parts) if part.carrying}
+            self._station_parts = {part.action: index for index, part in enumerate(self.parts)
+                                   if self.at_station(part)}
+            self._choices.clear()
+            self._stations_seen.clear()
+            self._choice_shown = None
             self._done.clear()
             self._skipped.clear()
             self._flagged.clear()
             self._reopened.clear()
+            self._follow_stations(ctx)
             self._show(ctx, self._part_of(ctx, *picked), select=False)
-            return
-        if picked != self._followed:
+        elif picked != self._followed:
             self._followed = picked
             self._end_auto(ctx, "a movement was picked in the process panel")
             self._show(ctx, self._part_of(ctx, *picked), select=False)
 
-    def _only_moved(self, loaded, key: tuple, built: list[GuidePart]) -> list[int] | None:
-        """The parts that go elsewhere in `built`, when that is all that changed: a loading station moved.
+    # --- --- --- --- --- THE LOADING STATION --- --- --- --- ---
 
-        Args:
-            loaded: The loaded process.
-            key: What `built` was built from, as `_built` keeps it after the process.
-            built: The parts built from them.
+    def _follow_stations(self, ctx: PluginContext) -> None:
+        """Keep each drive to a loading station on its action's station in force; not while a procedure runs.
+
+        A drive whose station changed is to do again: its result was for the station there was. The shown action's
+        open choice is told to the process plugin, for the base planner's Load: Station.
+        """
+        process = self._process(ctx)
+        for action, index in self._station_parts.items():
+            pose = self.station(ctx, action)
+            if pose is None:
+                continue
+            if self._stations_seen.get(action, pose) != pose:
+                self._done.discard(index)
+                self._skipped.discard(index)
+                self._reopened.discard(index)
+                self._flagged.pop(index, None)
+                self._flagged_by.pop(index, None)
+                self._outcomes.pop(index, None)
+            self._stations_seen[action] = pose
+            if self.parts[index].base != pose:
+                self.parts[index] = replace(self.parts[index], base=pose)
+        shown = self.part.action if self.part is not None else None
+        for action in [each for each in process.open_stations if each != shown or each in process.stations]:
+            process.request_open_station(action, None)
+        if shown in self._station_parts and shown not in process.stations and \
+                (choice := self.station_choice(ctx, shown)) is not None and \
+                process.open_stations.get(shown) != choice.pick:
+            process.request_open_station(shown, choice.pick)
+
+    def _follow_choice(self, ctx: PluginContext) -> None:
+        """Check the stations' room once the drive to a station with none picked is shown; not again while it stays."""
+        part = self.part
+        action = part.action if part is not None and self.at_station(part) and self._station_open(ctx, part.action) \
+            else None
+        if action != self._choice_shown:
+            self._choice_shown = action
+            if action is not None and not self.procedure.running:
+                self._check_station(ctx, action)
+
+    def _check_station(self, ctx: PluginContext, action: str) -> None:
+        """Choose an action's station again in a task of its own (`_choose_station`), unless that runs already."""
+        if self._choosing != action:
+            ctx.spawn("guide station choice", self._choose_station(ctx, action), survives_soft_stop=True)
+
+    async def _choose_station(self, ctx: PluginContext, action: str) -> StationChoice | None:
+        """Check the room to wiggle at each of the robot's stations now, and choose `action`'s (`stations.choose`).
+
+        Kept as the action's choice while it has no station of its own. On a worker: a mirror of the scene is built.
 
         Returns:
-            list[int] | None: Their indices; None when the parts are not the ones there are (another process or
-            setting, a station that came or went), so they are all new.
+            StationChoice | None: The choice; None for a robot without stations.
         """
-        if self._built is None or loaded is not self._built[0] or self._built[1:3] != key[:2] \
-                or len(built) != len(self.parts):
+        serial = self.serials.get(action)
+        named = self._named.get(serial, {})
+        if not named:
             return None
-        if any((old.action, old.kind, old.label, old.carrying) != (new.action, new.kind, new.label, new.carrying)
-               for old, new in zip(self.parts, built)):
-            return None
-        return [index for index, (old, new) in enumerate(zip(self.parts, built)) if old.base != new.base]
+        self._choosing = action
+        try:
+            carry = self._saved_carry(ctx, action)
+            # * The loading posture, the saved carry's first row; with no carry, the arms as they are.
+            joints = dict(carry.start) if isinstance(carry, SavedCarry) else None
+            problems = await ctx.run_in_thread(room_problems, ctx.scene.snapshot, serial, named, joints)
+        finally:
+            if self._choosing == action:
+                self._choosing = None
+        choice = choose(named, self._station_target(action), problems)
+        if self._station_open(ctx, action) and self._choices.get(action) != choice:
+            self._choices[action] = choice
+            (ctx.log_info if choice.room else ctx.log_warn)(
+                f"guide: {action} loads at {choice.name} {station_text(choice.pose)}: {choice.why}"
+                + (f" ({choice.detail})" if choice.detail and choice.room else ""))
+        return choice
 
-    def _restation(self, built: list[GuidePart], moved: list[int]) -> None:
-        """Take the parts that go elsewhere from `built` (`_only_moved`), each to do again; every other part stays.
+    def _station_target(self, action: str) -> tuple[float, float, float]:
+        """Where an action's drive with the bar goes: what its station should be near."""
+        return self.drive_base(self.parts[self._carry_parts[action]])
 
-        The part shown stays shown, and what the other parts' tries left stays theirs.
+    def _station_open(self, ctx: PluginContext, action: str) -> bool:
+        """Whether an action that loads at a station has none of its own yet: the guide's choice may still change."""
+        return action in self._station_parts and action not in self._process(ctx).stations
+
+    def station_choice(self, ctx: PluginContext, action: str) -> StationChoice | None:
+        """The guide's own choice for an action: the one checked for room, else the nearest, provisional.
+
+        None for an action that loads at no station.
         """
-        self.parts = [built[index] if index in moved else part for index, part in enumerate(self.parts)]
-        self._done.difference_update(moved)
-        self._skipped.difference_update(moved)
-        self._reopened.difference_update(moved)
-        for index in moved:
-            self._flagged.pop(index, None)
-            self._flagged_by.pop(index, None)
-            self._outcomes.pop(index, None)
+        named = self._named.get(self.serials.get(action), {})
+        if action not in self._carry_parts or not named:
+            return None
+        choice = self._choices.get(action)
+        if choice is not None and named.get(choice.name) == choice.pose:
+            return choice
+        return provisional(named, self._station_target(action))
+
+    def station_pick(self, ctx: PluginContext, action: str) -> StationPick | None:
+        """An action's loading station in force, and who chose it: its own, else the guide's choice.
+
+        None for an action that loads at no station: one of a robot without a station in the lab file, or with the
+        Transfer workaround on.
+        """
+        choice = self.station_choice(ctx, action)
+        if choice is None:
+            return None
+        return self._process(ctx).stations.get(action) or choice.pick
+
+    def station(self, ctx: PluginContext, action: str) -> tuple[float, float, float] | None:
+        """Where an action's loading station in force is (`station_pick`); None if it loads at none."""
+        pick = self.station_pick(ctx, action)
+        return None if pick is None else pick.pose
+
+    def _keep_choice(self, ctx: PluginContext, action: str) -> None:
+        """Make the guide's choice the action's own station, kept by the run: its drive was sent, or the bar is on.
+
+        Nothing for an action with a station of its own, or that loads at none.
+        """
+        if not self._station_open(ctx, action) or (choice := self.station_choice(ctx, action)) is None:
+            return
+        said = self._process(ctx).request_set_station(action, choice.pick)
+        if said.startswith("not set"):
+            return
+        part = self.parts[self._station_parts[action]]
+        self._record(ctx, "station chosen", part, station=choice.name, base=list(choice.pose), why=choice.why,
+                     detail=choice.detail)
+
+    def _station_refusal(self, ctx: PluginContext) -> str:
+        """Why the shown action's station may not be picked or saved now; "" when it may.
+
+        Not on another part than the drive to the station, not while a procedure runs or waits for Go (its drive
+        would go to the station there was), and not once the bar may be in the tools: it was loaded at the station
+        there was.
+        """
+        part, owner = self.part, self.owner
+        return ("no process: Load one in the Assembly tab" if part is None else
+                f"{part.label} is no drive to a loading station: {part.action} loads no bar at one (the Transfer "
+                f"workaround on, or no station of its robot in the lab file)" if part.action not in self._station_parts
+                else f"show {self.parts[self._station_parts[part.action]].label} first: the station is picked there"
+                if not self.at_station(part) else
+                f"{owner.label} {'waits for Go' if self.procedure.waiting else 'is running'}: Cancel it first"
+                if owner is not None else
+                f"{part.action}'s bar may be in the tools (placing it has a box ticked or is done): it was loaded at "
+                f"the station there is" if self._bar_placed(ctx, part.action) else "")
+
+    def pick_station(self, ctx: PluginContext, option: str) -> None:
+        """The Station row's press: a name makes that station the shown action's own; Auto lets the guide choose.
+
+        One press, nothing moves: Prepare then plans the drive there. Refused as Save base on the station drive is
+        (`_station_refusal`).
+        """
+        if why := self._station_refusal(ctx):
+            self._refuse(ctx, "Station", why)
+            return
+        part, process = self.part, self._process(ctx)
+        action = part.action
+        named = self._named.get(self.serials.get(action), {})
+        if option == AUTO_STATION:
+            if action in process.stations and (said := process.request_reset_station(action)).startswith("not reset"):
+                self._refuse(ctx, "Station", said.removeprefix("not reset: "))
+                return
+            self._choices.pop(action, None)
+            self._choice_shown = action
+            self._check_station(ctx, action)
+            self._record(ctx, "station auto", part)
+            ctx.log_info(f"guide: {action}: the guide chooses its loading station")
+        elif option in named:
+            said = process.request_set_station(action, StationPick(*named[option], option, OPERATOR))
+            if said.startswith("not set"):
+                self._refuse(ctx, "Station", said.removeprefix("not set: "))
+                return
+            self._record(ctx, "station picked", part, station=option, base=list(named[option]))
+        else:
+            self._refuse(ctx, "Station", f"{option} is where the robot stood at {SAVE_STATION}: press that to keep "
+                                         f"another spot, or pick a station by name")
 
     def _forget_redone(self, ctx: PluginContext) -> None:
         """Forget what was done in a new run, and in an action reopened (by the guide or the Assembly tab)."""
@@ -1182,6 +1355,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self.procedure.cancel()
             ctx.log_info(f"guide: {part.label}: Done drops its plan waiting for Go")
         self._reopened.discard(self.index)
+        if finished and self.at_station(part):
+            self._keep_choice(ctx, part.action)  # * the robot is at the station: its bar is loaded here
         if not self.is_done(ctx, part, self.index):
             self._done.add(self.index)
             if not finished:
@@ -1246,25 +1421,17 @@ class AssemblyGuidePlugin(HuskyPlugin):
         """Where a drive part goes: Rhino's base (`part.base`) moved by its action's base offset, if it has one.
 
         ! Use this, never `part.base`, for a DRIVE part; a PARK part's base is its parked pose, and the drive to a
-          loading station goes to the station the parts were built with (`station`).
+          loading station goes to its action's station in force (`station`), as it is now.
         """
-        if part.kind != DRIVE or self.at_station(part):
+        if self.at_station(part):
+            return self.station(self._ctx, part.action) or part.base
+        if part.kind != DRIVE:
             return part.base
         return self.process.drive_target(part.action, part.base)[0]
 
     def at_station(self, part: GuidePart) -> bool:
         """Whether a part is the drive to its action's loading station: the carried action's drive without the bar."""
         return part.kind == DRIVE and part.action in self._carrying and not part.carrying
-
-    def station(self, ctx: PluginContext, action: str) -> tuple[float, float, float] | None:
-        """An action's loading station: its own (`ProcessContract.stations`), else its robot's from the lab file.
-
-        None for a robot without a station in the lab file: an action's own counts only where the lab has one, as
-        the parts are built (`parts.action_parts`).
-        """
-        serial = self.serials.get(action)
-        lab = station_of(ctx.config.data_directory, ctx.config.lab, serial) if serial else None
-        return None if lab is None else self._process(ctx).stations.get(action, lab)
 
     def _save_key(self, part: GuidePart) -> str:
         """What Save base's second press is for on `part`: its action's station, or its base offset."""
@@ -1273,21 +1440,13 @@ class AssemblyGuidePlugin(HuskyPlugin):
     def save_station(self, ctx: PluginContext) -> None:
         """Save base on the drive to the loading station: keep where the robot stands as the action's own station.
 
-        On a second press. The parts are then built again with it: the drive counts as at its end, and the travel to
-        load, the wiggle and the bar happen there. Refused on any other part, while a procedure runs or waits for Go
-        (its drive would go to the station there was), and once the action's bar may be in the tools: it was loaded
-        at the station there was. The process plugin refuses a robot not live.
+        On a second press. The drive then counts as at its end, and the travel to load, the wiggle and the bar happen
+        there. Refused as a pick on the Station row is (`_station_refusal`); the process plugin refuses a robot not
+        live.
         """
-        part, owner = self.part, self.owner
+        part = self.part
         serial = self.serials.get(part.action) if part is not None else None
-        why = ("no process: Load one in the Assembly tab" if part is None else
-               f"{part.label} is no drive to a loading station: {part.action} loads no bar at one (the Transfer "
-               f"workaround on, or no station of its robot in the lab file)" if not self.at_station(part) else
-               f"{part.action} has no robot of its own" if serial is None else
-               f"{owner.label} {'waits for Go' if self.procedure.waiting else 'is running'}: Cancel it first"
-               if owner is not None else
-               f"{part.action}'s bar may be in the tools (placing it has a box ticked or is done): it was loaded at "
-               f"the station there is" if self._bar_placed(ctx, part.action) else "")
+        why = self._station_refusal(ctx) or ("" if serial is not None else f"{part.action} has no robot of its own")
         if why:
             self._refuse(ctx, SAVE_STATION, why)
             return
@@ -1380,11 +1539,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
         """Run one part through its layer; a part by Done then shows the next one. Any failure ends Auto."""
         self._ran = None
         self._record(ctx, "rehearse" if rehearse else "start", part)
+        if index >= self._station_parts.get(part.action, len(self.parts)) and not self.at_station(part):
+            # * A later part of an action that loads at a station: its bar is loaded where the guide chose.
+            self._keep_choice(ctx, part.action)
         try:
             forced, self._forced = self._forced is part, None
             if part.kind == DRIVE:
                 await self._drive(ctx, part, again=forced or index in self._flagged)
                 self._done.add(index)
+                if self.at_station(part):
+                    self._keep_choice(ctx, part.action)  # * at its end already: nothing was sent
                 self._flagged.pop(index, None)
             elif part.kind == PARK:
                 try:
@@ -1474,6 +1638,13 @@ class AssemblyGuidePlugin(HuskyPlugin):
         `again`: drive even when the base stands within the arrival tolerance (a drive flagged not good).
         """
         serial = self._acting(part)
+        if self.at_station(part):
+            if self._station_open(ctx, part.action):
+                # * The scene changes as the build goes on: which station has room is looked at now.
+                self.procedure.doing = "checking which station has room to wiggle"
+                await self._choose_station(ctx, part.action)
+            # * This drive's result is for the station it goes to now.
+            self._stations_seen[part.action] = self.station(ctx, part.action)
         if not again and self.at_end(ctx, part):
             # * Nothing to drive (a release starts where its jointing ended): planning from there would only refuse a
             #   start whose tools are still at the bar.
@@ -1486,9 +1657,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self.procedure.doing = "planning the drive"
             # ! A park goes to its own pose, never to the base saved for the action it makes room for; the drive to a
             #   loading station to the station, never moved by the action's base offset.
-            own = part.action in self._process(ctx).stations
-            goal, which = ((part.base, f"{part.action}'s own loading station" if own else "the loading station")
-                           if self.at_station(part) else
+            pick = self.station_pick(ctx, part.action) if self.at_station(part) else None
+            goal, which = ((pick.pose, f"the loading station {pick.name or f'of {part.action}'} ({pick.by})")
+                           if pick is not None else
                            self._process(ctx).drive_target(part.action, part.base) if part.kind == DRIVE else
                            (part.base, "its parked pose"))
             ctx.log_info(f"guide: {part.label}: to {which} x {goal[0]:+.3f} y {goal[1]:+.3f} "
@@ -1505,11 +1676,12 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                                       f"know; e-stop in hand, then Go.", "drive", [robot_id(serial)],
                                       waits=real or plan.warning and self.mode != GOD)
             if self.drive_base(part) != goal:
-                raise RuntimeError("the base target (a base offset kept or reset) changed while the drive waited for "
+                raise RuntimeError("the loading station (one picked or reset) changed while the drive waited for Go: "
+                                   "Prepare again" if self.at_station(part) else
+                                   "the base target (a base offset kept or reset) changed while the drive waited for "
                                    "Go: Prepare again")
-            if self.at_station(part) and self.station(ctx, part.action) != goal:
-                raise RuntimeError("the loading station (one kept or reset) changed while the drive waited for Go: "
-                                   "Prepare again")
+            # * Sent: the guide's choice is the action's own from here on, whatever the scene does.
+            self._keep_choice(ctx, part.action)
         sent_here = await self._commit(ctx, planner, plan, unknown, serial, "the drive")
         if not sent_here and not self.at_end(ctx, part):
             # * The panel's drive of this plan ended elsewhere (stopped, or replanned there): plan again from here.
@@ -2018,6 +2190,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self.follow(ctx)
         if self.part is None:
             return
+        if not self.procedure.running:
+            self._follow_stations(ctx)
+        self._follow_choice(ctx)
         self._forget_redone(ctx)
         self._tools_empty = {action for action in self._tools_empty if not self._bar_placed(ctx, action)}
         self._keep_outcome()
@@ -2207,23 +2382,28 @@ class AssemblyGuidePlugin(HuskyPlugin):
                     + chip_row("carry", chips) + note(escape(last)))
 
     def _station_chips(self, ctx: PluginContext, action: str, carry: SavedCarry | str) -> str:
-        """The Loading pose folder's station line: where an action's bar is loaded, the lab's station or its own.
+        """The Loading pose folder's station line: the station in force for an action, its pose and who chose.
 
-        With a warning when the saved carry's drive in was checked from another station.
+        With a chip while the guide checks the stations' room, and a warning when the saved carry's drive in was
+        checked from another station.
         """
-        station = self.station(ctx, action)
-        if station is None:
+        pick = self.station_pick(ctx, action)
+        if pick is None:
             return check_chip(Check("no station", WARN, "The lab file has no loading station of the action's robot"))
-        if action in self._process(ctx).stations:
-            chips = check_chip(Check(f"station of {action} {station_text(station)}", INFO,
-                                     f"{action}'s own loading station, x and y in metres and the yaw, in the lab "
-                                     f"frame ({SAVE_BASE} on the drive to the loading station); the run keeps it. "
-                                     f"The process panel's Reset station goes back to the lab file's"))
+        station, own = pick.pose, action in self._process(ctx).stations
+        choice = None if own else self.station_choice(ctx, action)
+        # * Short, what was passed over first: a hover is cut after a line or two.
+        if own and not pick.by_guide:
+            detail = f"Picked by the operator, kept by the run. Station › {AUTO_STATION}: the guide chooses"
+        elif own:
+            detail = (f"The guide's choice, kept by the run since its drive was sent or the bar went on. Station › "
+                      f"{AUTO_STATION} chooses again")
         else:
-            chips = check_chip(Check(f"station lab {station_text(station)}", INFO,
-                                     f"The robot's loading station from the lab file, x and y in metres and the yaw. "
-                                     f"To load this bar elsewhere: drive the robot there, show the drive to the "
-                                     f"loading station, {SAVE_BASE} twice"))
+            detail = (f"{choice.detail}. " if choice.detail else "") + (
+                "Open: checked again before its drive is planned, kept once that is sent")
+        chips = check_chip(Check(pick_text(action, pick), INFO if own or choice.room else WARN, detail))
+        if self._choosing == action:
+            chips += check_chip(Check("checking room", PENDING, "Checking where the wiggle has room"))
         checked = carry.station if isinstance(carry, SavedCarry) else None
         if checked is not None and math.hypot(checked[0] - station[0], checked[1] - station[1]) > STATION_NEAR:
             chips += check_chip(Check("carry from another station", WARN,
@@ -2415,6 +2595,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         save = SAVE_STATION if part is not None and self.at_station(part) else SAVE_BASE
         set_changed(self._save, disabled=part is None, label=again_label(save) if saving else save,
                     color=rgb(BUSY if saving else ACTION))
+        self._draw_station_row(ctx)
         finished = part is not None and self.is_done(ctx, part, self.index)
         manual = part is not None and self.kinds[part.kind].manual
         preparing = self._again_press.waiting(now) in (str(self.index), f"empty {self.index}")
@@ -2448,6 +2629,26 @@ class AssemblyGuidePlugin(HuskyPlugin):
         elif self._playing:
             self._preview.value = round(procedure.preview, 3)
         set_changed(self._preview, disabled=path is None)
+
+    def _draw_station_row(self, ctx: PluginContext) -> None:
+        """The Station row for the shown action: Auto and its robot's stations, the one in force filled.
+
+        Auto names the guide's choice while that is in force; custom is there while a spot kept with Save base is.
+        NO_STATIONS alone for an action that loads at no station.
+        """
+        part = self.part
+        pick = self.station_pick(ctx, part.action) if part is not None and part.action in self._station_parts \
+            else None
+        if pick is None:
+            self._station_row.set_options((NO_STATIONS,))
+            self._station_row.value = None
+            return
+        names = tuple(self._named.get(self.serials.get(part.action), {}))
+        chosen = AUTO_STATION if pick.by_guide else pick.name if pick.name in names else CUSTOM_STATION
+        options = (AUTO_STATION, *names, *((CUSTOM_STATION,) if chosen == CUSTOM_STATION else ()))
+        self._station_row.set_options(options, (f"{AUTO_STATION}: {pick.name}" if pick.by_guide else AUTO_STATION,
+                                                *options[1:]))
+        self._station_row.value = chosen
 
     @property
     def _hand(self) -> HandKind:
@@ -2579,7 +2780,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             html += warning(escape(f"Press {SAVE_STATION} again within {SECOND_PRESS_SECONDS:g} s: the loading "
                                    f"station of {part.action} here: {here}, where {self._who(serial)} stands, kept "
                                    f"by the run. Its travel to load, wiggle and bar happen here; every other action "
-                                   f"keeps the lab file's station."))
+                                   f"keeps its own."))
         elif self._save_press.waiting(now) == part.action:
             html += warning(escape(f"Press {SAVE_BASE} again within {SECOND_PRESS_SECONDS:g} s: "
                                    f"where {self._who(serial)} stands becomes {part.action}'s base offset from "

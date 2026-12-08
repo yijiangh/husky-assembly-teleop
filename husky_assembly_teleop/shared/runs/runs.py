@@ -86,6 +86,8 @@ GRASP_ROLL_RANGE = (-180.0, 180.0)
 #: An action's base offset from Rhino's: forward and left, mm, and turn, degrees (`RunSettings.base_offsets`).
 BASE_SHIFT_RANGE = (-500.0, 500.0)
 BASE_TURN_RANGE = (-180.0, 180.0)
+#: The name and picker of a station kept as a pose alone: a spot the operator saved (`StationPick`'s defaults).
+STATION_UNNAMED = ("", "operator, saved here")
 #: The free searches' ranges (`route_search.FreeSearch`): seconds and iterations per try, the joint step of the
 #: checks (rad), tries.
 PLAN_TIME_RANGE = (5.0, 600.0)
@@ -142,9 +144,10 @@ class RunSettings:
         base_offsets: Each action's start base moved from Rhino's, ((action, forward mm, left mm, turn degrees), ...),
             in the frame of Rhino's base as placed: where a drive to the action's start goes
             (`ProcessContract.base_offsets`).
-        stations: Each action's own loading station, ((action, x m, y m, yaw radians), ...), in the lab frame: where
-            the action's bar is loaded instead of at its robot's station from the lab file
-            (`ProcessContract.stations`). The build's placement does not move it.
+        stations: Each action's own loading station, ((action, x m, y m, yaw radians, name, by), ...), in the lab
+            frame: where the action's bar is loaded, the lab file's name for it ("" for a spot not in the file) and
+            who picked it, the operator or the guide (`ProcessContract.stations`, a `StationPick` each). The build's
+            placement does not move it. An action without one: the guide chooses.
     """
 
     insert_split_mm: float = 12.0
@@ -179,8 +182,9 @@ class RunSettings:
                                                         for hold, slide, roll in self.grasp_offsets))
         object.__setattr__(self, "base_offsets", tuple((str(action), float(forward), float(left), float(turn))
                                                        for action, forward, left, turn in self.base_offsets))
-        object.__setattr__(self, "stations", tuple((str(action), float(x), float(y), float(yaw))
-                                                   for action, x, y, yaw in self.stations))
+        object.__setattr__(self, "stations", tuple(
+            (str(action), float(x), float(y), float(yaw), str(name), str(by))
+            for action, x, y, yaw, name, by in (((*entry, *STATION_UNNAMED)[:6]) for entry in self.stations)))
 
     @property
     def grasp_offset_map(self) -> dict[str, tuple[float, float]]:
@@ -194,8 +198,8 @@ class RunSettings:
 
     @property
     def station_map(self) -> dict[str, tuple[float, float, float]]:
-        """dict: `stations` as action -> (x m, y m, yaw radians)."""
-        return {action: (x, y, yaw) for action, x, y, yaw in self.stations}
+        """dict: `stations` as action -> (x m, y m, yaw radians, name, by), a `StationPick`'s fields."""
+        return {action: tuple(pick) for action, *pick in self.stations}
 
     @property
     def placement_pose(self) -> Pose:

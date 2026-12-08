@@ -89,11 +89,13 @@ def base_offsets_problem(value: Any) -> str:
 
 
 def stations_problem(value: Any) -> str:
-    """What is wrong with a loading stations setting ([[action, x m, y m, yaw radians], ...]), or ""."""
+    """What is wrong with a loading stations setting ([[action, x m, y m, yaw radians, name, by], ...]), or ""."""
     try:
-        stations = [(str(action), float(x), float(y), float(yaw)) for action, x, y, yaw in value]
+        stations = [(str(action), float(x), float(y), float(yaw)) for action, x, y, yaw, *_who in value]
+        if any(len(each) > 6 for each in value):
+            raise ValueError
     except (TypeError, ValueError):
-        return f"the loading stations must be [action, x m, y m, yaw radians] each, not {value!r}"
+        return f"the loading stations must be [action, x m, y m, yaw radians, name, by] each, not {value!r}"
     for action, x, y, yaw in stations:
         if problem := station_problem((x, y, yaw)):
             return f"{action}'s loading station {problem}"

@@ -163,10 +163,11 @@ class DriveKind(Kind):
 
     #: The drive to the loading station: its goal, and how to pick a station of the action's own.
     station_goal = "Bring the robot to the loading station, where the bar is mounted on it."
-    station_todo = ("To load this bar somewhere else: drive the robot to where the bar should be loaded (Control › "
-                    "the robot › Base, or Plan › Base), show this part, then Save base twice: that pose is this "
-                    "action's own loading station, kept by the run. The process panel's Reset station goes back to "
-                    "the lab file's.",)
+    station_todo = ("To load this bar at another station: pick its name in the Station row above (Auto: the guide "
+                    "chooses the nearest with room to wiggle); then Prepare drives there.",
+                    "To load it at a spot that is no station: drive the robot there (Control › the robot › Base, or "
+                    "Plan › Base), show this part, then Save base twice: that pose is this action's own loading "
+                    "station, kept by the run.")
 
     def goal_of(self, part: GuidePart) -> str:
         """The loading station for the drive there, else the action's start."""
@@ -186,9 +187,9 @@ class DriveKind(Kind):
         """Where the base goes: Rhino's base, or moved by the action's base offset (Save base); or which station."""
         x, y, yaw = self.guide.drive_base(part)
         offset = self.guide.process.base_offsets.get(part.action)
-        if self.guide.at_station(part):
-            which = (f"{part.action}'s own station (Save base)" if part.action in self.guide.process.stations
-                     else "the lab file's station")
+        pick = self.guide.station_pick(ctx, part.action) if self.guide.at_station(part) else None
+        if pick is not None:
+            which = f"station {pick.name or f'of {part.action}'} · {pick.by}"
         else:
             which = offset_text(offset) if offset is not None else "Rhino's base"
         self._where.content = block(values(escape(f"target  x {x:+.3f} m  y {y:+.3f} m  "

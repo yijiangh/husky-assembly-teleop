@@ -347,11 +347,14 @@ def test_offsets_of_actions_changed_since_are_dropped(process):
 def test_a_loading_station_goes_with_its_actions_change_and_reads_back(process, robots):
     """A station of an action changed since is dropped, as its base offset; the run file holds the others."""
     hashes = file_hashes(process)[1]
-    stations = (("B1_J_joint", 2.45, -3.4, 2.88), ("B2_J_joint", -1.3, -1.9, 3.14))
+    stations = (("B1_J_joint", 2.45, -3.4, 2.88, "S8", "operator"),
+                ("B2_J_joint", -1.3, -1.9, 3.14, "S5", "guide: nearest with room"))
     settings = RunSettings(stations=stations)
+    assert RunSettings(stations=[["B1_J_joint", 2.45, -3.4, 2.88]]).stations == (
+        ("B1_J_joint", 2.45, -3.4, 2.88, "", "operator, saved here"),), "a pose alone: a spot the operator saved"
     kept, dropped = runs.settings_for(settings, {**hashes, "B2_J_joint": "older"}, hashes, process)
     assert kept.stations == stations[:1] and dropped == ["B2_J_joint's loading station"]
-    assert kept.station_map == {"B1_J_joint": (2.45, -3.4, 2.88)}
+    assert kept.station_map == {"B1_J_joint": (2.45, -3.4, 2.88, "S8", "operator")}
     run = new_run(process, robots, settings, now=NOW, transfer_as_free=True)
     info = read_run(run.folder).info
     assert info.settings.stations == stations and "stations" in info.settings_given

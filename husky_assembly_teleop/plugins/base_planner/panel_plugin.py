@@ -36,7 +36,7 @@ from ...plugin_api.plugin import register
 from ...shared.base_planner_contract import BasePlanRequest
 from ...shared.base_wiggle.store import JOINT_TOLERANCE
 from ...shared.collisions_contract import CollisionsContract
-from ...shared.process_contract import ProcessContract
+from ...shared.process_contract import ProcessContract, pick_text
 from ...shared.planner.planner_panel import PLAN_TAB, PlannerPanel, unknown_robots_chip
 from ...shared.planner.plan import Plan
 from ...ui.base_markers import Markers
@@ -50,7 +50,7 @@ from ...ui.style import (BUSY, FAIL, GAP, NONE, OK, SECTION_CTRL, block, check_c
 from ...robot_interface.base import live_report
 from ...world.clearance import ALL_ARMS, BASE_PLAN_DISTANCE, STOP_DISTANCE
 from ...world.kinematics import STOW_TOLERANCE, from_stow
-from ...world.lab import station_of
+from ...world.lab import stations_of
 from ...world.stand_ins import unknown_parts
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -123,8 +123,8 @@ class BasePlannerPanel(PlannerPanel):
                                            on_change=self._target_changed)
             load = gui.add_button_group("Load", ["Robot", "Park", "Station", "Step", "Task start", "Task target"],
                                         hint="Set the target to where the robot is now, to its parked pose, to its "
-                                             "loading station (where a bar is mounted on it; the selected action's "
-                                             "own, if it has one), to its base pose in "
+                                             "loading station for the action selected in the process plugin (where its "
+                                             "bar is mounted, as the guide's Station row says), to its base pose in "
                                              "the step selected in the process plugin, or to the task's start or "
                                              "target")
             # * Step filled in the target blue: the one pressed at every assembly step, among the outlined ones.
@@ -245,8 +245,9 @@ class BasePlannerPanel(PlannerPanel):
     def _load_target(self, ctx: PluginContext, label: str) -> None:
         """Set the target from the robot's current or parked pose, the process plugin's selected step, or the task.
 
-        Station: the robot's loading station from the lab file, or the selected action's own
-        (`ProcessContract.stations`) when that action is this robot's.
+        Station: the loading station in force for the selected action when that action is this robot's: its own
+        (`ProcessContract.stations`), else the guide's open choice (`open_stations`); else the robot's one station
+        from the lab file.
 
         Args:
             ctx: This plugin's context.
@@ -278,19 +279,25 @@ class BasePlannerPanel(PlannerPanel):
             self._say(f"target set to the parked pose of {short_serial(self.serial)}")
             return
         if label == "Station":
-            station = station_of(ctx.config.data_directory, ctx.config.lab, self.serial)
-            if station is None:
+            named = stations_of(ctx.config.data_directory, ctx.config.lab, self.serial)
+            if not named:
                 self._say(f"{short_serial(self.serial)} has no loading station in the lab file", FAIL)
                 return
-            # * The selected action's own station, if it is this robot's action and has one (the guide's Save base).
+            # * The selected action's station in force, if it is this robot's action: its own (picked, saved or
+            #   the guide's kept choice), else the choice the guide shows for it now.
             process: ProcessContract = ctx.require("process")
             selection = process.selection
             robot = selection.process.robots.get(selection.action.robot) if selection is not None else None
-            own = process.stations.get(selection.action.id) if robot is not None and find_robot_serial(
-                ctx.config.robots, robot.serial or "") == self.serial else None
-            self._target.set(*(own or station))
+            pick = None
+            if robot is not None and find_robot_serial(ctx.config.robots, robot.serial or "") == self.serial:
+                pick = process.stations.get(selection.action.id) or process.open_stations.get(selection.action.id)
+            if pick is None and len(named) > 1:
+                self._say(f"{short_serial(self.serial)} has {len(named)} loading stations ({', '.join(named)}): show "
+                          f"an action of it that loads a bar in the guide, whose Station row says which", FAIL)
+                return
+            self._target.set(*(pick.pose if pick is not None else next(iter(named.values()))))
             self._has_target = True
-            self._say(f"target set to {selection.action.id}'s own loading station" if own else
+            self._say(f"target set to {selection.action.id}'s {pick_text(selection.action.id, pick)}" if pick else
                       f"target set to the loading station of {short_serial(self.serial)}")
             return
 

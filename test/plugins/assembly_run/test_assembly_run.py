@@ -1471,7 +1471,7 @@ def test_the_grasp_offsets_are_kept_by_the_run_and_put_back_when_it_opens(tmp_pa
 def test_the_loading_stations_are_kept_by_the_run_and_put_back_when_it_opens(tmp_path):
     """Saved in the process plugin: in run.json and an event, put back after a restart; no pose in the lab: refused."""
     lab = Lab(tmp_path)
-    station = (2.45, -3.4, math.radians(165.0))
+    station = (2.45, -3.4, math.radians(165.0), "S8", "guide: nearest with room")
 
     async def scenario():
         plugin, process = await opened(lab)
@@ -1480,7 +1480,8 @@ def test_the_loading_stations_are_kept_by_the_run_and_put_back_when_it_opens(tmp
         await settle(plugin)
         run = plugin._run
         refused = []
-        for value in ([["B1_J_joint", 0.0, 0.0, 7.0]], [["B1_J_joint", 500.0, 0.0, 0.0]], [["B1_J_joint", 0.0, 0.0]]):
+        for value in ([["B1_J_joint", 0.0, 0.0, 7.0]], [["B1_J_joint", 500.0, 0.0, 0.0, "S8", "operator"]],
+                      [["B1_J_joint", 0.0, 0.0]]):
             plugin.request_settings(stations=value)
             refused.append(plugin._message)
         # * Reset in the panel: the run drops it too.
@@ -1498,7 +1499,7 @@ def test_the_loading_stations_are_kept_by_the_run_and_put_back_when_it_opens(tmp
     run, again, fresh, refused, dropped = asyncio.run(scenario())
     assert run is not None and all(message.startswith("Settings refused") for message in refused)
     assert "B1_J_joint's loading station must be within 100 m" in refused[0] and "yaw 7 rad" in refused[0]
-    assert "x 500 m" in refused[1] and "[action, x m, y m, yaw radians] each" in refused[2]
+    assert "x 500 m" in refused[1] and "[action, x m, y m, yaw radians, name, by] each" in refused[2]
     assert dropped == ()
     assert json.loads((run.folder / "run.json").read_text())["settings"]["stations"] == [["B1_J_joint", *station]]
     changes = [event["changes"] for event in read_events(run.folder) if event["event"] == "settings"]
@@ -1513,7 +1514,7 @@ def test_a_new_run_takes_no_loading_station_over(tmp_path):
 
     async def scenario():
         plugin, process = await opened(lab)
-        process.stations = {"B1_J_joint": (2.45, -3.4, 0.5)}
+        process.stations = {"B1_J_joint": (2.45, -3.4, 0.5, "", "operator, saved here")}
         plugin.update(lab.ctx)
         await settle(plugin)
         plugin.request_new_run()
