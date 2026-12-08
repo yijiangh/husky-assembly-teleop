@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import json
+import math
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -57,6 +58,7 @@ class FakeProcess:
         self.authored, self.placement, self.placements = self.loaded.process, Pose(), []
         self.grasp_offsets, self.grasp_requests = {}, []
         self.base_offsets, self.base_requests = {}, []
+        self.stations, self.station_requests = {}, []
 
     def request_placement(self, placement) -> None:
         """Place the build: a new placed process, the same authored one."""
@@ -68,6 +70,11 @@ class FakeProcess:
         """Note the base offsets."""
         self.base_requests.append(dict(offsets))
         self.base_offsets = dict(offsets)
+
+    def request_stations(self, stations) -> None:
+        """Note the loading stations."""
+        self.station_requests.append(dict(stations))
+        self.stations = dict(stations)
 
     def request_grasp_offsets(self, offsets) -> None:
         """Note the grasp offsets: a new process, the same authored one."""
@@ -1459,6 +1466,66 @@ def test_the_grasp_offsets_are_kept_by_the_run_and_put_back_when_it_opens(tmp_pa
     assert json.loads((run.folder / "run.json").read_text())["settings"]["grasp_offsets"] == [["B1_H", 20.0, -30.0]]
     assert again.view.settings.grasp_offset_map == {"B1_H": (20.0, -30.0)}
     assert fresh.grasp_requests == [{"B1_H": (20.0, -30.0)}]
+
+
+def test_the_loading_stations_are_kept_by_the_run_and_put_back_when_it_opens(tmp_path):
+    """Saved in the process plugin: in run.json and an event, put back after a restart; no pose in the lab: refused."""
+    lab = Lab(tmp_path)
+    station = (2.45, -3.4, math.radians(165.0))
+
+    async def scenario():
+        plugin, process = await opened(lab)
+        process.stations = {"B1_J_joint": station}
+        plugin.update(lab.ctx)
+        await settle(plugin)
+        run = plugin._run
+        refused = []
+        for value in ([["B1_J_joint", 0.0, 0.0, 7.0]], [["B1_J_joint", 500.0, 0.0, 0.0]], [["B1_J_joint", 0.0, 0.0]]):
+            plugin.request_settings(stations=value)
+            refused.append(plugin._message)
+        # * Reset in the panel: the run drops it too.
+        process.stations = {}
+        plugin.update(lab.ctx)
+        await settle(plugin)
+        dropped = plugin.view.settings.stations
+        process.stations = {"B1_J_joint": station}
+        plugin.update(lab.ctx)
+        await settle(plugin)
+        again, fresh = await opened(lab)
+        again.update(lab.ctx)
+        return run, again, fresh, refused, dropped
+
+    run, again, fresh, refused, dropped = asyncio.run(scenario())
+    assert run is not None and all(message.startswith("Settings refused") for message in refused)
+    assert "B1_J_joint's loading station must be within 100 m" in refused[0] and "yaw 7 rad" in refused[0]
+    assert "x 500 m" in refused[1] and "[action, x m, y m, yaw radians] each" in refused[2]
+    assert dropped == ()
+    assert json.loads((run.folder / "run.json").read_text())["settings"]["stations"] == [["B1_J_joint", *station]]
+    changes = [event["changes"] for event in read_events(run.folder) if event["event"] == "settings"]
+    assert [change["stations"] for change in changes] == [[["B1_J_joint", *station]], [], [["B1_J_joint", *station]]]
+    assert again.view.settings.station_map == {"B1_J_joint": station}
+    assert fresh.station_requests == [{"B1_J_joint": station}] and fresh.stations == {"B1_J_joint": station}
+
+
+def test_a_new_run_takes_no_loading_station_over(tmp_path):
+    """A station was picked for one run's bar: the new run loads every bar at the lab file's station again."""
+    lab = Lab(tmp_path)
+
+    async def scenario():
+        plugin, process = await opened(lab)
+        process.stations = {"B1_J_joint": (2.45, -3.4, 0.5)}
+        plugin.update(lab.ctx)
+        await settle(plugin)
+        plugin.request_new_run()
+        lab.ctx.t += 1.0
+        plugin.request_new_run()
+        await settle(plugin)
+        plugin.update(lab.ctx)
+        return plugin, process
+
+    plugin, process = asyncio.run(scenario())
+    assert plugin.view.settings.stations == () and process.stations == {} and process.station_requests[-1] == {}
+    assert any("loading stations not taken over" in line for line in lab.ctx.lines("info"))
 
 
 def test_a_placement_that_is_no_pose_is_refused(tmp_path):
