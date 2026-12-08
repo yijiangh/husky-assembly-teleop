@@ -22,8 +22,8 @@ from ...shared.movement_exec_contract import (BASE_PART, BY_HAND_PART, HANDOFF_P
                                               WITH_MOTION_PART, PartPlan)
 from ...shared.planner.planner_panel import CommitConfirm, unknown_robots_chip
 from ...shared.teleop.clearance_toggle import close_chip
-from ...shared.runs.runs import (CDFM_PLANNERS, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE, PLAN_TIME_RANGE,
-                                 PLAN_TRIES_RANGE, RunSettings)
+from ...shared.runs.runs import (CDFM_PLANNERS, PLAN_HELD_MARGIN_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE,
+                                 PLAN_TIME_RANGE, PLAN_TRIES_RANGE, RunSettings)
 from ...shared.assembly_tab.layout import (CHECK_ICON, EXEC_BAND, EXEC_ICON, GOAL_ICON, PLAN_ICON, PLAN_PLOTS_X,
                                            PLAN_SETTINGS_BAND, SETTINGS_BAND, STEP_BAND, plots_window)
 from ...shared.assembly_tab.plan_plots import PlanPlots
@@ -137,6 +137,13 @@ class StepsPanel:
             self._plan_swept = gui.add_checkbox("Swept check", default.plan_swept_check,
                                                 hint="Check a found path between its waypoints, 0.01 rad apart, "
                                                      "before taking it; off, the path is taken as the search found it")
+            self._plan_held_margin = gui.add_slider("Held margin mm", min=PLAN_HELD_MARGIN_RANGE[0],
+                                                    max=PLAN_HELD_MARGIN_RANGE[1], step=0.5,
+                                                    initial_value=default.plan_held_margin_mm,
+                                                    hint="What a held transfer's search keeps from everything, and "
+                                                         "what a saved carry's rows must keep to be used again: "
+                                                         "lower it where the way is narrow; the floor and a tool's "
+                                                         "own arm keep theirs")
             self._plan_cdfm = gui.add_dropdown("CDFM planner", options=list(CDFM_PLANNERS),
                                                initial_value=default.plan_cdfm_planner,
                                                hint="How a held transfer is planned (Transfer workaround off): birrt "
@@ -172,7 +179,8 @@ class StepsPanel:
         # The iterations and tries go as numbers: the run refuses one that is not whole, then makes it an int.
         settings = ((self._plan_time, "plan_max_time", float), (self._plan_iterations, "plan_max_iterations", float),
                     (self._plan_resolution, "plan_joint_resolution", float), (self._plan_tries, "plan_tries", float),
-                    (self._plan_swept, "plan_swept_check", bool), (self._plan_cdfm, "plan_cdfm_planner", str))
+                    (self._plan_swept, "plan_swept_check", bool), (self._plan_cdfm, "plan_cdfm_planner", str),
+                    (self._plan_held_margin, "plan_held_margin_mm", float))
         for widget, setting, kind in settings:
             widget.on_update(ctx.defer_value(setting, lambda value, setting=setting, kind=kind: ctx.require(
                 "assembly_run").request_settings(**{setting: kind(value)}), operator_only=True))
@@ -254,6 +262,7 @@ class StepsPanel:
             self._plan_resolution.value, self._plan_tries.value = settings.plan_joint_resolution, settings.plan_tries
             self._plan_swept.value = settings.plan_swept_check
             self._plan_cdfm.value = settings.plan_cdfm_planner
+            self._plan_held_margin.value = settings.plan_held_margin_mm
             if self._roadmap_typed is None:  # never over what is being typed
                 self._plan_roadmap.value = settings.plan_roadmap_root
         # * While planning, the free search's progress after "planning …": how far its two trees still are apart.

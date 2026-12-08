@@ -23,11 +23,12 @@ from ...shared.movement_exec_contract import step_running
 from ...shared.process_contract import station_problem
 from ...shared.process_scene.scene_bodies import live_ids
 from ...shared.runs.runs import (BASE_SHIFT_RANGE, BASE_TURN_RANGE, CDFM_PLANNERS, DONE, GRASP_CONTROLLERS,
-                                 GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE,
-                                 PLAN_TIME_RANGE, PLAN_TRIES_RANGE, PUSH_RANGE, SPIRAL_SECONDS_RANGE,
-                                 SPIRAL_TURNS_RANGE, SPLIT_RANGE, STIFFNESS_RANGE, Progress, RobotRecord, Run, RunError,
-                                 RunSettings, file_hashes, mark_done, new_run, read_run, record_event, record_movement,
-                                 save_info, save_progress, settings_for, stamp, with_current)
+                                 GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE, PLAN_HELD_MARGIN_RANGE, PLAN_ITERATIONS_RANGE,
+                                 PLAN_RESOLUTION_RANGE, PLAN_TIME_RANGE, PLAN_TRIES_RANGE, PUSH_RANGE,
+                                 SPIRAL_SECONDS_RANGE, SPIRAL_TURNS_RANGE, SPLIT_RANGE, STIFFNESS_RANGE, Progress,
+                                 RobotRecord, Run, RunError, RunSettings, file_hashes, mark_done, new_run, read_run,
+                                 record_event, record_movement, save_info, save_progress, settings_for, stamp,
+                                 with_current)
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.ids import IdMap
@@ -49,7 +50,8 @@ NUMBER_SETTINGS = {"insert_split_mm": ("the insert split", SPLIT_RANGE, "mm"),
                    "plan_max_time": ("the search's time per try", PLAN_TIME_RANGE, "s"),
                    "plan_max_iterations": ("the search's iterations", PLAN_ITERATIONS_RANGE, "whole iterations"),
                    "plan_joint_resolution": ("the search's joint resolution", PLAN_RESOLUTION_RANGE, "rad"),
-                   "plan_tries": ("the search's tries", PLAN_TRIES_RANGE, "whole tries")}
+                   "plan_tries": ("the search's tries", PLAN_TRIES_RANGE, "whole tries"),
+                   "plan_held_margin_mm": ("the held transfer's margin", PLAN_HELD_MARGIN_RANGE, "mm")}
 #: Each text setting with a fixed set of values: what a refusal calls it, and its values.
 CHOICE_SETTINGS = {"plan_cdfm_planner": ("the CDFM planner", CDFM_PLANNERS)}
 #: Each setting's type, its default's: a request is converted to it.
