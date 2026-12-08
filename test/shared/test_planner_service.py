@@ -175,6 +175,24 @@ def test_a_cancelled_search_settles_as_cancelled_and_stops_the_worker(how):
         assert seen == [True]
 
 
+def test_a_search_that_times_out_is_told_to_stop_and_the_next_request_runs():
+    """A search past its time limit fails the plan and sets the worker's abort flag, so the next plan does not wait."""
+    seen = []
+
+    def slow(abort):
+        seen.append(abort.wait(5.0))
+        return PlanResult(None)
+
+    async def scenario(planner, ctx):
+        first = await planner.request_plan(Request("alice"))
+        planner.work, planner.time_limit = (lambda abort: PlanResult(PATH)), 5.0
+        return first, await planner.request_plan(Request("alice"))
+
+    first, second = run(Planner(slow, 0.05), scenario)
+    assert first.state == "failed" and "timed out" in first.message
+    assert seen == [True] and second.state == "ready"
+
+
 def test_a_new_request_replaces_the_running_one():
     """The first search ends as cancelled, and only the second becomes the planner's plan."""
     def first_slow(abort):

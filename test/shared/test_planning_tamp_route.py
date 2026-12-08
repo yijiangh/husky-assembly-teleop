@@ -437,7 +437,7 @@ def test_the_search_settings_reach_tamps_free_search(purged, configs, mirrors, m
     """
     asked, answer = [], [None, {"failure_reason": "birrt_failed"}]
 
-    def plan(_planner, _state, goal, **options):
+    def plan(_planner, _state, goal, abort, **options):
         asked.append(options)
         return answer[0](goal) if callable(answer[0]) else answer[0], answer[1]
 
@@ -944,6 +944,72 @@ def test_abort_cancels_before_a_try(purged, configs, mirrors):
     route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_R_home"), design_scene(purged, "B20_R_home"),
                           configs, abort=abort, log=lambda _line: None)
     assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 0)
+
+
+@pytest.mark.slow
+def test_a_cancel_during_tamps_held_search_ends_the_plan_and_the_next_one_runs(purged, configs, mirrors, monkeypatch):
+    """The real tamp, cancelled while its search runs: the search's next collision check ends the plan, after one try.
+
+    The reason is "cancelled", and a plan that follows on the same mirror runs all its tries.
+    """
+    from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
+
+    abort, searches = threading.Event(), []
+
+    def search(**kwargs):
+        searches.append(kwargs["abort"])
+        abort.set()  # the operator's Cancel, while the search runs
+        kwargs["joint_collision_fn"](kwargs["start_conf"])
+        kwargs["debug_tree_out"].update(outcome="timeout")
+        return None, None
+
+    monkeypatch.setattr(core, "plan_pose_birrt", search)
+    transfer, snapshot, lines = step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"), []
+    route = plan_movement(_cindys(mirrors), purged, transfer, snapshot, configs, search=FreeSearch(), abort=abort,
+                          log=lines.append)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert searches == [abort] and not any("no path" in line for line in lines)
+    route = plan_movement(_cindys(mirrors), purged, transfer, snapshot, configs, search=FreeSearch(),
+                          abort=threading.Event(), log=lambda _line: None)
+    assert route.attempts == tamp_route.ATTEMPTS and route.result.reason.count("(tamp: timeout)") == route.attempts
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("found", [True, False])
+def test_a_held_transfer_cancelled_as_tamp_answers_is_never_a_plan(purged, configs, mirrors, monkeypatch, found):
+    """The flag set while tamp runs: the route fails "cancelled" after that try, whatever tamp answers, a path too."""
+    abort, calls = threading.Event(), []
+
+    def plan(_planner, state, **options):
+        calls.append(options["abort"])
+        abort.set()
+        goal = options["goal_conf"]
+        start = [float(state.robot_configuration[name]) for name in HELD_JOINTS]
+        return ([start, [float(value) for value in goal]], {}) if found else (None, {"failure_reason": "cancelled"})
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_J_transfer"),
+                          design_scene(purged, "B20_J_transfer"), configs, search=FreeSearch(), abort=abort,
+                          log=lambda _line: None)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert route.result.trajectory is None and calls == [abort]
+
+
+@pytest.mark.slow
+def test_a_cancel_during_tamps_free_search_ends_the_plan(purged, configs, mirrors, monkeypatch):
+    """The way home, cancelled while tamp's free search runs: tamp gets the flag, the plan fails after that try."""
+    abort, calls = threading.Event(), []
+
+    def plan(_planner, _state, _goal, **options):
+        calls.append(options["abort"])
+        abort.set()
+        return None, {"failure_reason": "cancelled"}
+
+    monkeypatch.setattr(route_search, "plan_free_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_R_home"), design_scene(purged, "B20_R_home"),
+                          configs, abort=abort, log=lambda _line: None)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert calls == [abort]
 
 
 @pytest.mark.slow
