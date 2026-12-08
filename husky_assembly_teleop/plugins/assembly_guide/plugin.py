@@ -73,7 +73,7 @@ from ...config import find_robot_serial, short_serial
 from ...plugin_api.concurrency import WaitTimeout
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
-from ...shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
+from ...shared.assembly_planning.joints import arm_joint_names, other_turn, turn_limits, unwrap_to_nearest
 from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ...shared.arm_planner_contract import ArmPlanRequest
 from ...shared.process_contract import OPERATOR, Carry, StationPick, pick_text, station_text
@@ -2072,8 +2072,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         In the live scene, which shows the part's movement (`_plan` waits for it): the process plugin puts that
         movement's bars and allowed contacts there. None leaves it to the motion planner: not a free move (a held
         transfer, a line), Ignore built bars (the live scene keeps them), the box off, or no target or joint goal in
-        the process. Auto and God search a path again before they give up, as the motion planner's. A support
-        approach's goal is the IK solution the pop-up's Next asked for (`ik_skip`); one past the first warns.
+        the process. Auto and God search a path again before they give up, as the motion planner's, every second
+        try with the long turns the other way round (`other_turn`). A support approach's goal is the IK solution the
+        pop-up's Next asked for (`ik_skip`); one past the first warns.
 
         Returns:
             tuple | None: The route, its basis, the timed path and whether the plan warns; or None.
@@ -2105,7 +2106,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         reference = {name: authored[name] for name in names if name in authored}
         skip = self.ik_skip(part)
         which = f", IK solution {skip + 1}" if skip else ""
-        goal_base = None
+        goal_base = other = None
         if part.routine in IK_GOALS:
             if any(arm.target is None for arm in spec.arms):
                 return None
@@ -2123,26 +2124,35 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 #   the arms now, as the motion planner's goals (`ik_goal`); the authored turn may cross the tool.
                 #   A shoulder lift never turns through pointing down (`turn_limits`).
                 robot = ctx.scene.snapshot.robots[robot_id(serial)]
-                goal = unwrap_to_nearest(goal, [robot.joints[name] for name in names],
-                                         *turn_limits(robot.model.urdf, names)).tolist()
+                now, limits = [robot.joints[name] for name in names], turn_limits(robot.model.urdf, names)
+                goal = unwrap_to_nearest(goal, now, *limits).tolist()
+                # * A joint turning about half a turn may be blocked that way and free the other way round (Cindy's
+                #   shoulder pan past the holding Belle, B42): every second try searches to that goal.
+                other = other_turn(goal, now, *limits)
             goal_base = ctx.kinematics.base_pose(serial)
         elif len(reference) == len(names):
             goal = [reference[name] for name in names]
         else:
             return None
+        ways = [goal] if other is None else [goal, other.tolist()]
         self.procedure.doing = f"planning {part.label} (arm planner{which})"
         snapshot = ctx.scene.snapshot
-        goals = [tuple(float(value) for value in goal[6 * index:6 * index + 6]) for index in range(len(arms))]
-        request = ArmPlanRequest(serial, arms[0], goals[0], also=tuple(zip(arms[1:], goals[1:])))
-        plan = await planner.request_plan(request)
+
+        def request() -> ArmPlanRequest:
+            """The search to `goal`, both arms' in one."""
+            goals = [tuple(float(value) for value in goal[6 * index:6 * index + 6]) for index in range(len(arms))]
+            return ArmPlanRequest(serial, arms[0], goals[0], also=tuple(zip(arms[1:], goals[1:])))
+
+        plan = await planner.request_plan(request())
         tries = 1
         # * A free search is random: Auto and God plan again before they give up, as the operator would.
         while plan.state != "ready" and self.mode != OFF and tries < AUTO_PLAN_TRIES:
+            goal = ways[tries % len(ways)]
             tries += 1
             ctx.log_info(f"guide: no plan for {part.label} ({plan.message}); planning again, try {tries} of "
-                         f"{AUTO_PLAN_TRIES}")
+                         f"{AUTO_PLAN_TRIES}" + (", the long turns the other way round" if goal is not ways[0] else ""))
             self.procedure.doing = f"planning {part.label} again ({tries}/{AUTO_PLAN_TRIES}, arm planner)"
-            plan = await planner.request_plan(request)
+            plan = await planner.request_plan(request())
         if plan.state != "ready":
             if plan.state != "cancelled":
                 self._offer_choice(ctx, part, plan.message)

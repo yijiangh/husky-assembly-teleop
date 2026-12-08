@@ -11,7 +11,7 @@ from repo_paths import DATA
 from husky_assembly_teleop.config import robot_config_from_serial
 from husky_assembly_teleop.shared.assembly_planning.joints import (arm_joint_names, arm_of_flange, arm_of_joint,
                                                                    arm_side, joint_limits, outside_limits,
-                                                                   turn_limits, unwrap_to_nearest)
+                                                                   other_turn, turn_limits, unwrap_to_nearest)
 
 
 def test_a_whole_turn_is_taken_off():
@@ -67,6 +67,14 @@ def test_a_shoulder_lift_never_unwraps_through_pointing_down():
     assert np.degrees(goal) == pytest.approx([-185.1, 183.5])
     assert limits[0][0] == pytest.approx(-1.5 * pi) and limits[1][0] == pytest.approx(0.5 * pi)
     assert limits[0][1] == pytest.approx(-4 / 3 * pi) and limits[1][1] == pytest.approx(4 / 3 * pi), "URDF's own"
+
+
+def test_other_turn_takes_a_long_turn_the_other_way_round_within_limits():
+    """B42's transit: Cindy's pan turns +173 deg past Belle, -187 deg is free; the elbow (±180 deg) has no other."""
+    start, goal = np.radians([79.9, 160.7, -99.0]), np.radians([252.9, -101.8, -220.8])
+    limits = np.radians([-360.0, -180.0, -360.0]), np.radians([360.0, 180.0, 360.0])
+    assert np.degrees(other_turn(goal, start, *limits)) == pytest.approx([-107.1, -101.8, -220.8])
+    assert other_turn(goal[1:], start[1:], limits[0][1:], limits[1][1:]) is None, "no joint with another way"
 
 
 def test_continuous_joint_has_no_limits(tmp_path):
