@@ -3,7 +3,7 @@
 import math
 import threading
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from html import unescape
 from types import SimpleNamespace
 
@@ -15,7 +15,7 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.plugins.base_planner import search as search_module
 from husky_assembly_teleop.plugins.base_planner.algorithms import Debug
 from husky_assembly_teleop.plugins.base_planner.algorithms import lattice as lattice_module
-from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice
+from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice, Settings
 from husky_assembly_teleop.plugins.base_planner.algorithms.rrt_arcs import RrtArcs
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
 from husky_assembly_teleop.plugins.base_planner.path import steer, timed_path
@@ -58,16 +58,17 @@ HOLDS = Holding(wiggle(), "", math.radians(0.4))
 MOVED = Holding(wiggle(), "the arms moved since the last wiggle (right elbow 12° off)", math.radians(12.0))
 
 
-def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=()) -> SimpleNamespace:
+def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=(), panel=None) -> SimpleNamespace:
     """Plan a short drive for Cindy with the lattice stubbed to find TURN; `holding` from a fake base_wiggle plugin.
 
-    `settings` go with the request.
+    `settings` go with the request; `panel` are the settings the panel shows (None: no panel).
 
     Returns:
         SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; and the
             model), and the search.
     """
     planner, seen, measured, models, asked = BasePlannerPlugin(), [], [], [], []
+    planner.panel_settings = None if panel is None else lambda label: dict(panel)
     if holding is not None:
         lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
             holding=lambda ctx, serial: asked.append(serial) or holding)
@@ -166,6 +167,36 @@ def test_drive_settings_are_the_defaults_a_drive_is_planned_with_and_the_wiggles
     assert planner.drive_settings(lab.ctx, serial) == {**defaults, "x_icr": pytest.approx(X_ICR)}
     lab.ctx.plugins["base_wiggle"] = SimpleNamespace(holding=lambda ctx, serial: MOVED)
     assert planner.drive_settings(lab.ctx, serial)["x_icr"] is None
+
+
+@pytest.mark.safety
+def test_a_drive_asked_without_settings_is_planned_with_the_panels_and_its_line_says_which(monkeypatch):
+    """The guide's drives follow the panel's settings, and so do `drive_settings` (Plan carry again)."""
+    lab, panel = RobotLab(), {**asdict(Settings()), "margin": 0.1, "lead": 1.0, "x_icr_spread": 0.03}
+    found = search_for_cindy(lab, None, monkeypatch, panel=panel)
+    assert (found.settings.lead, found.settings.x_icr_spread, found.settings.margin) == (1.0, 0.03, 0.1)
+    assert "; planned with xICR ± 0.03 m, lead 1.00 m" in found.message
+    driven = found.planner.drive_settings(lab.ctx, found.config.serial)
+    assert (driven["lead"], driven["x_icr_spread"], driven["narrow_margin"]) == (1.0, 0.03, 0.05)
+
+
+@pytest.mark.safety
+def test_a_requests_own_settings_win_over_the_panels(monkeypatch):
+    """A value the request brings is kept, whatever the panel shows."""
+    panel = {**asdict(Settings()), "margin": 0.1, "lead": 1.0, "x_icr_spread": 0.03}
+    found = search_for_cindy(RobotLab(), None, monkeypatch, settings=(("lead", 0.2), ("x_icr_spread", 0.05)),
+                             panel=panel)
+    assert (found.settings.lead, found.settings.x_icr_spread) == (0.2, 0.05)
+    assert "; planned with lead 0.20 m" in found.message and "xICR ±" not in found.message
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("panel", [None, {**asdict(Settings()), "margin": 0.1}])
+def test_a_panel_at_its_defaults_changes_nothing(panel, monkeypatch):
+    """With the panel untouched, or no panel, a drive is planned with the defaults and its line names no setting."""
+    found = search_for_cindy(RobotLab(), None, monkeypatch, panel=panel)
+    assert replace(found.settings, follower_model="") == replace(Settings(), margin=0.1)
+    assert "planned with" not in found.message
 
 
 @pytest.mark.safety

@@ -156,6 +156,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._debug: Debug | None = None
         #: The panel's Debug view box: while ticked, every search records, whoever asked for it (e.g. the guide).
         self.debug_view = False
+        #: The panel's settings widgets by algorithm label, set by the panel: a request plans with them where it
+        #: brings no value of its own, whoever asked (e.g. the guide). None without a panel: the defaults.
+        self.panel_settings: Callable[[str], dict[str, Any]] | None = None
         # The ready plan's setup, planning time and recorded folder (None if not recorded), for its run.
         self._plan_record: dict | None = None
         # The ready plan's path and the joints it was planned with, for `stale_reason`; `forget` drops them.
@@ -185,6 +188,8 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             return Search(label=f"plan {short_serial(serial)}", message=f"planning for {short_serial(serial)}…",
                           work=lambda: PlanResult(None, reason, 0.0), time_limit=WAIT_MARGIN,
                           accepted=lambda _result: ("", False))
+        # * Settings off their defaults go in the plan's line: a changed panel setting is never silent.
+        changed = _changed_note(settings, self._defaults(algorithm))
         debug = Debug(on=request.debug or self.debug_view)
         # * Take the snapshot here, on the main thread; the worker syncs from it.
         # * The robot is planned as it is: its arms, and what it holds.
@@ -282,7 +287,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}"
                        if wiggle is not None and wiggle.holds else "")
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
-                    f"{stand_ins}{shift}{wiggled}{close_note(path, settings.margin)}"), \
+                    f"{stand_ins}{shift}{wiggled}{changed}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,
@@ -521,7 +526,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                 "x_icr_spread": settings.x_icr_spread, "x_icr": wiggle.wiggle.estimate.x_icr if wiggled else None}
 
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
-        """The request's algorithm (the default for "") and its default settings with the request's values.
+        """The request's algorithm (the default for "") and its settings: the panel's, with the request's values.
 
         Raises:
             ValueError: If the algorithm or a setting is unknown.
@@ -531,10 +536,17 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         if algorithm is None:
             raise ValueError(f"unknown algorithm {label!r}")
         try:
-            # * Without a margin, the one the panel starts at: every caller plans the same way.
-            return algorithm, replace(algorithm.settings(), **{"margin": BASE_PLAN_DISTANCE, **dict(request.settings)})
+            # * What the request leaves out is the panel's, so every caller plans the same way; a panel left alone
+            #   holds the defaults, as does a monitor without one.
+            panel = self.panel_settings(label) if self.panel_settings is not None else {}
+            return algorithm, replace(self._defaults(algorithm), **{**panel, **dict(request.settings)})
         except TypeError as error:
             raise ValueError(f"bad settings for {label}: {error}") from None
+
+    @staticmethod
+    def _defaults(algorithm: Algorithm) -> Any:
+        """The algorithm's default settings at the margin the panel starts at."""
+        return replace(algorithm.settings(), margin=BASE_PLAN_DISTANCE)
 
     def _path_check(self, ctx: PluginContext, serial: str, sent_id: int, sent_at: float) -> Check:
         """How `serial`'s follower does with path `sent_id`, sent at ROS time `sent_at`."""
@@ -570,6 +582,20 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
 def wiggle_mode(path: BasePath) -> str:
     """How a path planned with a wiggle drives: WIGGLE_MODEL if it goes out with the wiggle's model, else OWN_MODEL."""
     return WIGGLE_MODEL if path.follower_model is not None else OWN_MODEL
+
+
+#: How a setting off its default reads in a plan's line, by name; others read "name value".
+CHANGED_TEXT = {"x_icr_spread": "xICR ± {:.3g} m", "lead": "lead {:.2f} m", "margin": "margin {:.3g} m",
+                "narrow_margin": "narrow margin {:.3g} m", "turn_weight": "turn cost {:.1f} m/rad",
+                "curves": "curves {}"}
+
+
+def _changed_note(settings, defaults) -> str:
+    """The settings that differ from `defaults`, as "; planned with xICR ± 0.03 m, lead 1.00 m"; "" for none."""
+    theirs, usual = asdict(settings), asdict(defaults)
+    changed = [CHANGED_TEXT.get(name, name.replace("_", " ") + " {}").format(value)
+               for name, value in theirs.items() if value != usual[name]]
+    return f"; planned with {', '.join(changed)}" if changed else ""
 
 
 def _steering_efficiency(settings) -> float:

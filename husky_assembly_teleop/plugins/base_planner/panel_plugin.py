@@ -105,6 +105,8 @@ class BasePlannerPanel(PlannerPanel):
         # * The planner itself, only for what this panel alone shows: the debug record, the sent path and its run,
         #   and the PyBullet window. Everything else goes through `self._api`.
         self._planner = ctx.require(self.planner)
+        # * The settings shown here are every caller's: a drive asked without settings (the guide's) plans with them.
+        self._planner.panel_settings = self._settings_of
         self._collisions: CollisionsContract = ctx.require("collisions")
         serials = [robot.serial for robot in ctx.config.robots]
         if not serials:
@@ -322,12 +324,15 @@ class BasePlannerPanel(PlannerPanel):
 
     # --- --- --- --- --- PLANNER PANEL --- --- --- --- ---
 
+    def _settings_of(self, label: str) -> dict:
+        """The settings the panel shows for the algorithm `label`, its Margin slider's value with them."""
+        algorithm = next(algorithm for algorithm in self._algorithms if algorithm.label == label)
+        return {**asdict(algorithm.settings()), "margin": float(self._margin.value)}
+
     def make_request(self, ctx: PluginContext) -> BasePlanRequest:
         """The chosen robot, target, algorithm and its settings (margin from the panel), task and recording inputs."""
-        algorithm = next(algorithm for algorithm in self._algorithms if algorithm.label == self._algorithm.value)
-        task = str(self._task.value)
-        settings = {**asdict(algorithm.settings()), "margin": float(self._margin.value)}
-        return BasePlanRequest(self.serial, tuple(float(value) for value in self._target.pose), algorithm.label,
+        task, settings = str(self._task.value), self._settings_of(self._algorithm.value)
+        return BasePlanRequest(self.serial, tuple(float(value) for value in self._target.pose), self._algorithm.value,
                                tuple(settings.items()), debug=bool(self._debug_on.value),
                                task=None if task == NO_TASK else task, record=bool(self._recording.value),
                                experiment=str(self._experiment.value))
