@@ -1,5 +1,5 @@
 """
-The wiggle on a robot: check its sweep, send its commands open loop every tick, record it, estimate the turning centre.
+The wiggle on a robot: check its sweep, send its commands every tick, record it, estimate the turning centre.
 
 Any plugin may run it inside one of its tasks (`run_wiggle`); the arms keep their pose throughout. A run is saved in the
 wiggle's own recordings folder (`save_run`), with or without its recording.
@@ -34,7 +34,7 @@ from ...world.stand_ins import with_stand_ins
 from ..assembly_planning.joints import arm_joint_names
 from ..planner.planner_service import PlannerService
 from ..recordings.runs import run_folder, save_recording, write_description
-from .wiggle import WiggleEstimate, WiggleSettings, command_at, estimate, ideal_poses
+from .wiggle import WiggleEstimate, WiggleSettings, estimate, ideal_poses
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.scene import Scene
@@ -45,8 +45,12 @@ if TYPE_CHECKING:
 
 #: Seconds recorded after the last command, so the ramp-down is in the record.
 RAMP_DOWN = 1.0
+#: Seconds a Husky turns on after the command that stops it, measured on Cindy at 15 and 23°/s: a turn ends this long,
+#: at the commanded rate, before its heading. A robot turning faster than commanded passes the heading by the rest.
+COAST = 0.2
 #: The sweep is checked further each way than the angle, by this share of it and this angle (radians): room for a
-#: robot that turns up to ~15 % faster than commanded. A run that turns past it is stopped (`checked_angle`).
+#: turn that coasts past its heading or loses its pose for a moment. A run that turns past it is stopped
+#: (`checked_angle`).
 SLACK_SHARE, SLACK = 0.2, math.radians(5.0)
 #: The farthest a Husky's turning centre is taken to lie from its tracked point, metres.
 MAX_CENTRE = 0.2
@@ -230,34 +234,41 @@ def save_run(recordings: Path, run: WiggleRun, file_format: str = "npz", recordi
 
 
 async def _drive(ctx: PluginContext, base: BaseInterface, settings: WiggleSettings) -> str:
-    """Send the schedule's command every tick until its end: "done", or why it ended early.
+    """Send the schedule's command every tick, each turn until its heading is measured: "done", or why it ended early.
 
-    Open loop, but the measured heading may not leave the sweep checked (`checked_angle` each way): turning lost early
-    on, e.g. to a stall, is not made up, so the later legs would carry the robot past it.
+    A turn ends COAST short of its heading (left by the angle, right by the angle, back at the start) or after its
+    scheduled time, whichever comes first: a robot turning faster than commanded turns no further, one that stalls
+    still ends. The measured heading may never leave the sweep checked (`checked_angle` each way).
 
     Raises:
         MotionRefused: If the robot is soft stopped or its lease lost.
     """
-    start, limit = ctx.now(), checked_angle(settings)
-    turned, previous = 0.0, None
-    while (elapsed := ctx.now() - start) < settings.duration:
-        if base.state.estopped:
-            return "aborted: the e-stop is engaged"
-        if lost := pose_lost(base.mocap_id, base.state, ctx.now()):
-            # * Open loop, but the clearance and the heading limit need the pose.
-            return f"aborted: mocap lost ({lost})"
-        yaw = yaw_from_xyzw(base.state.orientation)
-        turned += 0.0 if previous is None else math.remainder(yaw - previous, 2 * math.pi)
-        previous = yaw
-        if abs(turned) > limit:
-            return (f"aborted: turned {math.degrees(turned):.0f}° from the start, past the checked "
-                    f"±{math.degrees(limit):.0f}°")
-        if following := _following(ctx, base):
-            return f"aborted: {following}"
-        if not base.send_twist(*command_at(settings, elapsed)):
-            problem = base.controllers.running_problem(PLATFORM_VELOCITY_CONTROLLER)
-            return f"not driven: {problem or 'the base refused the twist'}"
-        await ctx.next_tick()
+    limit = checked_angle(settings)
+    turned, previous, goal, end = 0.0, None, 0.0, ctx.now()
+    for length, w in settings.schedule:
+        goal += length * w
+        end += length
+        while ctx.now() < end:
+            if base.state.estopped:
+                return "aborted: the e-stop is engaged"
+            if lost := pose_lost(base.mocap_id, base.state, ctx.now()):
+                # * The clearance, the turns' ends and the heading limit need the pose.
+                return f"aborted: mocap lost ({lost})"
+            yaw = yaw_from_xyzw(base.state.orientation)
+            turned += 0.0 if previous is None else math.remainder(yaw - previous, 2 * math.pi)
+            previous = yaw
+            if abs(turned) > limit:
+                return (f"aborted: turned {math.degrees(turned):.0f}° from the start, past the checked "
+                        f"±{math.degrees(limit):.0f}°")
+            if following := _following(ctx, base):
+                return f"aborted: {following}"
+            if w and (goal - turned) * math.copysign(1.0, w) <= COAST * settings.rate:
+                end = ctx.now()  # * the stand after it starts now
+                break
+            if not base.send_twist(0.0, w):
+                problem = base.controllers.running_problem(PLATFORM_VELOCITY_CONTROLLER)
+                return f"not driven: {problem or 'the base refused the twist'}"
+            await ctx.next_tick()
     return "done"
 
 

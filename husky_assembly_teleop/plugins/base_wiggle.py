@@ -93,7 +93,7 @@ class BaseWigglePlugin(HuskyPlugin):
             self._angle = gui.add_number("Angle °", 45.0, min=5.0, max=90.0, step=5.0,
                                          hint="Turned each way from where the robot stands")
             self._rate = gui.add_number("Turn rate °/s", 15.0, min=5.0, max=30.0, step=1.0,
-                                        hint="Commanded turn rate, open loop")
+                                        hint="Commanded turn rate; each turn ends at its measured heading")
             self._record = gui.add_checkbox("Record", initial_value=not problem, disabled=bool(problem),
                                             hint=problem or f"Keep each run's recording, and the runs not done, in "
                                                             f"the Drive's {RECORDING_FOLDER}/<robot>/; every wiggle "
