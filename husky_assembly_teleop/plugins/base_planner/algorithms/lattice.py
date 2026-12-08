@@ -14,7 +14,8 @@ Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they f
 - Narrow passages: moves may come as close as the narrow margin where the margin does not fit; the cost map makes
   such places dear, and the single move and the shortening keep the margin. The planner plugin slows the path there.
 - Searches from the tighter end first, then the other way, each with TIME_LIMIT (so up to twice it in all): a search
-  that starts in a narrow place is already lined up with it.
+  that starts in a narrow place is already lined up with it. A path refused as followed is searched again within
+  that time, with a longer drive in (LONG_LEAD), then without that drive in.
 """
 
 from __future__ import annotations
@@ -59,6 +60,8 @@ TURNS = (2.5, 5.0, 7.5, 15.0, 30.0, 45.0, 90.0, 135.0, 180.0)
 #: the follower may circle the end of a shorter drive for ever (crl_husky pure pursuit, simulated: `follow.followed`).
 BIG_TURN = 45.0
 MIN_DRIVE = 0.3
+#: A path refused as followed is searched again with this straight drive onto the target, metres (`plan`).
+LONG_LEAD = 1.0
 #: A move costs the metres driven, REVERSE_WEIGHT more per metre backwards, CURVE_WEIGHT per radian turned while
 #: driving, the turn weight per radian turned on the spot plus STOP, and STOP per change of direction.
 TURN_WEIGHT = 0.6   # m/rad
@@ -274,14 +277,20 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
         result = _plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, stuck,
                            followed_in=followed_in)
         if result.path is None and followed_in and not abort.is_set():
-            # * The path found drove in from one side and the follower, as simulated, hits something on it: the other
-            #   finish may well be clear, the other drive in or the target itself without one (B21 beside B20).
-            #   Searched again without that drive in, in the time left.
-            debug.note(f"search {side} again, without the drive in {followed_in[0]}: refused as followed")
-            again = _plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, [],
-                              skip=tuple(followed_in))
-            if again.path is not None:
-                result = again
+            # * The path found drove in from one side and the follower, as simulated, hits something on it. Searched
+            #   again in the time left: first with a longer drive in, for half of that time, where the follower
+            #   settles after the turn onto it before it is close (B25 beside B20); then without that drive in, as
+            #   the other finish may well be clear, the other drive in or the target itself without one (B21 beside
+            #   B20).
+            retries = [(replace(settings, lead=LONG_LEAD), ())] if settings.lead < LONG_LEAD else []
+            for retry, skip in (*retries, (settings, tuple(followed_in))):
+                how = f"without the drive in {skip[0]}" if skip else f"with a drive in of {LONG_LEAD:g} m"
+                debug.note(f"search {side} again, {how}: refused as followed")
+                until = deadline if skip else (time.time() + deadline) / 2.0
+                again = _plan_one(world, own, start, goal, abort, retry, debug, until, backwards, [], skip=skip)
+                if again.path is not None:
+                    result = again
+                    break
         if result.path is not None or abort.is_set():
             return PlanResult(result.path, result.reason, time.time() - started, hit=result.hit, direct=result.direct)
         details.append(f"{side}: {result.detail or result.reason}")

@@ -1029,6 +1029,37 @@ def test_a_transfer_that_finds_no_path_plans_the_same_goal_again_in_auto_only(mo
         assert len({request.goals for request in planner.requests}) == 1
 
 
+def test_a_transfer_without_a_path_tries_a_long_turn_the_other_way_round(monkeypatch):
+    """Cindy's transfer, a pan 170° from its goal: Auto's second search goes -190° to it, the third as the first."""
+    pan = "right_ur_arm_shoulder_pan_joint"
+    names = [name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm)]
+
+    def pans(turned: float) -> tuple[list[float], float]:
+        """The pan's goal in each search Auto asks for when IK turns it by `turned`, and the pan now."""
+        lab = Guide(monkeypatch, "B21_J_transfer")
+        lab.guide.mode = AUTO
+        planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=False, turned={pan: turned})
+
+        async def plan():
+            await lab.ticks()
+            part = next(each for each in lab.guide.parts if each.movement == "B21_J_transfer" and each.kind != DRIVE)
+            loaded = lab.run.view.process
+            step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+            return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+        now = lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[pan]
+        return [request.goals[names.index(pan)] for request in planner.requests], now
+
+    # * First where the goal has the pan; then IK answers it 170° from the arm now, on the side with room for both.
+    (authored, *_), now = pans(0.0)
+    long_turn = np.radians(170.0) * (1.0 if now > 0.0 else -1.0)
+    goals, _ = pans(now + long_turn - authored)
+    other = now + long_turn - np.sign(long_turn) * 2 * np.pi
+    assert goals == pytest.approx([now + long_turn, other, now + long_turn])
+
+
 def test_a_transfer_goal_turns_each_joint_to_the_value_nearest_the_arms_now(monkeypatch):
     """Cindy's B21_J transfer, IK a whole turn off on one wrist: the search gets it a turn back, as motion planner."""
     wrist = "left_ur_arm_wrist_3_joint"
