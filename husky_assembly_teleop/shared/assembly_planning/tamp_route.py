@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable, Mapping
 import numpy as np
 from husky_assembly_tamp.motion_planner.api import (_arm_joint_names, plan_constrained_dual_arm,
                                                     plan_constrained_dual_arm_linear, plan_dual_arm_linear_independent)
+from husky_assembly_tamp.motion_planner.floor import FLOOR as TAMP_FLOOR
 
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -32,7 +33,10 @@ from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror
 from scaffolding_assembly_core.process.solutions import MovementResult
 from scaffolding_assembly_core.scene import Scene
 
+from ...world.clearance import FLOOR_PLAN_DISTANCE
 from ...world.kinematics import stow_joints
+from ...world.lab import is_floor
+from ..planner.plan_margins import ARM_PLAN_MARGINS, MarginRule, PlanMargins
 from .process_steps import LoadedProcess, Step
 from .carry_plan import SavedCarry, read_carry, roadmap_folder
 from .collision import collisions, world_frame_fk
@@ -52,10 +56,15 @@ if TYPE_CHECKING:
 #: straightness), so the arms run through them instead of stopping at each. Most paths take one re-solve (5-15 s); one
 #: that needs more than `max_rounds` comes back unrounded.
 ROUND_CORNERS = {"max_rounds": 6}
-#: tamp's search with the bar held: the bar's step (m, rad), seconds per try; try k is seeded SEED_STEP * k.
+#: tamp's search with the bar held: the bar's step (m, rad), seconds per try, and the largest joint step, degrees,
+#: between the points its finished path is checked at between its waypoints; try k is seeded SEED_STEP * k.
 HELD = {"stage": 3, "position_res": 0.01, "rotation_res": 0.025, "max_time": 120.0, "derive_start": False,
-        "round_corners": ROUND_CORNERS}
+        "round_corners": ROUND_CORNERS, "dense_check_step_deg": 0.1}
 SEED_STEP = 9973
+#: What a searched held transfer keeps from everything, as an arm plan does (ARM_PLAN_MARGINS): the floor is the
+#: lab's and the slab tamp plans with under the robot.
+HELD_PLAN_MARGINS = replace(ARM_PLAN_MARGINS, rules=(
+    MarginRule("the floor", lambda part: is_floor(part) or part == TAMP_FLOOR, FLOOR_PLAN_DISTANCE),))
 #: The Drive's benchmark folder, whose `prm/` holds the roadmaps the "prm" planner follows (`Route.roadmap_dir`).
 PRM_BENCH = Path("data_experiment/cdfm_planner_benchmark")
 #: ! tamp's roadmap options that keep it from writing scenes and queries into the roadmap folder: it is on the shared
@@ -307,6 +316,8 @@ class Route(RouteSearch):
         """
         super().__init__(*args, search=search or FreeSearch(), tree=tree)
         self.goal_poses, self.linear_step, self.ik_skip = goal_poses, linear_step, ik_skip
+        #: What the last held search kept from each pair (`held_margins`), in tamp's ids; None before one ran.
+        self.margins: PlanMargins | None = None
         self._carry: SavedCarry | None | object = _UNREAD
 
     def planned(self, plan: Callable[[], RouteResult]) -> RouteResult:
@@ -419,8 +430,9 @@ class Route(RouteSearch):
             path, info = self.held_search(goal, SEED_STEP * attempt, targets, backend=self.search.cdfm_planner,
                                           carry=carry)
             if path is not None:
-                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s{_round_note(info)}",
-                          tries)
+                kept = f"; {self.margins.note()}" if self.margins is not None else ""
+                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s{_round_note(info)}"
+                          f"{kept}", tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")
@@ -651,12 +663,37 @@ class Route(RouteSearch):
         self._carry = carry
         return carry
 
+    def held_margins(self, goal: Mapping[str, float]) -> Callable[[object, list[str]], dict]:
+        """The margins tamp's held search plans with: HELD_PLAN_MARGINS, clamped where the start or the goal is closer.
+
+        tamp asks once the world it searches in stands (its floor slab added, the pending mate's contacts no longer
+        allowed), so a pair is clamped by the distance it has there; what was kept is in `margins`.
+
+        Args:
+            goal: Goal values by joint name, one per name in `names`.
+
+        Returns:
+            Callable[[object, list[str]], dict]: tamp's `search_margins`: its world and joint names -> the search
+                check's margins.
+        """
+        ends = [[float(end[name]) for name in self.names] for end in (self.start, goal)]
+
+        def margins(world: object, names: list[str]) -> dict:
+            order = [self.names.index(name) for name in names]
+            self.margins = HELD_PLAN_MARGINS.clamped_at(world, names, *([end[i] for i in order] for end in ends))
+            return {"margin": self.margins.default, "pair_margins": self.margins.pair_margins(world)}
+
+        return margins
+
     def held_search(self, goal: Mapping[str, float], seed: int, targets: Mapping[ArmPart, Pose | None],
                     backend: str = "birrt", carry: SavedCarry | None = None) -> tuple[list | None, dict]:
         """One try of tamp's constrained planner with the bar held, to the goal joints; the mirror synced after.
 
         The servo's fallback (servo_route.py) always searches: birrt. A path whose right flange ends over
         `GRASP_MISMATCH` from its target warns: the grasp differs from the authored one.
+
+        The search keeps HELD_PLAN_MARGINS on its way, between its waypoints too (`held_margins`); the roadmap checks
+        contact only.
 
         Args:
             goal: Goal values by joint name, one per name in `names`.
@@ -672,6 +709,9 @@ class Route(RouteSearch):
             Refused: With "prm", no roadmap root or file, or a roadmap that does not fit this bar and scene.
         """
         bar, roadmap = self.planning.ids(self.spec.bar), {}
+        self.margins = None
+        if backend != "prm":
+            roadmap = {"search_margins": self.held_margins(goal)}
         if backend == "prm":
             folder = self.roadmap_dir()
             if not (folder / "roadmap.json.gz").is_file():
@@ -701,7 +741,7 @@ class Route(RouteSearch):
         except ValueError as mismatch:
             # * The roadmap's RoadmapMismatch and "bar not attached to left tool0" are ValueErrors; the search's is a
             #   bug, reported as such by `planned`.
-            if not roadmap:
+            if backend != "prm":
                 raise
             raise Refused(f"{self.planner}: {mismatch}") from mismatch
         finally:
