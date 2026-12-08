@@ -7,7 +7,9 @@ build, obstacles included; the floor stays, robot bases stay on it). Others may 
 (`request_marks`), an action's later movements with joints found live (`request_carry`, a `Carry`), and an action's
 load and transfer with its bar's saved carry (`request_saved_carry`).
 An action's base offset (Save base; the run keeps it, `RunSettings.base_offsets`) moves a drive to its start from
-Rhino's base (`drive_target`).
+Rhino's base (`drive_target`). An action's own loading station (Save base on the guide's drive to the loading station;
+the run keeps it, `RunSettings.stations`) is where its bar is loaded instead of at its robot's station from the lab
+file.
 
 Users type `ctx.require("process")` with it: `process: ProcessContract = ctx.require("process")`. The process, its
 actions and movements are the core's types (`scaffolding_assembly_core.process`).
@@ -116,6 +118,26 @@ def offset_drive(offsets: Mapping[str, BaseOffset], action_id: str,
     offset = offsets.get(action_id)
     return (offset_target(rhino, offset), f"base offset ({offset_text(offset)})") if offset is not None \
         else (rhino, "Rhino's base")
+
+
+#: An action's own loading station: (x m, y m, yaw radians) of the robot's base in the lab frame.
+Station = tuple[float, float, float]
+#: A station lies within this of the lab's origin along x and y, metres.
+STATION_RANGE = 100.0
+
+
+def station_problem(station: Station) -> str:
+    """What is wrong with a loading station, as "must be ..., not ..."; "" when it is one."""
+    x, y, yaw = station
+    if all(math.isfinite(value) for value in station) and max(abs(x), abs(y)) <= STATION_RANGE and abs(yaw) <= math.pi:
+        return ""
+    return (f"must be within {STATION_RANGE:g} m of the lab's origin with a yaw of -π to π radians, not "
+            f"x {x:g} m, y {y:g} m, yaw {yaw:g} rad")
+
+
+def station_text(station: Station) -> str:
+    """A station for people, e.g. "(2.45, -3.40, 165°)": x and y in metres, the yaw in degrees."""
+    return f"({station[0]:.2f}, {station[1]:.2f}, {math.degrees(station[2]):.0f}°)"
 
 
 #: The Drive folder of the Rhino files, and the one drawn as the room of the as-built page unless another is chosen.
@@ -251,6 +273,42 @@ class ProcessContract(Protocol):
         Returns:
             tuple: What was kept, or why nothing was ("not saved: ..."; logged too), and the record for the run (the
             action, robot, offset, live base and arm joints; empty when nothing was kept).
+        """
+
+    @property
+    def stations(self) -> Mapping[str, Station]:
+        """dict: Action -> its own loading station in the lab frame: where its bar is loaded.
+
+        An action without one loads at its robot's station from the lab file. The build's placement does not move
+        a station. The run keeps them (`RunSettings.stations`); Save base on the guide's drive to the loading station
+        sets one, the panel's Reset station removes it.
+        """
+
+    def request_stations(self, stations: Mapping[str, Station]) -> None:
+        """Use these loading stations, the run's: refused while a step runs. ! Main thread only."""
+
+    def request_save_station(self, action_id: str, serial: str) -> tuple[str, dict]:
+        """Keep a robot's live base as an action's own loading station, replacing the one there was.
+
+        ! Main thread only. Refused while a step runs and for a robot not live. Whether the action loads its bar at
+        a station at all is the caller's to know. The process folder is not written: the run keeps the station.
+
+        Args:
+            action_id: The action.
+            serial: The robot, which must be live.
+
+        Returns:
+            tuple: What was kept, or why nothing was ("not saved: ..."; logged too), and the record for the run (the
+            action, robot, station, live base and arm joints; empty when nothing was kept).
+        """
+
+    def request_reset_station(self, action_id: str) -> str:
+        """Drop an action's own loading station: its bar is loaded at its robot's station from the lab file again.
+
+        ! Main thread only. Refused while a step runs and for an action without one.
+
+        Returns:
+            str: What was done, or why nothing was ("not reset: ...").
         """
 
     def drive_target(self, action_id: str, rhino: tuple[float, float, float]) -> tuple[tuple[float, float, float], str]:
