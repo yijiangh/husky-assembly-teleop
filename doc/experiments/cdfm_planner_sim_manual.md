@@ -16,7 +16,7 @@ The fake lab itself (panes, page, health chips, safety) is as in
 
 | Guide part | What happens | Base |
 |---|---|---|
-| 3 | drive to the loading station (a pose saved in `data/lab/main.json`, `stations`) | moves |
+| 3 | drive to the loading station (one of the robot's named poses in `data/lab/main.json`, `stations`) | moves |
 | 4 | `B20_J_load`: the empty arms travel to the loading posture, the first row of the bar's saved carry | still |
 | 5, 6 | `B20_J_place_bar`, `B20_J_grasp`: you place and clamp the bar by hand | still |
 | 7 | drive to B20_J's start with the bar: the base planner plans with the bar on the arms, the arms are watched | moves |
@@ -99,13 +99,16 @@ In the **Assembly guide** tab (3, last step).
     done` and `guide: drive to the loading station for B20_J done`. The guide's `base` line reads about `0.1 cm
     +0.3°`, `at its end`.
 
-**Another station for this bar only.** The station is the robot's from the lab file unless the action has one of its
-own. To pick one: drive Cindy to where the bar should be loaded (Control › `0806` › Base, or Plan › Base), show this
-part, and press [Save base: station] twice (the question names the pose). The part then reads `at its end`, the
-Loading pose folder's station line `station of B20_J (x, y, yaw°)` instead of `station lab (...)`, and the travel to
-load, the wiggle and the bar happen there; every other bar keeps the lab file's station. It is refused once the bar
-may be in the tools. A saved carry checked from the lab's station shows `carry from another station`: [Plan carry
-again] (6.1) plans it from the new one. Process panel › base › [Reset station] twice goes back to the lab file's.
+**Which station.** Cindy has four named stations in the lab file (`S4`, `S5`, `S6`, `S8`, chosen on a top-down map
+for the structure placed 75 cm towards −x; with another placement they need choosing again). With none picked the
+guide chooses: the nearest to the drive with the bar's target that has room to wiggle, checked when this part is shown
+and again at [Prepare]; the Loading pose folder's station line says which and why, e.g. `station S8 (2.45, -3.40,
+165°) · guide: nearest with room`, and from [Go] on it is kept for this bar. To load at another one, press its name in
+the **Station** row on this part (`Auto | S4 | S5 | S6 | S8`), then [Prepare]: the drive goes there; `Auto` gives the
+choice back to the guide. For a spot that is no station: drive Cindy there (Control › `0806` › Base, or Plan › Base),
+show this part, and press [Save base: station] twice; the row then shows `custom`. None of the three works once the
+bar may be in the tools. A saved carry checked from another station shows `carry from another station`: [Plan carry
+again] (6.1) plans it from the station in force.
 
 ### 4.2 Part 4: the travel to load
 
