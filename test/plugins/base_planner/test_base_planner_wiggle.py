@@ -154,6 +154,20 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
     assert recorded["x_icr_used"] == pytest.approx(X_ICR)
 
 
+def test_drive_settings_are_the_defaults_a_drive_is_planned_with_and_the_wiggles_xicr_the_follower_takes():
+    """The lattice's defaults at the panel's margin; a holding wiggle's xICR only when the follower drives with it."""
+    lab, planner = RobotLab(), BasePlannerPlugin()
+    serial = lab.configs[2].serial
+    defaults = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.05}
+    assert planner.drive_settings(lab.ctx, serial) == {**defaults, "x_icr": None}, "base_wiggle not loaded"
+    lab.ctx.plugins["base_wiggle"] = SimpleNamespace(holding=lambda ctx, serial: HOLDS)
+    assert planner.drive_settings(lab.ctx, serial)["x_icr"] is None, "the follower keeps its own model"
+    lab.cindy.base.takes_model = True
+    assert planner.drive_settings(lab.ctx, serial) == {**defaults, "x_icr": pytest.approx(X_ICR)}
+    lab.ctx.plugins["base_wiggle"] = SimpleNamespace(holding=lambda ctx, serial: MOVED)
+    assert planner.drive_settings(lab.ctx, serial)["x_icr"] is None
+
+
 @pytest.mark.safety
 @pytest.mark.parametrize("case", ["no wiggle holds", "stowed with a wiggle", "base_wiggle not loaded"])
 def test_otherwise_the_path_is_checked_around_the_models_xicr_as_before(case, monkeypatch):

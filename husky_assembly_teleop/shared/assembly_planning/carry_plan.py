@@ -40,6 +40,9 @@ STARTS_FILE = Path("prm/carry/carry_v1/starts.json")
 #: The BiRRT's time for its searches, seconds, and its random seed (the saved carries were planned with these).
 BIRRT_MAX_TIME = 180.0
 BIRRT_SEED = 1
+#: The base planner's settings a drive in is checked with (`BasePlannerContract.drive_settings`), and tamp's flag each.
+DRIVE_FLAGS = {"x_icr": "--drive-xicr", "x_icr_spread": "--drive-xicr-spread", "lead": "--drive-lead",
+               "margin": "--drive-margin", "narrow_margin": "--drive-narrow-margin"}
 #: The command that plans a bar's carry and keeps it, by planner (`RunSettings.plan_cdfm_planner`), with the process
 #: folder, the bar and the station filled in.
 PLAN_COMMANDS = {
@@ -250,7 +253,8 @@ class CarryReplan:
 
     def __init__(self, roadmap_root: str, process: Process, action_id: str, station: tuple[float, float, float],
                  loading_class: str = ANY_CLASS, workers: int = REPLAN_WORKERS, work_root: Path = REPLAN_ROOT,
-                 script: Path | None = None, planner: str = "prm"):
+                 script: Path | None = None, planner: str = "prm",
+                 drive: Mapping[str, float | None] | None = None):
         """Check that the bar has a roadmap (the BiRRT: that the starts file exists) and the script exists.
 
         Nothing is copied or started yet.
@@ -266,6 +270,8 @@ class CarryReplan:
             work_root: The local folder tamp works in.
             script: tamp's script; None finds it (`carry_script`).
             planner: "prm" or "birrt" (`RunSettings.plan_cdfm_planner`).
+            drive: The base planner's settings the drive in is checked with, by DRIVE_FLAGS' keys; one left out or
+                None keeps tamp's default.
 
         Raises:
             Refused: No roadmap root, an unknown planner or class, no roadmap of the bar (the BiRRT: no starts file),
@@ -294,11 +300,13 @@ class CarryReplan:
         else:
             search = ("--cdfm-backend", "birrt", "--starts-file", str(starts), "--max-time", f"{BIRRT_MAX_TIME:g}",
                       "--seed", str(BIRRT_SEED), "--carry-dir", str(self._work))
+        settings = [part for key, flag in DRIVE_FLAGS.items() if (drive or {}).get(key) is not None
+                    for part in (flag, f"{drive[key]:.4f}")]
         self.command = (
             "nice", "-n", str(REPLAN_NICE), sys.executable, str(script), str(process.folder), "--bar", self.bar,
             *search, "--goal", "frames", "--cdfm-home-anchor", loading_class, "--station", f"{station[0]:.4f}",
-            f"{station[1]:.4f}", f"{math.degrees(station[2]):.2f}", "--save-carry", "--no-plot", "--save-dir",
-            str(self._root / "plans" / self._source.name), "--save-tag", tag)
+            f"{station[1]:.4f}", f"{math.degrees(station[2]):.2f}", *settings, "--save-carry", "--no-plot",
+            "--save-dir", str(self._root / "plans" / self._source.name), "--save-tag", tag)
         self._cwd = script.parent.parent
         self.last = ""
         self._reason = ""

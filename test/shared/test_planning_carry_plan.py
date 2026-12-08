@@ -233,6 +233,13 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     assert job.adopt().loading_class == "back" and job.target == root / "prm" / folder / CARRY_FILE
     assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
 
+    # * The base planner's settings go along; one that is None keeps tamp's default.
+    with_settings = CarryReplan(str(root), purged.process, "B20_J", STATION, "back", work_root=work, script=script,
+                                planner="birrt", drive={"x_icr": -0.0171, "x_icr_spread": 0.03, "lead": 0.5,
+                                                        "margin": None})
+    assert ("180.00 --drive-xicr -0.0171 --drive-xicr-spread 0.0300 --drive-lead 0.5000 --save-carry"
+            in " ".join(with_settings.command))
+
     failed = CarryReplan(str(root), purged.process, "B20_J", STATION, "vertical", work_root=work, script=script,
                          planner="birrt")
     failed.start()
