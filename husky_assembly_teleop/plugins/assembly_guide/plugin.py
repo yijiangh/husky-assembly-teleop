@@ -288,6 +288,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         #: The part the last plan was for, the joints it ends at (joint name -> value), and the base it was planned at,
         #: for "at its end": a goal solved at one base says nothing at another.
         self._goal: tuple[GuidePart, dict[str, float], Pose] | None = None
+        #: Movement id -> arm planner searches that found no path for it since its last plan: the next search starts
+        #: with the other way round, also on the operator's next Prepare in Mode Off.
+        self._no_path: dict[str, int] = {}
         #: The part the last executor plan was for, and its basis: for the "plan stale" chip while it waits for Go.
         self._basis: tuple | None = None
         #: The part last planned and the planner that planned it, for its planner chip.
@@ -636,15 +639,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return self.stowed(ctx, part, tolerance) and base_arrived(ctx.kinematics.base_pose(serial), part.base)
         if part.kind == MOVE:
             goal = self._move_goal(ctx, part)
+            # * Home may be reached a whole turn off (`_plan_on_arm_planner`): the same posture.
             return bool(goal) and arm_arrived([robot.joints.get(name) for name in goal], list(goal.values()),
-                                              tolerance)
+                                              tolerance, whole_turns=part.routine is Routine.FREE_HOME)
         return False
 
     def stowed(self, ctx: PluginContext, part: GuidePart, tolerance: float = ARM_ARRIVED) -> bool:
         """Whether every arm of a park part's robot stands at its stow joints, measured; False without a reading."""
         robot = ctx.scene.snapshot.robots.get(robot_id(part.robot))
         return robot is not None and all(
-            arm_arrived([robot.joints.get(name) for name in arm_joint_names(arm)], goal, tolerance)
+            arm_arrived([robot.joints.get(name) for name in arm_joint_names(arm)], goal, tolerance, whole_turns=True)
             for arm, goal in part.stow)
 
     def goal_error(self, ctx: PluginContext, part: GuidePart) -> float | None:
@@ -657,7 +661,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         joints = [robot.joints.get(name) for name in goal]
         if any(value is None for value in joints):
             return None
-        return max(abs(value - wanted) for value, wanted in zip(joints, goal.values()))
+        gaps = [value - wanted for value, wanted in zip(joints, goal.values())]
+        # * As `at_end`: home a whole turn off is home.
+        return max(abs(math.remainder(gap, math.tau) if part.routine is Routine.FREE_HOME else gap) for gap in gaps)
 
     def _move_goal(self, ctx: PluginContext, part: GuidePart) -> dict[str, float] | None:
         """The goal the last plan for `part` ends at while the base stands where it was planned; else the design's.
@@ -2088,8 +2094,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
         movement's bars and allowed contacts there. None leaves it to the motion planner: not a free move (a held
         transfer, a line), Ignore built bars (the live scene keeps them), the box off, or no target or joint goal in
         the process. Auto and God search a path again before they give up, as the motion planner's, every second
-        try with the long turns the other way round (`other_turn`). A support approach's goal is the IK solution the
-        pop-up's Next asked for (`ik_skip`); one past the first warns.
+        try with the long turns the other way round (`other_turn`); a Prepare after a search without a path goes on
+        in that order, so in Mode Off the second press tries the other way. The way home has that other way too: it
+        then ends a whole turn off the process's joints, the same posture; a travel to load ends on them exactly.
+        A support approach's goal is the IK solution the pop-up's Next asked for (`ik_skip`); one past the first warns.
 
         Returns:
             tuple | None: The route, its basis, the timed path and whether the plan warns; or None.
@@ -2147,9 +2155,17 @@ class AssemblyGuidePlugin(HuskyPlugin):
             goal_base = ctx.kinematics.base_pose(serial)
         elif len(reference) == len(names):
             goal = [reference[name] for name in names]
+            if part.routine is Routine.FREE_HOME:
+                # * Home is the same posture with a joint a whole turn off, and the long turn the process asks for
+                #   may be the blocked one (Cindy's left pan beside B40, 8 Dec): every second try goes the other way.
+                robot = ctx.scene.snapshot.robots[robot_id(serial)]
+                other = other_turn(goal, [robot.joints[name] for name in names], *turn_limits(robot.model.urdf, names))
         else:
             return None
         ways = [goal] if other is None else [goal, other.tolist()]
+        # * Searches without a path so far, earlier presses included: this one goes on where they stopped.
+        failed = self._no_path.get(part.movement, 0)
+        goal = ways[failed % len(ways)]
         self.procedure.doing = f"planning {part.label} (arm planner{which})"
         snapshot = ctx.scene.snapshot
 
@@ -2162,7 +2178,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         tries = 1
         # * A free search is random: Auto and God plan again before they give up, as the operator would.
         while plan.state != "ready" and self.mode != OFF and tries < AUTO_PLAN_TRIES:
-            goal = ways[tries % len(ways)]
+            goal = ways[(failed + tries) % len(ways)]
             tries += 1
             ctx.log_info(f"guide: no plan for {part.label} ({plan.message}); planning again, try {tries} of "
                          f"{AUTO_PLAN_TRIES}" + (", the long turns the other way round" if goal is not ways[0] else ""))
@@ -2170,12 +2186,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
             plan = await planner.request_plan(request())
         if plan.state != "ready":
             if plan.state != "cancelled":
+                self._no_path[part.movement] = failed + tries
                 self._offer_choice(ctx, part, plan.message)
             run.request_record("plan_failed", action=part.action, movement=part.movement, data={
                 "planner": ARM_PLANNER, "tries": tries, "status": plan.state, "reason": plan.message,
                 "by": self.name})
             raise RuntimeError(f"no path (arm planner): {plan.message}")
+        self._no_path.pop(part.movement, None)
         warnings = (plan.message,) if plan.warning else ()
+        if goal is not ways[0]:
+            ctx.log_info(f"guide: {part.label} planned with the long turns the other way round")
         if skip and part.routine is Routine.SUPPORT_APPROACH:
             # * Another configuration than the process's: the operator checks the preview, and it moves slower.
             self.traj_time = fallback_time(self.traj_time, DEFAULT_TRAJ_TIME[part.routine])
