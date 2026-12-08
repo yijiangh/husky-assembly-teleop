@@ -412,7 +412,7 @@ def test_held_transfers_round_their_corners_and_say_how():
 
 
 def test_held_transfers_are_checked_between_their_waypoints_and_keep_an_arm_plans_margins():
-    """tamp checks a held path between its waypoints; its margins are an arm plan's, the floor tamp's slab too."""
+    """A held path is checked between its waypoints by tamp; its margins are an arm plan's, tamp's floor slab too."""
     assert tamp_route.HELD["dense_check_step_deg"] == 0.1
     held, arm = tamp_route.HELD_PLAN_MARGINS, ARM_PLAN_MARGINS
     assert held.default == arm.default == ARM_MOVE.plan and held.clamps == ()
@@ -607,8 +607,11 @@ def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, 
 
 @pytest.mark.slow
 def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, configs, mirrors, monkeypatch):
-    """The search is given an arm plan's margins for the world tamp plans in: a pair closer at the start or the goal
-    keeps less, so neither end is refused, and the bar against the tools that hold it is no pair at all."""
+    """The search is given an arm plan's margins, clamped at its ends, for the world tamp plans in.
+
+    A pair closer at the start or the goal keeps less, so neither end is refused; a tool keeps half a millimetre from
+    its own arm; the bar against the tools that hold it is no pair at all.
+    """
     mirror, kept = _cindys(mirrors), {}
 
     def plan(_planner, state, **options):
