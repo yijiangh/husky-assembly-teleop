@@ -99,6 +99,14 @@ In the **Assembly guide** tab (3, last step).
     done` and `guide: drive to the loading station for B20_J done`. The guide's `base` line reads about `0.1 cm
     +0.3°`, `at its end`.
 
+**Another station for this bar only.** The station is the robot's from the lab file unless the action has one of its
+own. To pick one: drive Cindy to where the bar should be loaded (Control › `0806` › Base, or Plan › Base), show this
+part, and press [Save base: station] twice (the question names the pose). The part then reads `at its end`, the
+Loading pose folder's station line `station of B20_J (x, y, yaw°)` instead of `station lab (...)`, and the travel to
+load, the wiggle and the bar happen there; every other bar keeps the lab file's station. It is refused once the bar
+may be in the tools. A saved carry checked from the lab's station shows `carry from another station`: [Plan carry
+again] (6.1) plans it from the new one. Process panel › base › [Reset station] twice goes back to the lab file's.
+
 ### 4.2 Part 4: the travel to load
 
 - [ ] forward arrow: `part 4 of 13 · MOVE · B20_J_load: travel to load`
