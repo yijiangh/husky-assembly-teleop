@@ -1742,7 +1742,7 @@ def test_parts_built_again_end_auto_and_wait_for_what_runs(monkeypatch):
 
 
 def test_parts_are_not_built_again_while_a_part_runs(monkeypatch):
-    """Park idle robots switched on while the drive waits for Go: the parts stay until it ends."""
+    """Park idle robots switched on while the drive waits for Go: the parts stay until it ends; the guide says so."""
     lab = Guide(monkeypatch)
 
     async def walk():
@@ -1750,12 +1750,16 @@ def test_parts_are_not_built_again_while_a_part_runs(monkeypatch):
         lab.guide.prepare(lab.ctx)
         await lab.ticks()
         parts = lab.guide.parts
+        assert "Cancel applies it" not in lab.guide._notes.content
         lab.guide.park_idle = True
-        await lab.ticks()
+        await lab.ticks(3)
         assert lab.guide.parts is parts and lab.guide.procedure.waiting
+        # * Said below the buttons while it waits, and warned once in the log.
+        assert "Cancel applies it to the parts" in lab.guide._notes.content
+        assert [level for level, line in lab.ctx.logs if "Cancel applies it" in line] == ["warn"]
         lab.guide.cancel(lab.ctx)
         await lab.ticks()
-        assert lab.guide.parts is not parts
+        assert lab.guide.parts is not parts and "Cancel applies it" not in lab.guide._notes.content
 
     asyncio.run(walk())
 
