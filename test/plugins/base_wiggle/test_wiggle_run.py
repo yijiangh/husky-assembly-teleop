@@ -69,8 +69,10 @@ def turning_sent(lab) -> bool:
 
 
 def test_a_wiggle_follows_its_schedule_and_measures_the_turning_centre(wiggle_lab):
-    """Done: every command the schedule's or a turn ended early, a zero twist last, the recording 1 s past it, and the
-    centre measured."""
+    """Done: every command the schedule's or a turn ended early, a zero twist last, and the centre measured.
+
+    The recording runs 1 s past the zero twist.
+    """
     lab = wiggle_lab(centre=-0.1, efficiency=0.9)
     run, _ = run_with(lab)
     assert run.outcome == "done"
