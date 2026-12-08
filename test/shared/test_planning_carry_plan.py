@@ -8,11 +8,13 @@ import time
 from pathlib import Path
 
 import pytest
+from scipy.spatial.transform import Rotation
 from planning_fixtures import purged_process
 
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import (
-    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry)
+    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry, station_in)
 from husky_assembly_teleop.shared.assembly_planning.route_search import Refused
+from scaffolding_assembly_core.geometry import Pose, invert
 from scaffolding_assembly_core.process.solutions import solved_against
 
 NAMES = [f"joint_{index}" for index in range(12)]
@@ -45,6 +47,14 @@ def test_a_saved_carry_gives_the_loading_posture_the_end_and_the_station(purged,
     assert carry.base == (1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     write_carry(purged, tmp_path, station=None)
     assert read_carry(str(tmp_path), purged.process, "B20_J").station is None
+
+
+def test_a_station_moves_with_the_builds_placement_and_back_by_its_inverse():
+    """The build 1 m along x, lifted and a quarter turn on: a station moves in the plane, yaw included."""
+    placement = Pose((1.0, 0.0, 0.2), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    assert station_in(placement, (0.5, -2.0, -math.pi / 2)) == pytest.approx((3.0, 0.5, 0.0))
+    assert station_in(invert(placement), (3.0, 0.5, 0.0)) == pytest.approx((0.5, -2.0, -math.pi / 2))
+    assert station_in(Pose(), (3.0, 0.5, 1.0)) == pytest.approx((3.0, 0.5, 1.0))
 
 
 def test_a_carry_turns_by_whole_turns_to_start_nearest_the_arms_where_its_ends_stay_within_limits():

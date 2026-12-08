@@ -64,7 +64,7 @@ from typing import TYPE_CHECKING, Collection
 
 import viser
 
-from scaffolding_assembly_core.geometry import Pose
+from scaffolding_assembly_core.geometry import Pose, invert
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.process.solutions import Trajectory
 
@@ -81,7 +81,7 @@ from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
 from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, PLANNER_TEXTS, CarryReplan,
-                                                    SavedCarry, read_carry)
+                                                    SavedCarry, read_carry, station_in)
 from ...shared.assembly_planning.route_search import FreeSearch, Refused
 from ...shared.assembly_planning.tamp_route import IK_GOALS, STATION_NEAR, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
@@ -736,6 +736,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return
         try:
             search = self._search(ctx)
+            # ! tamp reads the process as authored: the station goes there in that frame, out of the placed build's.
+            station = station_in(invert(self._process(ctx).placement), station)
             replan = CarryReplan(search.roadmap_root, self._run(ctx).view.process.process, part.action, station,
                                  self.loading_class, planner=search.cdfm_planner)
             asked = f"{part.action} {self.loading_class}"
@@ -2404,7 +2406,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         chips = check_chip(Check(pick_text(action, pick), INFO if own or choice.room else WARN, detail))
         if self._choosing == action:
             chips += check_chip(Check("checking room", PENDING, "Checking where the wiggle has room"))
-        checked = carry.station if isinstance(carry, SavedCarry) else None
+        # * The carry's station is in the process's frame as authored: compared in the world, as the build stands.
+        checked = station_in(self._process(ctx).placement, carry.station) \
+            if isinstance(carry, SavedCarry) and carry.station is not None else None
         if checked is not None and math.hypot(checked[0] - station[0], checked[1] - station[1]) > STATION_NEAR:
             chips += check_chip(Check("carry from another station", WARN,
                                       f"The saved carry's drive in was checked from {station_text(checked)}: "

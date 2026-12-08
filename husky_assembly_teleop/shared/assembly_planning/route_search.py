@@ -59,6 +59,7 @@ class FreeSearch:
         swept_check: Check a found path between its waypoints (`swept_check`); off, the path is taken as found.
         cdfm_planner: The held transfer's planner: "birrt" searches, "prm" follows the bar's precomputed roadmap.
         roadmap_root: The folder holding the `prm/<process folder name>__<bar>/` roadmaps; "" when there is none.
+        placement: Where the build stands (`RunSettings.placement`): a saved carry's station is in the frame it moves.
     """
 
     max_time: float = 120.0
@@ -68,6 +69,7 @@ class FreeSearch:
     swept_check: bool = True
     cdfm_planner: str = "birrt"
     roadmap_root: str = ""
+    placement: Pose = Pose()
 
     def tamp(self) -> dict:
         """The keyword arguments of tamp's `plan_free_dual_arm`."""

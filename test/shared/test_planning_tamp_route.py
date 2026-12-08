@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 
 from husky_assembly_teleop.experiments.assembly_plan_check import perturbed, run_check, select_actions, write_solutions
 from husky_assembly_teleop.shared.assembly_planning import route_search, search_tree, tamp_route
-from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT
+from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT, SavedCarry
 from husky_assembly_teleop.shared.assembly_planning.ik import branches, fitting_solver, ssik_unavailable
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.movement import Routine, classify
@@ -29,7 +29,7 @@ from husky_assembly_teleop.shared.assembly_planning.route_search import FreeSear
 from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
-from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR
+from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _off_station
 from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
 from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
@@ -558,6 +558,15 @@ def test_the_travel_to_load_ends_on_the_saved_carrys_first_row(purged, configs, 
     assert route.ok and route.routine is Routine.FREE_TO_LOAD
     assert [route.goal_joints[name] for name in route.result.trajectory.joint_names] == pytest.approx(row)
     assert any("m from the station (3.00, 0.50)" in warning for warning in route.warnings)
+
+
+def test_the_saved_carrys_station_is_compared_where_the_build_stands():
+    """The carry's station is in the process's frame: with the build placed, the robot is at it in the world."""
+    carry = SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), (0.5, -2.0, 0.0), (0.0,) * 7)
+    placement = Pose((1.0, 0.0, 0.0), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    assert _off_station(carry, Pose((3.0, 0.5, 0.0)), placement) == []
+    assert "3.54 m from the station (3.00, 0.50)" in _off_station(carry, Pose((0.5, -2.0, 0.0)), placement)[0]
+    assert _off_station(carry, Pose((0.5, -2.0, 0.0))) == [], "the build as authored"
 
 
 @pytest.mark.slow
