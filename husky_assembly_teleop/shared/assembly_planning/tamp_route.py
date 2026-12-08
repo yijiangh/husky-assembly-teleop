@@ -19,7 +19,7 @@ import threading
 import time
 from dataclasses import replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Callable, Mapping
+from typing import TYPE_CHECKING, Callable, Mapping, Sequence
 
 import numpy as np
 from husky_assembly_tamp.motion_planner.api import (_arm_joint_names, plan_constrained_dual_arm,
@@ -79,6 +79,8 @@ PRM_SEEDED_WORKERS = min(8, max(1, (os.cpu_count() or 2) // 2))
 PRM_SCENE_CACHE = Path.home() / ".cache" / "husky_assembly_teleop" / "prm_scenes"
 #: A robot loading further than this from the station its saved carry's drive in was checked from is warned about, m.
 STATION_NEAR = 0.3
+#: The most pairs a failed held transfer's reason names of those tamp found overlapping at the goal (`_mate_note`).
+MATE_PAIRS = 3
 #: Arms further than this (largest joint) from the saved carry's loading posture are warned about before the carry.
 LOADING_POSTURE_NEAR = math.radians(2.0)
 #: A held transfer's right flange may end this far from its target before the grasp counts as mismatched, metres.
@@ -278,6 +280,20 @@ def _roadmap_note(info: Mapping) -> str:
     return f"; route edges: {edges}" + (f"; the best route left breaks the holding by {gap:.0f} mm" if gap else "")
 
 
+def _mate_note(info: Mapping, terms: Callable[[Sequence], list[tuple[str, str]]]) -> str:
+    """Which parts tamp found overlapping at the goal (`goal_touches_pending_mate`), for the reason's text; else "".
+
+    Args:
+        info: tamp's report of the failed plan.
+        terms: Puts tamp's pairs into process ids (`RouteSearch.terms`).
+    """
+    hits = (info.get("strict_contacts") or {}).get("goal_hits") or []
+    if not hits:
+        return ""
+    more = f" and {len(hits) - MATE_PAIRS} more" if len(hits) > MATE_PAIRS else ""
+    return f": at the goal {pairs_text(terms([tuple(hit) for hit in hits[:MATE_PAIRS]]))}{more} overlap"
+
+
 def _seed_note(info: Mapping) -> str:
     """How the bar's saved carry served a found path, for its note; "" when tamp was given none."""
     report = info.get("seed_reuse")
@@ -459,7 +475,8 @@ class Route(RouteSearch):
                           f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
-                            f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")
+                            f"(tamp: {info.get('failure_reason', 'no reason')}{_mate_note(info, self.terms)}"
+                            f"{_roadmap_note(info)})")
             self.note(failures[-1], tries)
         budget = "1 try on the roadmap" if prm else f"{tries} tries of {HELD['max_time']:.0f} s"
         raise Refused(f"{self.planner}: {'; '.join(failures)} ({budget})")
