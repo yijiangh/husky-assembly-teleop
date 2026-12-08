@@ -1,0 +1,8 @@
+#!/bin/bash
+# Skip the shown arm part: arms straight to the movement's end (if given), Done + Skip?, God on.
+# Usage: skippart [MOVEMENT]
+cd "$(dirname "$0")"; source env.sh
+[ -n "$1" ] && python3 simctl.py arms-to "$1" 3.0 | tail -1
+./done2; timeout 1 tail -f /dev/null
+echo "now at: $(./sr text "Assembly guide" | sed -n 2,4p | tr '\n' ' ')"
+./sr press "Assembly guide / Mode" God

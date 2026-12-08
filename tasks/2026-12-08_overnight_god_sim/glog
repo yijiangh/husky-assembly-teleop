@@ -1,0 +1,4 @@
+#!/bin/bash
+# The newest monitor log's lines that matter, last N (default 15).
+L=$(ls -t ~/husky_fake_lab_birrt/logs/monitor_*.log | head -1)
+grep -v -E "^\s+[0-9.]+ ms|\[ticks\]|late ticks|slow plugin|health/chips|^\s*$|Numbers:|GIL|as-built|Axes3D|warnings.warn" "$L" | tail -${1:-15} | cut -c1-${2:-300}
