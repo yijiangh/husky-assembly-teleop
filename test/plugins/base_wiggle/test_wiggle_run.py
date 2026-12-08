@@ -108,8 +108,11 @@ def test_a_robot_turning_15_percent_fast_is_not_aborted(wiggle_lab):
 
 @pytest.mark.parametrize("efficiency", [1.0, 1.55, 2.0])
 def test_a_robot_turning_faster_than_commanded_turns_no_further(wiggle_lab, efficiency):
-    """Up to twice the turn rate commanded, as Cindy's 1.53 with her arms out in front: each turn ends at its measured
-    heading, a few degrees past it at most, the robot ends at its start heading and the estimate is right."""
+    """At up to twice the turn rate commanded, each turn still ends at its measured heading.
+
+    As Cindy's 1.53 with her arms out in front: a few degrees past it at most, the robot ends at its start heading and
+    the estimate is right.
+    """
     lab = wiggle_lab(centre=-0.2, efficiency=efficiency, delay=COAST)
     settings, headings = WiggleSettings(), []
     run, _ = run_with(lab, lambda _seconds: headings.append(lab.driver.pose[2] - 0.3))
