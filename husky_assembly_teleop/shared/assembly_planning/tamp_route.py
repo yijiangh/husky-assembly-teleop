@@ -81,6 +81,9 @@ PRM_SCENE_CACHE = Path.home() / ".cache" / "husky_assembly_teleop" / "prm_scenes
 STATION_NEAR = 0.3
 #: The most pairs a failed held transfer's reason names of those tamp found overlapping at the goal (`_mate_note`).
 MATE_PAIRS = 3
+#: How much further back along the insert's line a held transfer ends, per try tamp refused because the pending
+#: mate's halves overlap at the goal, metres.
+MATE_BACK_OFF = 0.001
 #: Arms further than this (largest joint) from the saved carry's loading posture are warned about before the carry.
 LOADING_POSTURE_NEAR = math.radians(2.0)
 #: A held transfer's right flange may end this far from its target before the grasp counts as mismatched, metres.
@@ -460,7 +463,7 @@ class Route(RouteSearch):
         self.planner = "tamp.plan_constrained_dual_arm" + ("/prm" if prm else "")
         carry = self.saved_carry()
         goal, targets = self.ik_goal(), {part: part.target for part in self.spec.arms}
-        tries, failures = 1 if prm else ATTEMPTS, []
+        tries, failures, back = 1 if prm else ATTEMPTS, [], 0.0
         for attempt in range(tries):
             self.next_attempt()
             seeded = f"max_time {HELD['max_time']:.0f} s, seed {SEED_STEP * attempt}"
@@ -478,6 +481,15 @@ class Route(RouteSearch):
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_mate_note(info, self.terms)}"
                             f"{_roadmap_note(info)})")
             self.note(failures[-1], tries)
+            if info.get("failure_reason") == "goal_touches_pending_mate" and attempt + 1 < tries:
+                # * The halves touch at the authored goal (a cradle receiver's insert starts at first contact): the
+                #   next try ends a little before it on the insert's line; the servo and the insert go on from there.
+                backed = self.backed_off(back + MATE_BACK_OFF)
+                if backed is not None:
+                    back, targets = back + MATE_BACK_OFF, backed
+                    goal = self.ik_goal(targets_back={part.arm: pose for part, pose in backed.items()})
+                    self.warnings.append(f"the transfer ends {back * 1e3:.0f} mm before its target on the insert's "
+                                         f"line: the pending mate's halves overlap at the target")
         budget = "1 try on the roadmap" if prm else f"{tries} tries of {HELD['max_time']:.0f} s"
         raise Refused(f"{self.planner}: {'; '.join(failures)} ({budget})")
 
@@ -615,8 +627,35 @@ class Route(RouteSearch):
 
     # --- --- --- --- --- GOALS --- --- --- --- ---
 
+    def backed_off(self, distance: float) -> dict[ArmPart, Pose] | None:
+        """Each moving flange's target moved back by `distance` metres along the next movement's line (the insert's).
+
+        Returns:
+            dict[ArmPart, Pose] | None: The targets by arm; None when a flange has no target here or in the next
+                movement, or the two are the same point.
+        """
+        movements = self.step.action.movements
+        ids = [each.id for each in movements]
+        after = next((each for each in movements[ids.index(self.step.movement.id) + 1:] if each.arms), None)
+        if after is None:
+            return None
+        ends = {part.flange: part.target for part in classify(self.process, self.step.action, after).arms}
+        backed = {}
+        for part in self.spec.arms:
+            end = ends.get(part.flange)
+            if part.target is None or end is None:
+                return None
+            line = np.subtract(part.target.position, end.position)
+            length = float(np.linalg.norm(line))
+            if length < 1e-6:
+                return None
+            backed[part] = Pose.from_arrays(np.add(part.target.position, line / length * distance),
+                                            part.target.orientation)
+        return backed
+
     def ik_goal(self, unwrap: bool = True, targets: Mapping[str, Pose] | None = None,
-                near: Mapping[str, float] | None = None) -> dict[str, float]:
+                near: Mapping[str, float] | None = None,
+                targets_back: Mapping[str, Pose] | None = None) -> dict[str, float]:
         """The arms' joints at their target poses, by IK at the live base with anything held there; or the override.
 
         Args:
@@ -628,6 +667,8 @@ class Route(RouteSearch):
             near: Joints to solve the process's targets next to, and to unwrap next to, instead of the authored goal
                 and the start. A held transfer takes its saved carry's end posture by itself, the one its
                 insert was checked from and on the loading posture's IK solutions, so a search can join the two.
+            targets_back: Arm -> world pose of its tool0 in place of the process's target (`backed_off`), solved as
+                the process's targets are.
 
         Returns:
             dict[str, float]: Goal values by joint name, one per name in `names`.
@@ -643,7 +684,7 @@ class Route(RouteSearch):
         else:
             reference, what = None, "the servo target"
             if targets is None:
-                targets = {part.arm: part.target for part in self.spec.arms}
+                targets = targets_back or {part.arm: part.target for part in self.spec.arms}
                 reference, what = near or self.spec.ik_reference, "the goal"
             if None in targets.values():
                 raise Refused("a moving flange has no target pose to solve the goal for")
