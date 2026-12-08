@@ -556,6 +556,52 @@ def test_the_window_closes_once_the_robot_rests_somewhere_else_and_hands_its_pic
 
 
 @pytest.mark.safety
+def test_a_twitch_after_running_again_is_no_new_pose_and_the_window_stays(tmp_path):
+    """Back from a stop, an arm twitches as its program starts and rests where it was: still sagged, still asked."""
+    lab, plugin = started(tmp_path)
+
+    async def scenario():
+        before = await stop_and_sag(lab, plugin, BELLE)
+        arm = lab.belle.arms["ur_arm"]
+        wrist = f"{arm.config.name}_wrist_2_joint"
+        arm.state.joint_positions[wrist] += 1.2e-3
+        await ticks(lab, plugin, 0.2)
+        arm.state.joint_positions[wrist] -= 1.15e-3
+        await ticks(lab, plugin, 3.0)
+        poses = plugin.log.poses[BELLE]
+        assert len(poses) == 1 and np.allclose(poses[0].arms["ur_arm"].joints, before["ur_arm"])
+        assert window(plugin) == [BELLE] and picked(plugin, BELLE) == poses[0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.safety
+def test_joints_back_sagged_before_the_stop_is_reported_are_no_new_pose(tmp_path):
+    """The driver was down and the arm sagged unheard; its joints jump back well before the sync reports the stop."""
+    lab, plugin = started(tmp_path)
+
+    async def scenario():
+        arm = lab.belle.arms["ur_arm"]
+        driver = next(driver for driver in lab.drivers if getattr(driver, "arm", None) is arm)
+        await ticks(lab, plugin, 0.5)
+        before = arm.joint_vector().copy()
+        driver.silent_from = lab.ctx.t
+        await ticks(lab, plugin, 3.0)
+        sag(arm, 0.5, 27.0)
+        driver.silent_from = None
+        await ticks(lab, plugin, 3.0)  # heard again, sagged, the stop not reported yet
+        estop(lab.belle, True)
+        await ticks(lab, plugin, 0.3)
+        estop(lab.belle, False)
+        await ticks(lab, plugin, 3.0)
+        poses = plugin.log.poses[BELLE]
+        assert len(poses) == 1 and np.allclose(poses[0].arms["ur_arm"].joints, before)
+        assert window(plugin) == [BELLE] and picked(plugin, BELLE) == poses[0]
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.safety
 def test_a_ghost_shows_the_pose_before_the_stop_until_the_arm_is_back(tmp_path):
     """Back from a stop, the ghost has the arm at the pose picked; once Go back arrives it hides; Done hides it too."""
     lab, plugin = started(tmp_path)

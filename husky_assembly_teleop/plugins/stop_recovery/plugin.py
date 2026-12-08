@@ -15,6 +15,9 @@ per robot and shows how far each arm is from the one picked, and how far its for
   planner. No collision check: within a sag it is not needed, and a gripper around a bar would always fail it.
 * A robot that runs again after a stop seen by this monitor gets a window beside the main panel with the same controls
   (`Popup`), until Done, or until it rests somewhere else than a Go back left it (recovered some other way).
+* ! Back from a stop, a robot resting within ARRIVED of where it stood when it ran again was not moved (an arm twitches
+  as its program starts): no new pose, and the window stays. Joints that jump when they are heard again after a
+  silence (a sag while the driver was down) are no motion either.
 * A ghost in its own colour shows the arms at the pose picked, while the robot is in the window, moves back, or its
   controls were used last; hidden once the arms are there, and while another plugin's ghosts were used last.
 """
@@ -31,7 +34,8 @@ from ...colors import rgb
 from ...config import robot_name, short_serial
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
-from ...robot_interface.arm import SCALED_JOINT_TRAJECTORY_CONTROLLER, STILL_AFTER, ArmInterface, joint_move
+from ...robot_interface.arm import (JOINT_STATE_MAX_AGE, SCALED_JOINT_TRAJECTORY_CONTROLLER, STILL_AFTER, ArmInterface,
+                                    joint_move)
 from ...robot_interface.refusal import newest_reason
 from ...robot_interface.robot import HuskyRobotInterface, MultiArmGoal
 from ...robot_interface.soft_stop import MotionRefused
@@ -106,6 +110,12 @@ def running(robot: HuskyRobotInterface) -> bool:
     return bool(robot.arms) and all(arm.state.operational for arm in robot.arms.values())
 
 
+def heard(robot: HuskyRobotInterface, now: float) -> bool:
+    """Whether every arm's joints were measured within JOINT_STATE_MAX_AGE: a silent arm may stand elsewhere by now."""
+    times = (arm.state.last_update_time for arm in robot.arms.values())
+    return all(time is not None and now - time <= JOINT_STATE_MAX_AGE for time in times)
+
+
 def simulated(robot: HuskyRobotInterface) -> bool:
     """Whether a robot's arms run on fake hardware."""
     return any(arm.simulation is not None for arm in robot.arms.values())
@@ -157,10 +167,15 @@ class StopRecoveryPlugin(HuskyPlugin):
         self._moved_running: dict[str, bool] = {}
         #: Serial -> whether it ran at the last tick, to log a stop once.
         self._was_running: dict[str, bool] = {}
-        #: Serial -> ROS time it last started running; motion before then (a sag while stopped) never counts.
+        #: Serial -> ROS time it last started running, or its joints were last heard again after a silence; motion
+        #: before then (a sag while stopped or unheard) never counts.
         self._running_since: dict[str, float] = {}
-        #: Serial -> ROS time its last pose was logged.
+        #: Serial -> whether its joints were heard at the last tick (`heard`).
+        self._was_heard: dict[str, bool] = {}
+        #: Serial -> ROS time its last rest was judged: its pose logged, or found where it came back from a stop.
         self._logged_at: dict[str, float] = {}
+        #: Serial -> each arm where the robot stood when it ran again after a stop; None until its joints are heard.
+        self._came_back: dict[str, dict[str, ArmPose] | None] = {}
         #: Serials whose next logged pose is where a Go back ended.
         self._ended_go_back: set[str] = set()
         #: Serial -> the move back running, if any.
@@ -201,6 +216,7 @@ class StopRecoveryPlugin(HuskyPlugin):
                 self._widgets[serial] = {**self._controls(ctx, gui, serial, popup=False), "options": {},
                                          "default": None, "afresh": False}
                 self._moved_running[serial] = self._was_running[serial] = running(robot)
+                self._was_heard[serial] = True
                 self._running_since[serial] = float("-inf")
         if not robots:
             return
@@ -273,6 +289,7 @@ class StopRecoveryPlugin(HuskyPlugin):
                 self._ended_go_back.discard(serial)
                 if serial in self._stopped:
                     self._asking.add(serial)
+                    self._came_back[serial] = None
                     self._use(serial)
             if self._was_running[serial] and not runs:
                 self._log_stop(ctx, serial, robot)
@@ -284,6 +301,16 @@ class StopRecoveryPlugin(HuskyPlugin):
                 # ! Motion seen just before the stop was reported may be the sag itself: forget it.
                 self._moved_running[serial] = False
             self._was_running[serial] = runs
+            # ! Joints heard again after a silence may jump (a sag while the driver was down): not motion while running.
+            now_heard = heard(robot, now)
+            if not (now_heard and self._was_heard[serial]):
+                jumped = (arm.state.last_slight_motion_time for arm in robot.arms.values())
+                self._running_since[serial] = max([now, *(time for time in jumped if time is not None)])
+            self._was_heard[serial] = now_heard
+            # * Where a robot back from a stop stands, taken once it runs and its joints are heard.
+            if runs and now_heard and self._came_back.get(serial, {}) is None:
+                arms = {name: arm_pose(arm) for name, arm in robot.arms.items()}
+                self._came_back[serial] = arms if all(pose is not None for pose in arms.values()) else None
             moving = any(arm_moving(arm, now) for arm in robot.arms.values())
             # * Only motion since it runs again and since its last pose counts.
             since = max(self._running_since[serial], self._logged_at.get(serial, float("-inf")))
@@ -292,7 +319,10 @@ class StopRecoveryPlugin(HuskyPlugin):
                 self._moved_running[serial] = True
             if runs and not moving and self._moved_running[serial] and not self._moving_back(serial):
                 arms = {name: arm_pose(arm) for name, arm in robot.arms.items()}
-                if all(pose is not None for pose in arms.values()):
+                if self._where_it_came_back(serial, robot):
+                    # ! Not moved, only twitched: no new pose, and the window stays.
+                    self._moved_running[serial], self._logged_at[serial] = False, now
+                elif all(pose is not None for pose in arms.values()):
                     # * Not logged when it is the newest pose again (a Go back that ended on it): the mark goes too.
                     self.log.add_pose(RobotPose(serial, now, datetime.now().isoformat(timespec="seconds"),
                                                 simulated(robot), arms, go_back=serial in self._ended_go_back))
@@ -301,6 +331,7 @@ class StopRecoveryPlugin(HuskyPlugin):
                     if serial not in self._ended_go_back:
                         self._asking.discard(serial)
                     self._ended_go_back.discard(serial)
+                    self._came_back.pop(serial, None)
             elif runs and not moving and serial not in self._asking and not self._moving_back(serial):
                 self._log_after_zero(serial, robot, now)
         # * Here, not in draw: draw is skipped while the panels are paused, and the window must still open.
@@ -308,6 +339,14 @@ class StopRecoveryPlugin(HuskyPlugin):
         if self.log.unwritten and (self._writer is None or self._writer.done()):
             lines, path = self.log.take_unwritten(), self.log.day_file(datetime.now())
             self._writer = ctx.spawn("stop recovery log", self._write(ctx, path, lines), survives_soft_stop=True)
+
+    def _where_it_came_back(self, serial: str, robot: HuskyRobotInterface) -> bool:
+        """Whether a robot back from a stop stands within ARRIVED of where it ran again, no Go back in between."""
+        back = self._came_back.get(serial)
+        if back is None or serial in self._ended_go_back:
+            return False
+        steps = [distance(arm, back[name])[0] for name, arm in robot.arms.items()]
+        return all(step is not None and step <= ARRIVED for step in steps)
 
     def _log_after_zero(self, serial: str, robot: HuskyRobotInterface, now: float) -> None:
         """Log the newest rest pose again once its force sensors were zeroed there: a force before it says nothing now.
