@@ -588,7 +588,7 @@ def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch,
 
 @pytest.mark.slow
 def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, mirrors, monkeypatch, tmp_path):
-    """With a saved carry the goal's IK is solved next to the carry's end, not next to the authored goal."""
+    """With a saved carry the goal's IK is solved next to the carry's end, and tamp gets the carry to use again."""
     start = design_scene(purged, "B20_J_transfer").robots[CINDY_ID].joints
     action, transfer = movement(purged, "B20_J_transfer")
     end = {name: value + 0.01 for name, value in transfer.target.robots[action.robot].joints.items()}
@@ -603,6 +603,19 @@ def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, 
     route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(roadmap_root=str(tmp_path)))
     assert route.ok and not any("backend" in call or "prm_options" in call for call in calls)
     assert [references[0][name] for name in HELD_JOINTS] == pytest.approx(path[-1])
+    assert np.allclose(calls[0]["seed_path"], path), "the saved carry's rows, for tamp to solve again and repair"
+
+
+def test_a_found_paths_note_says_how_the_saved_carry_served():
+    """Used again, repaired between two of its rows, or not used with tamp's reason; nothing without a carry."""
+    assert tamp_route._seed_note({}) == ""
+    assert tamp_route._seed_note({"seed_reuse": {"outcome": "reused"}}) == (
+        ", the saved carry solved again for this base")
+    repaired = {"seed_reuse": {"outcome": "repaired", "cut": [120, 135], "rows": 166}}
+    assert tamp_route._seed_note(repaired) == ", the saved carry repaired between its rows 120 and 135 of 166"
+    unused = {"seed_reuse": {"outcome": "none", "why": "the repair found no way across the cut in its time"}}
+    assert tamp_route._seed_note(unused) == (
+        ", searched anew (saved carry not used: the repair found no way across the cut in its time)")
 
 
 @pytest.mark.slow
@@ -677,7 +690,7 @@ def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors,
                                   (None, {"failure_reason": "birrt_failed"}))
     assert not route.ok and route.planner == "tamp.plan_constrained_dual_arm" and route.attempts == 3
     assert [call["random_seed"] for call in calls] == [0, 9973, 2 * 9973]
-    assert not any("backend" in call or "prm_options" in call for call in calls)
+    assert not any("backend" in call or "prm_options" in call or "seed_path" in call for call in calls)
     assert route.result.reason.endswith("(tamp: birrt_failed) (3 tries of 120 s)")
 
 

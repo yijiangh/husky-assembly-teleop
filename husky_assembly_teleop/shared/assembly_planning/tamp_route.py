@@ -271,6 +271,19 @@ def _roadmap_note(info: Mapping) -> str:
     return f"; route edges: {edges}" + (f"; the best route left breaks the holding by {gap:.0f} mm" if gap else "")
 
 
+def _seed_note(info: Mapping) -> str:
+    """How the bar's saved carry served a found path, for its note; "" when tamp was given none."""
+    report = info.get("seed_reuse")
+    if not report:
+        return ""
+    if report.get("outcome") == "reused":
+        return ", the saved carry solved again for this base"
+    if report.get("outcome") == "repaired":
+        first, last = report.get("cut", (0, 0))
+        return f", the saved carry repaired between its rows {first} and {last} of {report.get('rows')}"
+    return f", searched anew (saved carry not used: {report.get('why', 'no reason')})"
+
+
 def _round_note(info: Mapping) -> str:
     """What the corner rounding did to a found path, for its note; "" when it did not run."""
     profile = info.get("round_profile")
@@ -435,8 +448,8 @@ class Route(RouteSearch):
                                           carry=carry)
             if path is not None:
                 kept = f"; {self.margins.note()}; {OWN_ARM_NOTE}" if self.margins is not None else ""
-                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s{_round_note(info)}"
-                          f"{kept}", tries)
+                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s"
+                          f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")
@@ -713,7 +726,8 @@ class Route(RouteSearch):
             seed: The try's random seed (the roadmap ignores it).
             targets: Each moving flange's target pose, None where it has none.
             backend: "birrt" searches; "prm" follows the bar's roadmap (`roadmap_dir`), without a time limit.
-            carry: With "prm", the bar's saved carry: its path seeds the plan, which then runs on several workers.
+            carry: The bar's saved carry. With "birrt" tamp uses it again, solved for this base and repaired where it
+                fails, before it searches; with "prm" its path seeds the plan, which then runs on several workers.
 
         Returns:
             tuple[list | None, dict]: The path (None when none was found) and tamp's info.
@@ -725,6 +739,9 @@ class Route(RouteSearch):
         self.margins = None
         if backend != "prm":
             roadmap = {"search_margins": self.held_margins(goal)}
+        # * The search starts from the bar's saved carry: tamp solves it again for where the robot stands and repairs
+        #   what fails here (`seed_reuse`), and searches from nothing only when that gives no path.
+        seeded = {"seed_path": [list(row) for row in carry.rows]} if backend == "birrt" and carry is not None else {}
         if backend == "prm":
             folder = self.roadmap_dir()
             if not (folder / "roadmap.json.gz").is_file():
@@ -750,7 +767,7 @@ class Route(RouteSearch):
                 #   reading `goal_conf` as values in that order, and a dict there raises.
                 path, info = plan_constrained_dual_arm(planner, self.mirror.state, active_bar_id=bar,
                                                        goal_conf=[float(goal[name]) for name in self.names],
-                                                       random_seed=seed, **HELD, **roadmap)
+                                                       random_seed=seed, **HELD, **roadmap, **seeded)
         except ValueError as mismatch:
             # * The roadmap's RoadmapMismatch and "bar not attached to left tool0" are ValueErrors; the search's is a
             #   bug, reported as such by `planned`.
