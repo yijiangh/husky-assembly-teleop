@@ -112,7 +112,7 @@ Something wrong at any point: Part 10.
 |---|---|---|
 | this PC | any PC with the workspace: the RobotX PC (`CRLRobotxPC`) or Yijiang's laptop | everything runs on it |
 | workspace | `~/Code/ros2_ws_next` (venv `venv`, ssik installed), on this manual's branch | crl-husky in `src/crl-husky` on `jg/ros2` (the commit README names, or later); fzi `cartesian_controllers` in `src/cartesian_controllers` |
-| the Drive | read once by `drive.sh`, which copies the process to the scratch root `~/husky_fake_lab/drive` | the runs go to the scratch copy, never to the real Drive |
+| the Drive | read once by `drive.sh`, which copies the process to the scratch root `~/husky_fake_lab/drive` and makes the Drive's `data_experiment/` folders there, empty | the runs go to the scratch copy, never to the real Drive |
 | ports | the router on `127.0.0.1:7470`, the monitor on 8080 and 8081 | the real lab's monitor uses 8080 and 8081 too: not both at once |
 | logs | `~/husky_fake_lab/logs/` | the monitor's |
 
