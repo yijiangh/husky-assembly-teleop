@@ -712,6 +712,13 @@ def test_a_goal_refused_for_the_pending_mate_is_backed_off_along_the_insert(purg
                           search=FreeSearch(), log=lambda _line: None)
     assert route.ok and route.attempts == 2 and calls[0]["goal_conf"] != calls[1]["goal_conf"]
     assert any("1 mm before its target on the insert's line" in warning for warning in route.warnings)
+    # * As the guide plans: with the goal it checked first. The backed-off goal is solved all the same.
+    checked, first = dict(zip(HELD_JOINTS, calls[0]["goal_conf"])), list(calls[1]["goal_conf"])
+    calls.clear()
+    given = plan_movement(_cindys(mirrors), purged, this, design_scene(purged, "B20_J_transfer"), configs,
+                          search=FreeSearch(), goal_joints=checked, log=lambda _line: None)
+    assert given.ok and given.attempts == 2 and list(calls[0]["goal_conf"]) == list(checked.values())
+    assert calls[1]["goal_conf"] == pytest.approx(first, abs=1e-6)
     spec = classify(purged.process, this.action, this.movement)
     ids = [each.id for each in this.action.movements]
     insert = classify(purged.process, this.action, this.action.movements[ids.index(this.movement.id) + 1])

@@ -488,6 +488,8 @@ class Route(RouteSearch):
                 if backed is not None:
                     back, targets = back + MATE_BACK_OFF, backed
                     goal = self.ik_goal(targets_back={part.arm: pose for part, pose in backed.items()})
+                    self.log(f"{self.step.label}: the next try ends {back * 1e3:.0f} mm before the target on the "
+                             f"insert's line")
                     self.warnings.append(f"the transfer ends {back * 1e3:.0f} mm before its target on the insert's "
                                          f"line: the pending mate's halves overlap at the target")
         budget = "1 try on the roadmap" if prm else f"{tries} tries of {HELD['max_time']:.0f} s"
@@ -668,7 +670,7 @@ class Route(RouteSearch):
                 and the start. A held transfer takes its saved carry's end posture by itself, the one its
                 insert was checked from and on the loading posture's IK solutions, so a search can join the two.
             targets_back: Arm -> world pose of its tool0 in place of the process's target (`backed_off`), solved as
-                the process's targets are.
+                the process's targets are, and in place of the override too.
 
         Returns:
             dict[str, float]: Goal values by joint name, one per name in `names`.
@@ -679,7 +681,8 @@ class Route(RouteSearch):
         """
         if near is None and targets is None and (carry := self.saved_carry()) is not None:
             near = carry.end
-        if self.override is not None:
+        # ! A backed-off target is always solved: the override is the goal checked at the target itself.
+        if self.override is not None and targets_back is None:
             goal = self.joints_of(self.override)
         else:
             reference, what = None, "the servo target"
