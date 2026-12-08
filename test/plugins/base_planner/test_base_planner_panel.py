@@ -294,10 +294,24 @@ def test_station_loads_the_robots_loading_station(tmp_path, stations):
     panel.serial, panel._used = SERIAL, SimpleNamespace(touch=lambda: None)
     panel._target = SimpleNamespace(set=lambda *pose: targets.append(pose))
     panel._say = lambda message, color=NONE: said.append(color == FAIL)
-    ctx = SimpleNamespace(config=SimpleNamespace(data_directory=tmp_path, lab=str(tmp_path / "lab.json")))
+    process = SimpleNamespace(selection=None, stations={})
+    robots = [SimpleNamespace(serial=SERIAL)]
+    ctx = SimpleNamespace(config=SimpleNamespace(data_directory=tmp_path, lab=str(tmp_path / "lab.json"),
+                                                 robots=robots), require=lambda _name: process)
     panel._load_target(ctx, "Station")
     assert targets == ([pytest.approx((3.0, 0.5, math.radians(270.0)))] if stations else [])
     assert said == [not stations]
+    if not stations:
+        return
+    # * The selected action's own station, for this robot's action only (`ProcessContract.stations`).
+    process.stations = {"B1_J": (2.45, -3.4, 2.88), "B2_J": (1.0, 1.0, 0.0)}
+    for action, robot, target in (("B1_J", "robots/own", (2.45, -3.4, 2.88)),
+                                  ("B2_J", "robots/other", pytest.approx((3.0, 0.5, math.radians(270.0)))),
+                                  ("B3_J", "robots/own", pytest.approx((3.0, 0.5, math.radians(270.0))))):
+        process.selection = SimpleNamespace(action=SimpleNamespace(id=action, robot=robot), process=SimpleNamespace(
+            robots={"robots/own": SimpleNamespace(serial=SERIAL), "robots/other": SimpleNamespace(serial="a200-0001")}))
+        panel._load_target(ctx, "Station")
+        assert targets[-1] == target
 
 
 def test_the_preview_slider_follows_only_the_operator():

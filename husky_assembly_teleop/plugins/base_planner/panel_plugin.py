@@ -28,7 +28,7 @@ from html import escape
 import viser
 from crl_husky.follower_path import FollowerPath
 
-from ...config import short_serial
+from ...config import find_robot_serial, short_serial
 from ...colors import TARGET, WHITE
 from ...drive import drive_folder
 from ...plugin_api.context import PluginContext
@@ -123,7 +123,8 @@ class BasePlannerPanel(PlannerPanel):
                                            on_change=self._target_changed)
             load = gui.add_button_group("Load", ["Robot", "Park", "Station", "Step", "Task start", "Task target"],
                                         hint="Set the target to where the robot is now, to its parked pose, to its "
-                                             "loading station (where a bar is mounted on it), to its base pose in "
+                                             "loading station (where a bar is mounted on it; the selected action's "
+                                             "own, if it has one), to its base pose in "
                                              "the step selected in the process plugin, or to the task's start or "
                                              "target")
             # * Step filled in the target blue: the one pressed at every assembly step, among the outlined ones.
@@ -244,6 +245,9 @@ class BasePlannerPanel(PlannerPanel):
     def _load_target(self, ctx: PluginContext, label: str) -> None:
         """Set the target from the robot's current or parked pose, the process plugin's selected step, or the task.
 
+        Station: the robot's loading station from the lab file, or the selected action's own
+        (`ProcessContract.stations`) when that action is this robot's.
+
         Args:
             ctx: This plugin's context.
             label: "Robot", "Park", "Station", "Step", "Task start" or "Task target".
@@ -278,9 +282,16 @@ class BasePlannerPanel(PlannerPanel):
             if station is None:
                 self._say(f"{short_serial(self.serial)} has no loading station in the lab file", FAIL)
                 return
-            self._target.set(*station)
+            # * The selected action's own station, if it is this robot's action and has one (the guide's Save base).
+            process: ProcessContract = ctx.require("process")
+            selection = process.selection
+            robot = selection.process.robots.get(selection.action.robot) if selection is not None else None
+            own = process.stations.get(selection.action.id) if robot is not None and find_robot_serial(
+                ctx.config.robots, robot.serial or "") == self.serial else None
+            self._target.set(*(own or station))
             self._has_target = True
-            self._say(f"target set to the loading station of {short_serial(self.serial)}")
+            self._say(f"target set to {selection.action.id}'s own loading station" if own else
+                      f"target set to the loading station of {short_serial(self.serial)}")
             return
 
         found = self._process_step(ctx)
