@@ -632,8 +632,17 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     wide = mirror.search_check(HELD_JOINTS, wider)
     close = {frozenset(pair): distance for end in ("start", "goal")
              for pair, distance in wide.distances(kept[end]).items()}
-    # Every pair closer than the margin at an end is clamped below what it has there, never refused.
-    assert close and all(kept["pair_margins"][pair] < distance or distance == 0.0 for pair, distance in close.items())
+    # Every pair closer than the margin at an end is clamped below what it has there, never refused; a tool against
+    # a link of its own arm keeps half a millimetre, at an end or on the way.
+    own = {pair for pair in close if any(part.startswith("tools/") for part in pair)
+           and len({part.rsplit("/", 1)[-1][:len("right_ur")] for part in pair}) == 1}
+    assert own and len(close) > len(own)
+    assert all(kept["pair_margins"][pair] < distance or distance == 0.0 for pair, distance in close.items())
+    assert all(kept["pair_margins"][pair] == tamp_route.OWN_ARM_MARGIN for pair in own)
+    assert all(0.0 < kept["pair_margins"][pair] for pair, distance in close.items() if pair not in own and distance)
+    for side in ("left", "right"):
+        tool, link = f"tools/a200-{CINDY}/{side}_ur_arm", f"{CINDY_ID}/{side}_ur_arm_forearm_link"
+        assert kept["pair_margins"][frozenset((tool, link))] == tamp_route.OWN_ARM_MARGIN
     check = mirror.search_check(HELD_JOINTS, kept["margin"], pair_margins=kept["pair_margins"])
     assert check(kept["start"]) is None and check(kept["goal"]) is None
     # The same ends are refused without the clamps.
@@ -643,7 +652,7 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     pairs = {frozenset(names) for *_parts, names, _margin in check._pairs}
     assert any(bar in pair for pair in pairs)
     assert not any(bar in pair and any(part.startswith("tools/") for part in pair) for pair in pairs)
-    assert any("keeps only" in line for line in lines)
+    assert any("keeps only" in line and tamp_route.OWN_ARM_NOTE in line for line in lines)
     mirror.sync(scene)
 
 
