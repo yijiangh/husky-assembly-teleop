@@ -511,6 +511,15 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         return tuple(ClosePart(frozenset((object_id,)), kept, f"the robot and {label}")
                      for object_id, label, kept in plan.path.close)
 
+    def drive_settings(self, ctx: PluginContext, serial: str) -> dict[str, float | None]:
+        """See `BasePlannerContract.drive_settings`."""
+        settings = self._algorithm(BasePlanRequest(serial, (0.0, 0.0, 0.0)))[1]
+        wiggle = self.wiggle_holding(ctx, serial)
+        wiggled = (wiggle is not None and wiggle.holds
+                   and getattr(ctx.world.robots[serial].base, "takes_model", False))
+        return {"margin": settings.margin, "narrow_margin": settings.narrow_margin, "lead": settings.lead,
+                "x_icr_spread": settings.x_icr_spread, "x_icr": wiggle.wiggle.estimate.x_icr if wiggled else None}
+
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
         """The request's algorithm (the default for "") and its default settings with the request's values.
 

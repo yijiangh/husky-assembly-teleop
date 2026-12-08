@@ -743,8 +743,11 @@ class AssemblyGuidePlugin(HuskyPlugin):
             search = self._search(ctx)
             # ! tamp reads the process as authored: the station goes there in that frame, out of the placed build's.
             station = station_in(invert(self._process(ctx).placement), station)
+            # * The drive in is checked as the base planner plans a drive now: its settings, a wiggle's xICR.
+            planner: BasePlannerContract = ctx.require("base_planner")
             replan = CarryReplan(search.roadmap_root, self._run(ctx).view.process.process, part.action, station,
-                                 self.loading_class, planner=search.cdfm_planner)
+                                 self.loading_class, planner=search.cdfm_planner,
+                                 drive=planner.drive_settings(ctx, self.serial_for(part)))
             asked = f"{part.action} {self.loading_class}"
             if not self._replan_press.press(ctx.now(), asked):
                 self._refuse(ctx, PLAN_CARRY, f"plans {replan.bar}'s carry again ({self._class_text()}) "
