@@ -18,7 +18,8 @@ The fake lab itself (panes, page, health chips, safety) is as in
 |---|---|---|
 | 3 | drive to the loading station (one of the robot's named poses in `data/lab/main.json`, `stations`) | moves |
 | 4 | `B20_J_load`: the empty arms travel to the loading posture, the first row of the bar's saved carry | still |
-| 5, 6 | `B20_J_place_bar`, `B20_J_grasp`: you place and clamp the bar by hand | still |
+| 5 | `B20_J_load: wiggle`: the base wiggles in the loading posture (`base_wiggle`, [plugins.md](../lab/plugins.md)) | moves |
+| 6 | `B20_J_place_bar` with `B20_J_grasp`: you place the bar and clamp it by hand, one part, one Done | still |
 | 7 | drive to B20_J's start with the bar: the base planner plans with the bar on the arms, the arms are watched | moves |
 | 8 | `B20_J_transfer`: the CDFM planner (`prm`, the roadmap) plans the carry from the live arms at the live base | still |
 | 9 | servo onto the insert start | still |
@@ -125,15 +126,16 @@ again] (6.1) plans it from the station in force.
   - **Expect:** pane monitor: `B20_J_load — move left_ur_arm, right_ur_arm along the planned path (Rhino obstacles
     not checked), 30 s, largest joint travel 242°` (a warning: over 60°), then `arrived`.
 
-### 4.3 Parts 5 and 6: the bar, by hand
+### 4.3 Part 6: the bar, by hand
 
-- [ ] forward arrow: `part 5 of 13 · BY HAND · B20_J_place_bar: by hand`
-- [ ] boxes [Bar placed] and [Hands clear]: tick both → button [Done]
-  - **Expect:** pane monitor: `guide: B20_J_place_bar: by hand done`. The guide steps to `part 6 of 13 · BY HAND ·
-    B20_J_grasp: by hand`.
-- [ ] boxes [Screws clamped] and [Hands clear]: tick both → button [Done]
-  - **Expect:** pane monitor: `guide: B20_J_grasp: by hand done`. The guide steps to `part 7 of 13 · DRIVE · drive
-    to B20_J's start with the bar`.
+Part 5, the wiggle, comes first: its own folder says what to press.
+
+- [ ] forward arrow: `part 6 of 13 · BY HAND · B20_J_place_bar: by hand`
+- [ ] boxes [Bar placed], [Screws clamped] and [Hands clear]: tick all three → button [Done]
+  - **Expect:** pane monitor: one line for both, `B20_J_place_bar + B20_J_grasp — Operator places the bar by hand;
+    clamp it: tighten the gripper screws of left_ur_arm, right_ur_arm with the tools' buttons until they stall, then
+    Confirm`, then `guide: B20_J_place_bar: by hand done`. The guide steps to `part 7 of 13 · DRIVE · drive to
+    B20_J's start with the bar` *(one part since 2026-12-08, not yet seen in a running monitor)*.
 
 ### 4.4 Part 7: the drive in, with the bar
 
@@ -252,7 +254,7 @@ action that carries its bar)
   touches B20 near the end of the carry); `vertical` has no loading pose (15 minutes). Only its `horizontal` carry
   exists. Its refused drive in was the base, see above, so B21 needs no other class. No other bar was tried by class.
 - [ ] In the guide: back arrow to part 4 (`travel to load`) → [Redo from here] → [Prepare: plan the move]: the travel
-      to load now ends on the new loading posture. Then parts 5 to 7 again.
+      to load now ends on the new loading posture. Then parts 5 to 7 again (the wiggle, the bar, the drive in).
   - In the lab the bar comes off the arms first: the travel to load is planned for empty tools.
 
 The same from a terminal, without the monitor (the new carry is copied to the fake lab's scratch Drive; for the real

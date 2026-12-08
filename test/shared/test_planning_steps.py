@@ -26,12 +26,13 @@ def purged():
 
 
 def test_jointing_steps(purged):
-    """J: one step per movement; with the workaround, the transfer, then mount and grasp, and no travel to load.
+    """J: the grasp goes with the bar placed by hand; with the workaround, the transfer, then both, and no travel to load.
 
     The workaround's transfer runs with empty tools; the operator places and grasps the bar after it.
     """
     jointing = action(purged, "B21_J")
-    assert operator_steps(purged.process, jointing) == [OperatorStep(index) for index in range(5)]
+    assert operator_steps(purged.process, jointing) == [OperatorStep(0), OperatorStep(1, after_motion=(2,)),
+                                                        OperatorStep(3), OperatorStep(4)]
     workaround = operator_steps(purged.process, jointing, transfer_as_free=True)
     assert workaround == [OperatorStep(3, after_motion=(1, 2), skipped=(0,)), OperatorStep(4)]
     assert workaround[0].indices == (3, 1, 2)
