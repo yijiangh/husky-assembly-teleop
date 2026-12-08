@@ -161,8 +161,21 @@ class DriveKind(Kind):
                     "again; then loosen both gripper screws and take the bar out, show the travel to load › Redo "
                     "from here › Prepare twice (it asks whether both tools are empty).",)
 
+    #: The drive to the loading station: its goal, and how to pick a station of the action's own.
+    station_goal = "Bring the robot to the loading station, where the bar is mounted on it."
+    station_todo = ("To load this bar somewhere else: drive the robot to where the bar should be loaded (Control › "
+                    "the robot › Base, or Plan › Base), show this part, then Save base twice: that pose is this "
+                    "action's own loading station, kept by the run. The process panel's Reset station goes back to "
+                    "the lab file's.",)
+
+    def goal_of(self, part: GuidePart) -> str:
+        """The loading station for the drive there, else the action's start."""
+        return self.station_goal if self.guide.at_station(part) else self.goal
+
     def todo_of(self, part: GuidePart) -> tuple[str, ...]:
-        """With the bar on the arms, also what to do when no path is found."""
+        """With the bar on the arms, also what to do when no path is found; to the station, how to pick one."""
+        if self.guide.at_station(part):
+            return (*self.todo[:-1], *self.station_todo, self.todo[-1])
         return (*self.todo, *self.carried_todo) if part.carrying else self.todo
 
     def build(self, ctx: PluginContext, gui: viser.GuiApi) -> None:
@@ -170,12 +183,16 @@ class DriveKind(Kind):
         self._where = gui.add_html("")
 
     def show(self, ctx: PluginContext, part: GuidePart) -> None:
-        """Where the base goes: Rhino's base, or moved by the action's base offset (Save base)."""
+        """Where the base goes: Rhino's base, or moved by the action's base offset (Save base); or which station."""
         x, y, yaw = self.guide.drive_base(part)
         offset = self.guide.process.base_offsets.get(part.action)
+        if self.guide.at_station(part):
+            which = (f"{part.action}'s own station (Save base)" if part.action in self.guide.process.stations
+                     else "the lab file's station")
+        else:
+            which = offset_text(offset) if offset is not None else "Rhino's base"
         self._where.content = block(values(escape(f"target  x {x:+.3f} m  y {y:+.3f} m  "
-                                                  f"yaw {math.degrees(yaw):+.1f}°"),
-                                           escape(offset_text(offset) if offset is not None else "Rhino's base")))
+                                                  f"yaw {math.degrees(yaw):+.1f}°"), escape(which)))
 
     def live(self, ctx: PluginContext, part: GuidePart) -> list[Check]:
         """How far the base still is from the target."""

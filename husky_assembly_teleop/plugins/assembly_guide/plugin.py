@@ -36,6 +36,9 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
 - An action that carries its bar from a loading station shows Loading pose: the class of the bar's saved carry, and
   Plan carry again, which plans it again for a class the operator picks with the run's CDFM planner (`CarryReplan`)
   while the guide goes on.
+- The loading station is the robot's from the lab file, or the action's own: Save base on the drive to the loading
+  station keeps where the robot stands as that action's station (`save_station`; the process plugin holds it, the run
+  keeps it). The folder's station line says which; the parts are built again with it.
 - The process panel draws the shown action's travel to load and transfer with its bar's saved carry, as they run: the
   loading posture from the travel to load's end, the posture before insert from the transfer's (`request_saved_carry`).
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
@@ -69,14 +72,14 @@ from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
 from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ...shared.arm_planner_contract import ArmPlanRequest
-from ...shared.process_contract import Carry
+from ...shared.process_contract import Carry, station_text
 from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
 from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, PLANNER_TEXTS, CarryReplan,
                                                     SavedCarry, read_carry)
 from ...shared.assembly_planning.route_search import FreeSearch, Refused
-from ...shared.assembly_planning.tamp_route import IK_GOALS, run_search
+from ...shared.assembly_planning.tamp_route import IK_GOALS, STATION_NEAR, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
                                               fallback_warning, offers_choice)
 from ...shared.assembly_run_contract import is_live, live_problem
@@ -146,6 +149,8 @@ GOD_PAUSE = 0.3
 #: Back, Next and Redo from here: Back and Next as narrow arrows (`step_buttons_css`).
 REDO = "Redo from here"
 SAVE_BASE = "Save base"
+#: What Save base is called on the drive to the loading station: it keeps the action's own station there.
+SAVE_STATION = "Save base: station"
 NAV_STYLE = f"<style>{step_buttons_css(44)}</style>"
 #: The parts the process panel draws at their movement's target (where the arms go); every other at its start.
 SHOWN_AT_TARGET = frozenset((MOVE, SERVO, INSERT, RETREAT))
@@ -324,7 +329,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 self._save = gui.add_button(SAVE_BASE, icon=viser.Icon.DEVICE_FLOPPY,
                                             hint="Keep where the shown action's robot stands now as the "
                                                  "action's base offset from Rhino's: drives to its start go there "
-                                                 "in this run, and in runs that take its settings. Press twice")
+                                                 "in this run, and in runs that take its settings. On the drive to "
+                                                 "the loading station: keep it as this action's own loading "
+                                                 "station instead, where its bar is loaded. Press twice")
             # * The shown part's chips, a line each: what it needs, how it stands now, its result; then what runs.
             self._chips = gui.add_html("")
             self._guide_line = gui.add_html("")
@@ -693,10 +700,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if self._replan is not None and self._replan.running:
             self._refuse(ctx, PLAN_CARRY, f"{self._replan.bar}'s carry is still being planned: {STOP_CARRY} first")
             return
-        serial = self.serial_for(part)
-        station = station_of(ctx.config.data_directory, ctx.config.lab, serial) if serial else None
+        station = self.station(ctx, part.action)
         if station is None:
-            self._refuse(ctx, PLAN_CARRY, f"no loading station of {self._who(serial)} in the lab file")
+            self._refuse(ctx, PLAN_CARRY, f"no loading station of {self._who(self.serial_for(part))} in the lab file")
             return
         try:
             search = self._search(ctx)
@@ -769,8 +775,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         # ! The loaded process by identity: comparing it would walk the whole process.
         stations = {robot.serial: station for robot in ctx.config.robots
                     if (station := station_of(ctx.config.data_directory, ctx.config.lab, robot.serial)) is not None}
-        new = self._built is None or loaded is not self._built[0] or self._built[1:] != (
-            process.transfer_as_free, self.park_idle, stations)
+        key = (process.transfer_as_free, self.park_idle, stations, dict(process.stations))
+        new = self._built is None or loaded is not self._built[0] or self._built[1:] != key
         if new and self._built is not None and self.procedure.running:
             return  # * Built again once what runs ends: its part's index must hold until then.
         picked = (selection.action.id, selection.movement.id)
@@ -779,20 +785,26 @@ class AssemblyGuidePlugin(HuskyPlugin):
             if picked != (action, movement) and ctx.now() - at < SELECT_WAIT:
                 return
             self._asked = None
-            if not new:
-                self._followed = picked
+            self._followed = picked
+        built = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle, *key[2:]) \
+            if new else []
+        moved = self._only_moved(loaded, key, built) if new else None
         if new:
             if self._built is not None:
-                self._end_auto(ctx, "the parts were built again (a setting or the process changed): choose Auto "
-                                    "again from the part to go on")
-            self._built, self._followed = (loaded, process.transfer_as_free, self.park_idle, stations), picked
+                self._end_auto(ctx, "the parts were built again (a setting, a loading station or the process "
+                                    "changed): choose Auto again from the part to go on")
+            self._built = (loaded, *key)
+            self._loading.clear()
+            self._goal = self._basis = None
+        if moved is not None:
+            # * Only a loading station moved: the part shown stays shown, a pick made meanwhile is followed below.
+            self._restation(built, moved)
+        elif new:
+            self._followed = picked
             self._names = {serial: robot.name for robot in loaded.process.robots.values()
                            if (serial := find_robot_serial(ctx.config.robots, robot.serial or ""))}
             self._outcomes.clear()
-            self._loading.clear()
-            self._goal = self._basis = None
-            self.parts = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle,
-                                        stations)
+            self.parts = built
             self.serials = {action: serial_of(loaded, action, ctx.config.robots) for action in loaded.process.schedule}
             self._carrying = frozenset(part.action for part in self.parts if part.carrying)
             self._done.clear()
@@ -800,10 +812,45 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._flagged.clear()
             self._reopened.clear()
             self._show(ctx, self._part_of(ctx, *picked), select=False)
-        elif picked != self._followed:
+            return
+        if picked != self._followed:
             self._followed = picked
             self._end_auto(ctx, "a movement was picked in the process panel")
             self._show(ctx, self._part_of(ctx, *picked), select=False)
+
+    def _only_moved(self, loaded, key: tuple, built: list[GuidePart]) -> list[int] | None:
+        """The parts that go elsewhere in `built`, when that is all that changed: a loading station moved.
+
+        Args:
+            loaded: The loaded process.
+            key: What `built` was built from, as `_built` keeps it after the process.
+            built: The parts built from them.
+
+        Returns:
+            list[int] | None: Their indices; None when the parts are not the ones there are (another process or
+            setting, a station that came or went), so they are all new.
+        """
+        if self._built is None or loaded is not self._built[0] or self._built[1:3] != key[:2] \
+                or len(built) != len(self.parts):
+            return None
+        if any((old.action, old.kind, old.label, old.carrying) != (new.action, new.kind, new.label, new.carrying)
+               for old, new in zip(self.parts, built)):
+            return None
+        return [index for index, (old, new) in enumerate(zip(self.parts, built)) if old.base != new.base]
+
+    def _restation(self, built: list[GuidePart], moved: list[int]) -> None:
+        """Take the parts that go elsewhere from `built` (`_only_moved`), each to do again; every other part stays.
+
+        The part shown stays shown, and what the other parts' tries left stays theirs.
+        """
+        self.parts = [built[index] if index in moved else part for index, part in enumerate(self.parts)]
+        self._done.difference_update(moved)
+        self._skipped.difference_update(moved)
+        self._reopened.difference_update(moved)
+        for index in moved:
+            self._flagged.pop(index, None)
+            self._flagged_by.pop(index, None)
+            self._outcomes.pop(index, None)
 
     def _forget_redone(self, ctx: PluginContext) -> None:
         """Forget what was done in a new run, and in an action reopened (by the guide or the Assembly tab)."""
@@ -1199,24 +1246,70 @@ class AssemblyGuidePlugin(HuskyPlugin):
         """Where a drive part goes: Rhino's base (`part.base`) moved by its action's base offset, if it has one.
 
         ! Use this, never `part.base`, for a DRIVE part; a PARK part's base is its parked pose, and the drive to a
-          loading station goes to the station.
+          loading station goes to the station the parts were built with (`station`).
         """
-        if part.kind != DRIVE or self._at_station(part):
+        if part.kind != DRIVE or self.at_station(part):
             return part.base
         return self.process.drive_target(part.action, part.base)[0]
 
-    def _at_station(self, part: GuidePart) -> bool:
-        """Whether a part is the drive to its robot's loading station: the carried action's drive without the bar."""
+    def at_station(self, part: GuidePart) -> bool:
+        """Whether a part is the drive to its action's loading station: the carried action's drive without the bar."""
         return part.kind == DRIVE and part.action in self._carrying and not part.carrying
 
+    def station(self, ctx: PluginContext, action: str) -> tuple[float, float, float] | None:
+        """An action's loading station: its own (`ProcessContract.stations`), else its robot's from the lab file.
+
+        None for a robot without a station in the lab file: an action's own counts only where the lab has one, as
+        the parts are built (`parts.action_parts`).
+        """
+        serial = self.serials.get(action)
+        lab = station_of(ctx.config.data_directory, ctx.config.lab, serial) if serial else None
+        return None if lab is None else self._process(ctx).stations.get(action, lab)
+
+    def _save_key(self, part: GuidePart) -> str:
+        """What Save base's second press is for on `part`: its action's station, or its base offset."""
+        return f"station {part.action}" if self.at_station(part) else part.action
+
+    def save_station(self, ctx: PluginContext) -> None:
+        """Save base on the drive to the loading station: keep where the robot stands as the action's own station.
+
+        On a second press. The parts are then built again with it: the drive counts as at its end, and the travel to
+        load, the wiggle and the bar happen there. Refused on any other part, while a procedure runs or waits for Go
+        (its drive would go to the station there was), and once the action's bar may be in the tools: it was loaded
+        at the station there was. The process plugin refuses a robot not live.
+        """
+        part, owner = self.part, self.owner
+        serial = self.serials.get(part.action) if part is not None else None
+        why = ("no process: Load one in the Assembly tab" if part is None else
+               f"{part.label} is no drive to a loading station: {part.action} loads no bar at one (the Transfer "
+               f"workaround on, or no station of its robot in the lab file)" if not self.at_station(part) else
+               f"{part.action} has no robot of its own" if serial is None else
+               f"{owner.label} {'waits for Go' if self.procedure.waiting else 'is running'}: Cancel it first"
+               if owner is not None else
+               f"{part.action}'s bar may be in the tools (placing it has a box ticked or is done): it was loaded at "
+               f"the station there is" if self._bar_placed(ctx, part.action) else "")
+        if why:
+            self._refuse(ctx, SAVE_STATION, why)
+            return
+        if not self._save_press.press(ctx.now(), self._save_key(part)):
+            return
+        said, record = self._process(ctx).request_save_station(part.action, serial)
+        self._saved_said = (said, ctx.now())
+        self._run(ctx).request_record("save_station", action=part.action, movement=part.movement,
+                                      data={**record, "said": said, "from": "guide"})
+
     def save_base(self, ctx: PluginContext) -> None:
-        """Save base: on a second press, keep where the shown action's robot stands as the action's base offset."""
+        """Save base: on a second press, keep where the shown action's robot stands as the action's base offset.
+
+        On the drive to the loading station it keeps the action's own loading station instead (`save_station`).
+        """
         part = self.part
+        if part is not None and self.at_station(part):
+            self.save_station(ctx)
+            return
         serial = self.serials.get(part.action) if part is not None and part.kind != PARK else None
         why = ("no process: Load one in the Assembly tab" if part is None else
                "a park part: show a part of the action whose base to save" if part.kind == PARK else
-               "the drive to the loading station: save the base at the drive with the bar" if self._at_station(part)
-               else
                f"{part.action} has no robot of its own" if serial is None else
                f"{self.owner.label} is running: wait, or Cancel" if self.owner is not None and
                not self.procedure.waiting else "")
@@ -1393,7 +1486,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self.procedure.doing = "planning the drive"
             # ! A park goes to its own pose, never to the base saved for the action it makes room for; the drive to a
             #   loading station to the station, never moved by the action's base offset.
-            goal, which = ((part.base, "the loading station") if self._at_station(part) else
+            own = part.action in self._process(ctx).stations
+            goal, which = ((part.base, f"{part.action}'s own loading station" if own else "the loading station")
+                           if self.at_station(part) else
                            self._process(ctx).drive_target(part.action, part.base) if part.kind == DRIVE else
                            (part.base, "its parked pose"))
             ctx.log_info(f"guide: {part.label}: to {which} x {goal[0]:+.3f} y {goal[1]:+.3f} "
@@ -1412,6 +1507,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
             if self.drive_base(part) != goal:
                 raise RuntimeError("the base target (a base offset kept or reset) changed while the drive waited for "
                                    "Go: Prepare again")
+            if self.at_station(part) and self.station(ctx, part.action) != goal:
+                raise RuntimeError("the loading station (one kept or reset) changed while the drive waited for Go: "
+                                   "Prepare again")
         sent_here = await self._commit(ctx, planner, plan, unknown, serial, "the drive")
         if not sent_here and not self.at_end(ctx, part):
             # * The panel's drive of this plan ended elsewhere (stopped, or replanned there): plan again from here.
@@ -2105,7 +2203,33 @@ class AssemblyGuidePlugin(HuskyPlugin):
         elif self._replan_end is not None:
             chips += check_chip(self._replan_end)
             last = self._replan_end.detail
-        set_changed(self._carry_line, content=chip_row("carry", chips) + note(escape(last)))
+        set_changed(self._carry_line, content=chip_row("station", self._station_chips(ctx, part.action, carry))
+                    + chip_row("carry", chips) + note(escape(last)))
+
+    def _station_chips(self, ctx: PluginContext, action: str, carry: SavedCarry | str) -> str:
+        """The Loading pose folder's station line: where an action's bar is loaded, the lab's station or its own.
+
+        With a warning when the saved carry's drive in was checked from another station.
+        """
+        station = self.station(ctx, action)
+        if station is None:
+            return check_chip(Check("no station", WARN, "The lab file has no loading station of the action's robot"))
+        if action in self._process(ctx).stations:
+            chips = check_chip(Check(f"station of {action} {station_text(station)}", INFO,
+                                     f"{action}'s own loading station, x and y in metres and the yaw, in the lab "
+                                     f"frame ({SAVE_BASE} on the drive to the loading station); the run keeps it. "
+                                     f"The process panel's Reset station goes back to the lab file's"))
+        else:
+            chips = check_chip(Check(f"station lab {station_text(station)}", INFO,
+                                     f"The robot's loading station from the lab file, x and y in metres and the yaw. "
+                                     f"To load this bar elsewhere: drive the robot there, show the drive to the "
+                                     f"loading station, {SAVE_BASE} twice"))
+        checked = carry.station if isinstance(carry, SavedCarry) else None
+        if checked is not None and math.hypot(checked[0] - station[0], checked[1] - station[1]) > STATION_NEAR:
+            chips += check_chip(Check("carry from another station", WARN,
+                                      f"The saved carry's drive in was checked from {station_text(checked)}: "
+                                      f"{PLAN_CARRY} plans it from this station"))
+        return chips
 
     def _draw_saved_carry(self, ctx: PluginContext) -> None:
         """Have the process panel draw the shown action with its bar's saved carry, given again once it was read again.
@@ -2287,8 +2411,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         redoing = self._redo_press.waiting(now) == str(self.index)
         set_changed(self._redo, disabled=part is None, label=again_label(REDO) if redoing else REDO,
                     color=rgb(BUSY if redoing else ACTION))
-        saving = part is not None and self._save_press.waiting(now) == part.action
-        set_changed(self._save, disabled=part is None, label=again_label(SAVE_BASE) if saving else SAVE_BASE,
+        saving = part is not None and self._save_press.waiting(now) == self._save_key(part)
+        save = SAVE_STATION if part is not None and self.at_station(part) else SAVE_BASE
+        set_changed(self._save, disabled=part is None, label=again_label(save) if saving else save,
                     color=rgb(BUSY if saving else ACTION))
         finished = part is not None and self.is_done(ctx, part, self.index)
         manual = part is not None and self.kinds[part.kind].manual
@@ -2445,8 +2570,17 @@ class AssemblyGuidePlugin(HuskyPlugin):
             html += note(escape(f"{self._name(owner)} {what}: Back or Next to it to answer; Cancel stops it here."),
                          CURRENT)
         said, said_at = self._saved_said
-        if self._save_press.waiting(now) == part.action:
-            serial = self.serials.get(part.action, "")
+        serial = self.serials.get(part.action)
+        if self.at_station(part) and self._save_press.waiting(now) == self._save_key(part):
+            here = "where it stands"
+            if serial in ctx.world.robots:
+                x, y, yaw = floor_pose(ctx.kinematics.base_pose(serial))
+                here = f"x {x:+.3f} y {y:+.3f} yaw {math.degrees(yaw):+.1f}°"
+            html += warning(escape(f"Press {SAVE_STATION} again within {SECOND_PRESS_SECONDS:g} s: the loading "
+                                   f"station of {part.action} here: {here}, where {self._who(serial)} stands, kept "
+                                   f"by the run. Its travel to load, wiggle and bar happen here; every other action "
+                                   f"keeps the lab file's station."))
+        elif self._save_press.waiting(now) == part.action:
             html += warning(escape(f"Press {SAVE_BASE} again within {SECOND_PRESS_SECONDS:g} s: "
                                    f"where {self._who(serial)} stands becomes {part.action}'s base offset from "
                                    f"Rhino's, kept by the run: drives to its start go there."))

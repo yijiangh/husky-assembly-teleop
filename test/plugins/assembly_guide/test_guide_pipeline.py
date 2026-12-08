@@ -86,6 +86,7 @@ class Process:
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
         self.base_offsets, self.saves = {}, []
+        self.stations = {}
         self.carries = []
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 

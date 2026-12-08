@@ -12,6 +12,7 @@ and the mark, and folds the ungrasp into the retreat it runs with. Pure: any thr
 * A robot with a loading station (`world.lab`) that carries its bar (the transfer workaround off) drives twice: to
   the station, where the arms travel to load and the bar is mounted, then to the action's start with the bar held.
   Between the travel to load and the bar, it wiggles: the drive with the bar plans with the turning centre measured.
+  An action with a loading station of its own (`ProcessContract.stations`) loads there instead of at its robot's.
 * Parking is the simple rule for now: before an action of a robot, every other configured robot that holds no bar at
   the action's start stows its arms and drives to its parked pose (park.yaml), so it never stands in the way. A robot
   parked already has nothing to do. Actions by hand park nothing.
@@ -107,7 +108,8 @@ def floor_pose(pose: Pose) -> tuple[float, float, float]:
 
 
 def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: bool = False,
-                 stations: Mapping[str, tuple[float, float, float]] | None = None) -> list[GuidePart]:
+                 stations: Mapping[str, tuple[float, float, float]] | None = None,
+                 own_stations: Mapping[str, tuple[float, float, float]] | None = None) -> list[GuidePart]:
     """One action's parts in run order.
 
     Parking the robots it does not use (with `park`), the drive to its start, each step's executor parts, Mark done.
@@ -123,6 +125,8 @@ def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: b
         park: Park the robots the action does not use first (`park_parts`; the guide's "Park idle robots").
         stations: Robot serial -> its loading station (x, y, yaw) in metres and radians (`world.lab`); None or no
             entry: the robot loads where the action starts.
+        own_stations: Action -> its own loading station, likewise (`ProcessContract.stations`): where this action's
+            bar is loaded instead, if its robot has a station at all.
     """
     action = loaded.process.actions[action_id]
     movements = action.movements
@@ -144,6 +148,8 @@ def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: b
     #   then comes right before it, with the bar held, and the action begins with the drive to the station.
     serial = find_robot_serial(robots, loaded.process.robots[action.robot].serial or "") if action.robot else None
     station = (stations or {}).get(serial) if drives else None
+    if station is not None:
+        station = (own_stations or {}).get(action_id, station)
     carry = next((step for step, plans in planned if plans and plans[0].routine is Routine.TRANSFER_HELD), None) \
         if station is not None else None
     if carry is not None:
@@ -224,10 +230,11 @@ def park_parts(loaded, action_id: str, robots, movement: str, movement_index: in
 
 
 def schedule_parts(loaded, robots, transfer_as_free: bool, park: bool = False,
-                   stations: Mapping[str, tuple[float, float, float]] | None = None) -> list[GuidePart]:
-    """Every scheduled action's parts, in schedule order; `park` and `stations` as for `action_parts`."""
+                   stations: Mapping[str, tuple[float, float, float]] | None = None,
+                   own_stations: Mapping[str, tuple[float, float, float]] | None = None) -> list[GuidePart]:
+    """Every scheduled action's parts, in schedule order; `park` and the stations as for `action_parts`."""
     return [part for action_id in loaded.process.schedule
-            for part in action_parts(loaded, action_id, robots, transfer_as_free, park, stations)]
+            for part in action_parts(loaded, action_id, robots, transfer_as_free, park, stations, own_stations)]
 
 
 def _label(movement: str, plan: PartPlan) -> str:

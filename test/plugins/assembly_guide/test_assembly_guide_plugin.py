@@ -19,11 +19,11 @@ from robot_lab import FakeRun, RobotLab
 from husky_assembly_teleop.shared.process_scene.live_scene import SceneNotShown
 from husky_assembly_teleop.plugins.assembly_guide import plugin as guide_module
 from husky_assembly_teleop.plugins.assembly_guide.parts import DRIVE, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, \
-    PARK, RETREAT, WIGGLE
+    PARK, RETREAT, WIGGLE, floor_pose
 from husky_assembly_teleop.shared.base_wiggle.store import Holding
 from husky_assembly_teleop.world.checks import INFO, WARN
 from husky_assembly_teleop.plugins.assembly_guide.plugin import AUTO, AUTO_PLAN_TRIES, GOD, OFF, PREPARE_ZERO, REDO, \
-    SAVE_BASE, AssemblyGuidePlugin, simulation_problem
+    SAVE_BASE, SAVE_STATION, AssemblyGuidePlugin, simulation_problem
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import SavedCarry
 from husky_assembly_teleop.shared.assembly_tab.ik_choice import FALLBACK_SLOWDOWN, NEXT_SOLUTION
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
@@ -68,6 +68,8 @@ class Process:
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
         self.base_offsets, self.saves, self.saved_carries = {}, [], []
+        #: Its own loading stations; the robots' bases a save reads (the lab's, set by `Guide`).
+        self.stations, self.station_saves, self.bases = {}, [], {}
         self.at_target = False
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 
@@ -91,6 +93,17 @@ class Process:
         """Keep the request; say it was kept."""
         self.saves.append((action_id, serial))
         return f"{serial}'s base kept for {action_id}", {"action": action_id, "serial": serial}
+
+    def request_save_station(self, action_id, serial):
+        """Keep the robot's base as the action's own station, as the process plugin does; say it was kept."""
+        self.station_saves.append((action_id, serial))
+        self.stations = {**self.stations, action_id: floor_pose(self.bases[serial])}
+        return f"{serial}'s base kept as {action_id}'s loading station", {"action": action_id, "serial": serial}
+
+    def request_reset_station(self, action_id):
+        """Drop it."""
+        self.stations = {action: station for action, station in self.stations.items() if action != action_id}
+        return f"{action_id}: the lab file's loading station again"
 
     def request_select(self, index: int) -> None:
         """Select the authored movement `index`, shown as the panel shows it."""
@@ -247,6 +260,7 @@ class Guide(RobotLab):
         self.bases[CINDY] = Pose((3.0, 1.0, 0.0))
         self.tick(self.ctx.t)
         self.process = Process(loaded, movement)
+        self.process.bases = self.bases
         self.run = Run(loaded, None, self.process)
         self.executor = Executor(self.ctx)
         self.base_planner = BasePlanner(self.bases)
@@ -2278,8 +2292,20 @@ def test_a_wiggle_that_measures_nothing_fails_its_part(monkeypatch):
     asyncio.run(walk())
 
 
+def _station_drive(guide, action: str = "B20_J"):
+    """An action's drive to the loading station."""
+    return next(part for part in guide.parts if part.action == action and guide.at_station(part))
+
+
+def _show_station_drive(lab: Guide, action: str = "B20_J"):
+    """Show an action's drive to the loading station; the part."""
+    part = _station_drive(lab.guide, action)
+    lab.guide._show(lab.ctx, lab.guide.parts.index(part), select=False)
+    return part
+
+
 def test_a_base_offset_moves_the_drive_with_the_bar_never_the_drive_to_the_station(monkeypatch):
-    """The station is where the bar is mounted, the offset is the action's: Save base is refused at the station."""
+    """The station is where the bar is mounted, the offset is the action's: Save base there keeps no base offset."""
     lab, _saved = carried(monkeypatch)
 
     async def walk():
@@ -2292,7 +2318,172 @@ def test_a_base_offset_moves_the_drive_with_the_bar_never_the_drive_to_the_stati
         assert guide.drive_base(carried_in) != carried_in.base
         guide._show(lab.ctx, guide.parts.index(station), select=False)
         guide.save_base(lab.ctx)
-        assert "loading station" in guide.refusal(lab.ctx.t).detail and lab.process.saves == []
+        lab.ctx.t += 1.0
+        guide.save_base(lab.ctx)
+        assert lab.process.saves == [] and lab.process.station_saves == [("B20_J", CINDY)]
+
+    asyncio.run(walk())
+
+
+def test_save_base_on_the_station_drive_keeps_where_the_robot_stands_as_the_actions_own_station(monkeypatch):
+    """The second press saves it for that action only; its drive is rebuilt at its end, the part stays shown."""
+    lab, _saved = carried(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        part = _show_station_drive(lab)
+        others = [each for each in guide.parts if each is not part]
+        index, travel = guide.index, guide.parts[guide.index + 1]
+        await lab.ticks()
+        assert part.base == (3.0, 0.5, 0.0) and not guide.at_end(lab.ctx, part), "Cindy stands 0.5 m from the lab's"
+        assert "station lab (3.00, 0.50, 0°)" in guide._carry_line.content
+        assert guide._save.label == SAVE_STATION
+        assert "Save base twice" in guide_module.description(guide.kinds[DRIVE], part)
+        guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert lab.process.station_saves == [] and guide._save.label == f"{SAVE_STATION}?", "waits for its second press"
+        assert "the loading station of B20_J here: x +3.000 y +1.000 yaw +0.0°" in guide._notes.content
+        lab.ctx.t += 1.0
+        guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert lab.process.station_saves == [("B20_J", CINDY)] and lab.process.saves == [], "no base offset"
+        data = next(fields["data"] for event, fields in lab.run.records if event == "save_station")
+        assert data["from"] == "guide" and data["serial"] == CINDY
+        moved = guide.part
+        assert guide.index == index and moved.label == part.label and moved is not part, "built again, still shown"
+        assert moved.base == (3.0, 1.0, 0.0) and guide.at_end(lab.ctx, moved)
+        assert "at its end" in [check.label for check in guide._results(lab.ctx, index)]
+        assert "station of B20_J (3.00, 1.00, 0°)" in guide._carry_line.content
+        assert "own station (Save base)" in guide.kinds[DRIVE]._where.content
+        assert guide.parts[index + 1] is travel and [each for each in guide.parts if each is not moved] == others
+        # * Every other carried action still drives to the lab file's station.
+        later = [each for each in guide.parts if guide.at_station(each) and each.action != "B20_J"]
+        assert later and all(each.base == (3.0, 0.5, 0.0) for each in later)
+
+    asyncio.run(walk())
+
+
+def test_a_station_saved_or_reset_keeps_what_the_other_parts_left_and_makes_its_drive_to_do_again(monkeypatch):
+    """Only the drive whose station moved loses its result; reset, it goes to the lab file's station again."""
+    lab, _saved = carried(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        _show_station_drive(lab)
+        index = guide.index
+        guide._done.update((index, index + 2))
+        lab.bases[CINDY] = Pose((2.0, -1.0, 0.0))
+        guide.save_base(lab.ctx)
+        lab.ctx.t += 1.0
+        guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert guide._done == {index + 2}, "the wiggle's result stays, the drive's went with its old station"
+        assert guide.part.base == (2.0, -1.0, 0.0) and guide.at_end(lab.ctx, guide.part)
+        assert lab.process.request_reset_station("B20_J") == "B20_J: the lab file's loading station again"
+        await lab.ticks()
+        assert guide.index == index and guide.part.base == (3.0, 0.5, 0.0), "the lab file's again, still shown"
+        assert not guide.at_end(lab.ctx, guide.part)
+        assert "station lab (3.00, 0.50, 0°)" in guide._carry_line.content
+
+    asyncio.run(walk())
+
+
+def test_save_station_refuses_what_would_load_the_bar_elsewhere_than_the_guide_shows(monkeypatch):
+    """Not on another part, not while its drive waits for Go, not with the bar placed, not for a robot not live."""
+    lab = Guide(monkeypatch)
+
+    async def workaround_on():
+        await lab.ticks()
+        assert lab.guide.part.kind == DRIVE and not lab.guide.at_station(lab.guide.part)
+        lab.guide.save_station(lab.ctx)
+        assert "no drive to a loading station" in lab.guide.refusal(lab.ctx.t).detail
+        lab.guide.save_base(lab.ctx)
+        lab.ctx.t += 1.0
+        lab.guide.save_base(lab.ctx)
+        assert lab.process.saves == [("B20_J", CINDY)] and lab.process.station_saves == [], "the base offset, as ever"
+
+    asyncio.run(workaround_on())
+    lab, _saved = carried(monkeypatch)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        _show_station_drive(lab)
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert guide.procedure.waiting
+        guide.save_base(lab.ctx)
+        assert "waits for Go: Cancel it first" in guide.refusal(lab.ctx.t).detail
+        guide.cancel(lab.ctx)
+        await lab.ticks()
+        # * The process plugin refuses a robot not live: nothing is kept, the parts stay.
+        parts = guide.parts
+        lab.process.request_save_station = lambda action, serial: ("not saved: 0806's state is 3.0 s old", {})
+        guide.save_base(lab.ctx)
+        lab.ctx.t += 1.0
+        guide.save_base(lab.ctx)
+        await lab.ticks()
+        assert guide.parts is parts and "not saved: 0806&#x27;s state is 3.0 s old" in guide._notes.content
+        del lab.process.request_save_station
+        # * The bar placed: it was loaded at the station there is.
+        placing = next(each for each in guide.parts if each.action == "B20_J" and guide._zeroes(each))
+        lab.executor.done.setdefault("B20_J", set()).update(placing.done_keys)
+        lab.ctx.t += 10.0
+        guide.save_base(lab.ctx)
+        assert "bar may be in the tools" in guide.refusal(lab.ctx.t).detail
+        lab.ctx.t += 1.0
+        guide.save_base(lab.ctx)
+        assert lab.process.station_saves == [] and lab.process.stations == {}
+
+    asyncio.run(walk())
+
+
+def test_a_station_reset_while_its_drive_waits_for_go_is_not_driven_and_the_parts_wait(monkeypatch):
+    """The parts are built again only once the drive ended; Go on the plan to the old station drives nowhere."""
+    lab, _saved = carried(monkeypatch)
+    lab.process.stations = {"B20_J": (2.0, -1.0, 0.0)}
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        part = _show_station_drive(lab)
+        assert part.base == (2.0, -1.0, 0.0)
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert lab.base_planner.requests[-1].goal == (2.0, -1.0, 0.0)
+        before, parts = lab.bases[CINDY], guide.parts
+        lab.process.request_reset_station("B20_J")
+        await lab.ticks()
+        assert guide.parts is parts and guide.procedure.waiting, "not built again while it waits"
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.bases[CINDY] is before and "loading station" in guide.procedure.outcome.detail
+        assert guide.part.base == (3.0, 0.5, 0.0) and guide.part.label == part.label
+
+    asyncio.run(walk())
+
+
+def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is_from_another(monkeypatch):
+    """The carry is planned from the station the action loads at; one checked from elsewhere is flagged."""
+    lab, _saved = carried(monkeypatch)
+    monkeypatch.setattr(guide_module, "read_carry", lambda *_args: SavedCarry(
+        Path("carry.json"), ("joint",), ((0.0,),), (3.0, 0.5, 0.0), (0.0,) * 7, "back"))
+
+    async def walk():
+        await lab.ticks()
+        assert "carry from another station" not in lab.guide._carry_line.content
+        lab.process.stations = {"B20_J": (1.0, -2.0, 0.5)}
+        await lab.ticks()
+        assert "carry from another station" in lab.guide._carry_line.content
+        assert lab.guide.station(lab.ctx, "B20_J") == (1.0, -2.0, 0.5)
+        assert lab.guide.station(lab.ctx, "B21_J") == (3.0, 0.5, 0.0)
+        lab.guide.plan_carry(lab.ctx)
+        lab.ctx.t += 0.5
+        lab.guide.plan_carry(lab.ctx)
+        await lab.ticks()
+        assert lab.guide._replan.running and lab.guide._replan.station == (1.0, -2.0, 0.5)
 
     asyncio.run(walk())
 

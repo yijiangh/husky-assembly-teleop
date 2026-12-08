@@ -9,7 +9,7 @@ from planning_fixtures import ALICE, BELLE, CINDY, purged_process, robot_config
 
 from husky_assembly_teleop.plugins.assembly_guide.parts import (DRIVE, GRIPPER, HAND, INSERT, MARK, MOVE, PARK,
                                                                 RETREAT, SERVO, WIGGLE, action_parts, arm_arrived,
-                                                                base_arrived)
+                                                                base_arrived, schedule_parts)
 from scaffolding_assembly_core.geometry import Pose
 
 
@@ -60,6 +60,25 @@ def test_a_carried_bar_is_loaded_at_the_station_and_driven_in(loaded):
     for other in ("B20_R", "B21_H"):
         assert action_parts(loaded, other, robots, False, stations={f"a200-{CINDY}": station}) == \
             action_parts(loaded, other, robots, False)
+
+
+def test_an_action_with_a_station_of_its_own_loads_there_and_every_other_at_its_robots(loaded):
+    """B20_J's own station moves only its drive to the station; without a station of its robot it counts for nothing."""
+    robots = tuple(robot_config(serial) for serial in (ALICE, BELLE, CINDY))
+    lab, own = {f"a200-{CINDY}": (3.0, 0.5, math.radians(270.0))}, {"B20_J": (2.45, -3.4, math.radians(165.0))}
+    plain = action_parts(loaded, "B20_J", robots, False, stations=lab)
+    moved = action_parts(loaded, "B20_J", robots, False, stations=lab, own_stations=own)
+    assert [(part.kind, part.label) for part in moved] == [(part.kind, part.label) for part in plain]
+    assert moved[0].label == "drive to the loading station for B20_J" and moved[0].base == own["B20_J"]
+    assert [part.base for part in moved[1:]] == [part.base for part in plain[1:]], "the drive in goes where it did"
+    every = schedule_parts(loaded, robots, False, stations=lab, own_stations=own)
+    stations = {part.action: part.base for part in every if part.label.startswith("drive to the loading station")}
+    assert len(stations) > 1 and stations.pop("B20_J") == own["B20_J"]
+    assert set(stations.values()) == {lab[f"a200-{CINDY}"]}
+    # * No station of its robot in the lab file, or the workaround on: no drive to a station, its own or not.
+    without = action_parts(loaded, "B20_J", robots, False)
+    assert action_parts(loaded, "B20_J", robots, False, own_stations=own) == without
+    assert action_parts(loaded, "B20_J", robots, True, stations=lab, own_stations=own) == parts(loaded, "B20_J")
 
 
 def test_a_hold_and_a_release(loaded):
