@@ -118,7 +118,8 @@ def run_search(settings, drive_root: Path | None) -> FreeSearch:
     root = settings.plan_roadmap_root or (str(drive_root / PRM_BENCH) if drive_root else "")
     return FreeSearch(settings.plan_max_time, settings.plan_max_iterations, settings.plan_joint_resolution,
                       settings.plan_tries, settings.plan_swept_check, cdfm_planner=settings.plan_cdfm_planner,
-                      roadmap_root=root, placement=settings.placement_pose)
+                      roadmap_root=root, placement=settings.placement_pose,
+                      held_margin=settings.plan_held_margin_mm / 1e3)
 
 
 def plan_movement(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, snapshot: Scene,
@@ -474,6 +475,9 @@ class Route(RouteSearch):
                                           carry=carry)
             if path is not None:
                 kept = f"; {self.margins.note()}; {OWN_ARM_NOTE}" if self.margins is not None else ""
+                if self.margins is not None and self.margins.default != HELD_PLAN_MARGINS.default:
+                    kept += (f"; the run's held margin is {self.margins.default * 1e3:g} mm (usual "
+                             f"{HELD_PLAN_MARGINS.default * 1e3:g})")
                 self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s"
                           f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
                 return self.solved(path, targets)
@@ -748,6 +752,9 @@ class Route(RouteSearch):
     def held_margins(self, goal: Mapping[str, float]) -> Callable[[object, list[str]], dict]:
         """The margins tamp's held search plans with: HELD_PLAN_MARGINS, clamped where the start or the goal is closer.
 
+        The run's held margin (`FreeSearch.held_margin`) is what a pair keeps by default; tamp checks a saved carry's
+        rows with the same margins before it uses them again.
+
         tamp asks once the world it searches in stands (its floor slab added, the pending mate's contacts no longer
         allowed), so a pair is clamped by the distance it has there; what was kept is in `margins`. A tool against
         the links of its own arm keeps OWN_ARM_MARGIN only.
@@ -763,7 +770,8 @@ class Route(RouteSearch):
 
         def margins(world: object, names: list[str]) -> dict:
             order = [self.names.index(name) for name in names]
-            kept = HELD_PLAN_MARGINS.clamped_at(world, names, *([end[i] for i in order] for end in ends))
+            usual = replace(HELD_PLAN_MARGINS, default=self.search.held_margin)
+            kept = usual.clamped_at(world, names, *([end[i] for i in order] for end in ends))
             # * A tool against its own arm keeps OWN_ARM_MARGIN only (a clearance checks it for contact only): the
             #   bar's pose sets the wrists, and a wrist link sits a millimetre or two from its tool in many held
             #   postures. Less still where an end is closer.
