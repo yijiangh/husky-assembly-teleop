@@ -62,6 +62,22 @@ def test_a_carry_turns_by_whole_turns_to_start_nearest_the_arms_where_its_ends_s
     assert carry.near(carry.start, (-4.19,) * 3, (4.19,) * 3) == carry
 
 
+def test_a_carry_planned_on_a_turn_outside_the_limits_comes_onto_one_within_them():
+    """A shoulder lift planned outside the monitor's lift range turns a whole turn back into it.
+
+    B49's carry has it at 158° to 204°: the URDF allows that, the lift range does not, and the arms stand nearer the
+    planned turn. A joint no turn fits stays as planned.
+    """
+    turn = 2 * math.pi
+    lift, far = (math.radians(158.4), math.radians(203.6)), (1.0, 7.0)
+    carry = SavedCarry(Path("carry.json"), ("lift", "far"), ((lift[0], far[0]), (lift[1], far[1])), None, (0.0,) * 7)
+    limits = ((math.radians(-270.0), -4.19), (math.radians(90.0), 4.19))
+    near = carry.near({"lift": math.radians(-5.0), "far": 0.0}, *limits)
+    assert near.start["lift"] == pytest.approx(lift[0] - turn) and near.end["lift"] == pytest.approx(lift[1] - turn)
+    assert near.start["far"] == 1.0 and near.end["far"] == 7.0, "1 to 7 rad spans more than the limits: no turn fits"
+    assert near.near({"lift": math.radians(-5.0), "far": 0.0}, *limits) == near, "turned once, it stays"
+
+
 def test_a_missing_carry_is_refused_with_the_command_that_plans_it(purged, tmp_path):
     """No file: the refusal names the file and the planning command for that bar; no root: says so."""
     command = "no saved carry for B20 at .*carry.json: plan it with .*--bar B20 .*--save-carry"
