@@ -181,6 +181,8 @@ class MonitorConfig:
         tick_period: Seconds between ticks.
         viser_port: Port the desktop page listens on. Pinned: the monitor refuses to start if it is taken.
         phone_port: Port the phone page listens on. Pinned too.
+        remote_port: Port the remote panel (`ui/remote.py`) listens on, on this PC only; 0 for none. It presses
+            and sets only while everything is simulated.
         enabled_plugins: Plugins to load: DEFAULT_PLUGINS, then the requested ones.
         max_plugin_errors: Consecutive ticks a plugin may raise in before it is stopped.
         late_tick_warn_ratio: Warn, with where the time went, when a tick starts more than this fraction of
@@ -203,6 +205,7 @@ class MonitorConfig:
     tick_period: float = 0.05
     viser_port: int = 8080
     phone_port: int = 8081
+    remote_port: int = 0
     enabled_plugins: tuple[str, ...] = ()
     max_plugin_errors: int = 3
     late_tick_warn_ratio: float = 0.2
@@ -374,6 +377,8 @@ def config_from_ros_parameters(node: Node) -> MonitorConfig:
     - `recording_format`: "npz" (the default) or "json".
     - Robots may be named instead of numbered, in `robots` and `tools` alike. `robots:="[]"` runs without robots.
     - `viser_port` (8080) and `phone_port` (default the next port): a second monitor needs `viser_port:=8095`.
+    - `remote_port`: the remote panel's port, for a simulation run by a script (`ui/remote.py`); 0 (the default) for
+      none.
     - `layout`: a person's layout file; empty for ~/.config/husky_monitor/layout.json (`ui/layout.py`).
 
     Args:
@@ -397,6 +402,7 @@ def config_from_ros_parameters(node: Node) -> MonitorConfig:
     node.declare_parameter("viser_port", MonitorConfig.viser_port)
     # * 0: the port after viser_port, so a second monitor needs only viser_port:=8095.
     node.declare_parameter("phone_port", 0)
+    node.declare_parameter("remote_port", MonitorConfig.remote_port)
     node.declare_parameter("layout", "")
 
     def string_list(name: str) -> tuple[str, ...]:
@@ -434,6 +440,7 @@ def config_from_ros_parameters(node: Node) -> MonitorConfig:
         lab=node.get_parameter("lab").get_parameter_value().string_value.strip(),
         viser_port=viser_port,
         phone_port=node.get_parameter("phone_port").value or viser_port + 1,
+        remote_port=node.get_parameter("remote_port").value,
         layout=Path(layout_text).expanduser() if (layout_text := node.get_parameter("layout").value.strip()) else None,
     )
 

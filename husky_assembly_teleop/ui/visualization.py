@@ -720,6 +720,11 @@ class Visualization:
         """tuple[int, int]: The ports the desktop and the phone page listen on."""
         return self._server.get_port(), self._phone.server.get_port()
 
+    @property
+    def server(self) -> viser.ViserServer:
+        """viser.ViserServer: The desktop page's server, for the remote panel (`ui/remote.py`)."""
+        return self._server
+
     def stop(self) -> None:
         """Shut both servers down and join their threads."""
         self._server.stop()
