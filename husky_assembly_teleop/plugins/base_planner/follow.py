@@ -35,6 +35,14 @@ def xicr_range(centre: float, spread: float) -> tuple[float, float]:
     return centre - spread, centre + spread
 
 
+def turning_centre(x_icr: float, model: dict) -> float:
+    """How far the tracked point lies ahead of the point the base turns about, metres, for xICR `x_icr`.
+
+    The base moves sideways xICR·ω and turns steering_efficiency·ω, so every length a turn swings is this, not xICR.
+    """
+    return x_icr / model["steering_efficiency"]
+
+
 def true_xicr(x_model: float, measured: float | None) -> float:
     """The robot's true xICR a path is checked around: `measured` (a wiggle's), else the follower model's `x_model`."""
     return x_model if measured is None else measured

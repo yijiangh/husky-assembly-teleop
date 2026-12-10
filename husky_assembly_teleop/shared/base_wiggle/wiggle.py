@@ -110,8 +110,8 @@ class WiggleEstimate:
         right: The same, from the right turns only.
         r2: Share of the sideways travel the fit explains.
         left_offset: How far the turning centre lies to the left of the tracked point, metres: forward travel per
-            radian turned, signed by the turn, so a steady forward creep both ways cancels in it. The model has no term
-            for it.
+            radian turned, signed by the turn, so a steady forward creep both ways cancels in it. x steering efficiency
+            it is the base model's yICR: the planner checks the path as followed with it.
         steering_efficiency: Turn rate per turn rate commanded while turning steadily (`STEADY`).
         x_icr: The turning centre × steering efficiency, as crl-husky's model files define xICR, metres.
         turned_left: Angle turned left, radians.

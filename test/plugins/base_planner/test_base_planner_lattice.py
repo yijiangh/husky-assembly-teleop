@@ -40,7 +40,7 @@ ACROSS = np.array([-ALONG[1], ALONG[0]])
 #: Alice's arm and other side's reach from base_footprint, metres.
 ARM, OTHER_SIDE = 0.885, 0.346
 #: How far the default follower model puts the turning centre ahead of base_footprint, metres.
-AHEAD = -load_model(FOLLOWER_MODEL)["xICR"]
+AHEAD = -load_model(FOLLOWER_MODEL)["xICR"] / load_model(FOLLOWER_MODEL)["steering_efficiency"]
 
 
 @pytest.fixture(autouse=True)
@@ -343,7 +343,7 @@ def test_a_path_refused_as_followed_is_the_reason_and_the_drawing(world, robots,
     The reason names Cindy and the xICR, the detail has both searches, the way drawn is the follower's trace up to
     where it hits her, and Collisions gets the robot there.
     """
-    def straight(poses, icr, model, linear, angular):
+    def straight(poses, icr, model, linear, angular, _y_icr=None):
         return np.linspace(poses[0], poses[-1], 400), ""
 
     monkeypatch.setattr(lattice, "followed", straight)
@@ -592,3 +592,21 @@ def test_a_path_that_hits_as_followed_shows_the_robot_where_it_hits(world, robot
     assert hit is not None and hit.where == "the path as followed" and hit.robot == alice
     at = hit.scene.robots[alice].base.position
     assert 0.0 < at[0] < 4.0 and abs(at[1]) < 1e-6 and any("0806" in other for _, other in hit.pairs)
+
+
+def test_a_loaded_robots_path_turns_about_x_icr_over_the_steering_efficiency(world, robots, alice):  # noqa: F811
+    """A loaded robot's path swings base_footprint about the point the base really turns about.
+
+    A wiggle of xICR -38 cm at steering efficiency 1.65 turns about the point 23 cm ahead, not 38 cm.
+    """
+    world.sync(_snapshot(robots))
+    settings = Settings(follower_model="cindy_tiles", follower_wiggle=(-0.38, 1.65), lead=0.0)
+    result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), threading.Event(), settings)
+    assert result.path is not None
+    points = np.array(result.path.points)
+    turning = np.abs(np.diff(points[:, 2])) > 1e-3
+    assert turning.sum() >= 3
+    for lever, still in ((0.38 / 1.65, True), (0.38, False)):
+        centres = points[:, :2] + lever * np.column_stack([np.cos(points[:, 2]), np.sin(points[:, 2])])
+        moved = np.linalg.norm(np.diff(centres, axis=0), axis=1)[turning]
+        assert (moved.max() < 1e-6) == still

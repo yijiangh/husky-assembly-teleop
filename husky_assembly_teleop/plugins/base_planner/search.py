@@ -102,7 +102,8 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
             result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
         if result.path is not None:
             slowed_path, unfinished = narrowed(world, own, result.path, settings.margin, close, planned_model(settings),
-                                               settings.x_icr_spread, abort, settings.true_x_icr)
+                                               settings.x_icr_spread, abort, settings.true_x_icr,
+                                               getattr(settings, "true_y_icr", None))
             result = (replace(result, path=slowed_path) if slowed_path is not None
                       else PlanResult(None, unfinished or "cancelled", result.seconds))
         return result, {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
@@ -193,7 +194,7 @@ def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[t
 
 def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
              spread: float, abort: threading.Event | None = None,
-             true_x_icr: float | None = None) -> tuple[BasePath | None, str]:
+             true_x_icr: float | None = None, true_y_icr: float | None = None) -> tuple[BasePath | None, str]:
     """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
 
     ! A path the simulated follower does not finish with some xICR of the range is refused, whichever algorithm found
@@ -216,6 +217,7 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
         spread: How far the true xICR may be from `true_x_icr`, either way, metres.
         abort: Ends the measuring early, returning None; None: never.
         true_x_icr: The robot's true xICR (a wiggle's), metres; None for the model's.
+        true_y_icr: The robot's true yICR (a wiggle's), metres; None for the model's.
 
     Returns:
         tuple: The path slowed, with its margin and close list, and ""; or None and why the follower does not finish it,
@@ -240,7 +242,7 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
             note(poses)
     x_true = true_xicr(model["xICR"], true_x_icr)
     for icr in sorted({*xicr_range(x_true, spread), x_true}):
-        trace, why = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
+        trace, why = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, true_y_icr)
         if why:
             return None, f"the path as followed (xICR {icr:+.3f} m) does not finish ({why})"
         poses = thinned(trace, NARROW_STEP, NARROW_STEP)

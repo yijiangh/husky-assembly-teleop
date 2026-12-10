@@ -198,7 +198,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         # * Without a follower model chosen, plan with the one the robot's follower assumes. A wiggle's values come
         # * only from here (below), never with the request (e.g. replayed settings): what is sent must match.
         settings = replace(settings, follower_model=settings.follower_model or config.base_model, true_x_icr=None,
-                           follower_wiggle=None)
+                           follower_wiggle=None, true_y_icr=None)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
         # * Arms out of stow, the newest wiggle holding: a follower that takes a model with a path drives with the
         # * wiggle's xICR and steering efficiency, and is simulated so; else it keeps its own model, and the path is
@@ -210,10 +210,15 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             if getattr(ctx.world.robots[serial].base, "takes_model", False):
                 settings = replace(settings, follower_wiggle=(estimate.x_icr, estimate.steering_efficiency))
                 follower_model = _sent_model(settings, wiggle.wiggle.time)
+                steering = estimate.steering_efficiency
             else:
                 # * The simulated base turns with the follower model's steering efficiency, not the wiggle's: at that
                 # * efficiency, the wiggle's turning centre is this xICR.
-                settings = replace(settings, true_x_icr=estimate.turning_centre * _steering_efficiency(settings))
+                steering = _steering_efficiency(settings)
+                settings = replace(settings, true_x_icr=estimate.turning_centre * steering)
+            # * The wiggle's left offset: the follower has no term for it, the path as followed is checked with it.
+            if math.isfinite(estimate.left_offset):
+                settings = replace(settings, true_y_icr=estimate.left_offset * steering)
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -641,7 +646,7 @@ def _wiggle_record(wiggle: Holding | None, follower_model: dict | None, settings
             "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
             "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved),
             "mode": OWN_MODEL if follower_model is None else WIGGLE_MODEL, "model_sent": follower_model,
-            "x_icr_used": _wiggle_x_icr(settings)}
+            "left_offset": found.left_offset, "x_icr_used": _wiggle_x_icr(settings), "y_icr_used": settings.true_y_icr}
 
 
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:
