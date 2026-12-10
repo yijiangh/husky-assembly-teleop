@@ -74,7 +74,7 @@ from ...plugin_api.concurrency import WaitTimeout
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, other_turn, turn_limits, unwrap_to_nearest
-from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
+from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify, routine_or_none
 from ...shared.arm_planner_contract import ArmPlanRequest
 from ...shared.process_contract import OPERATOR, Carry, StationPick, pick_text, station_text
 from ...shared.process_scene.live_scene import showing
@@ -232,8 +232,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._built: tuple | None = None
         #: Whether building the parts again waits for what runs to end (`follow`): the notes say so meanwhile.
         self._build_waits = False
-        #: Action -> its bar's saved carry, or why there is none (`_saved_carry`).
+        #: Action -> its bar's saved carry, or why there is none (`_saved_carry`); its robot's process home
+        #: (`_home_joints`).
         self._loading: dict[str, SavedCarry | str] = {}
+        self._homes: dict[str, dict[str, float] | None] = {}
         #: The actions that carry their bar from a loading station; the class Plan carry again asks for; the carry
         #: being planned again, or the last one; how that one ended, as a chip.
         self._carrying: frozenset[str] = frozenset()
@@ -713,15 +715,40 @@ class AssemblyGuidePlugin(HuskyPlugin):
         return carry.start if isinstance(carry, SavedCarry) else carry
 
     def _near_carry(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> SavedCarry | str:
-        """A part's saved carry, turned to start nearest its arms now (`SavedCarry.near`); or why there is none."""
+        """A part's saved carry, turned to start nearest its robot's process home (`_turned`); or why there is none."""
         carry = self._saved_carry(ctx, part.action, again)
-        if not isinstance(carry, SavedCarry):
-            return carry
-        serial = self.serial_for(part)
+        return self._turned(ctx, carry, part.action, self.serial_for(part)) if isinstance(carry, SavedCarry) else carry
+
+    def _turned(self, ctx: PluginContext, carry: SavedCarry, action: str, serial: str | None) -> SavedCarry:
+        """A saved carry turned by whole turns to start nearest the process's home of `action`'s robot (`near`).
+
+        ! Home, not the arms now: the travel to load and a way home's loading posture then agree on the turns, and
+          a wrist never drifts a turn from bar to bar into its tool (B36, 10 Dec). The arms now stand in for joints
+          the process has no home for.
+        """
         robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
         if robot is None or not set(carry.joint_names) <= set(robot.joints):
             return carry
-        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names))
+        beside = {**robot.joints, **(self._home_joints(ctx, action) or {})}
+        return carry.near(beside, *turn_limits(robot.model.urdf, carry.joint_names))
+
+    def _home_joints(self, ctx: PluginContext, action: str) -> dict[str, float] | None:
+        """The joints the process's way home of `action`'s robot ends on: its next from `action` on, else its last.
+
+        None without one. Read once per build of the parts.
+        """
+        if action not in self._homes:
+            process = self._run(ctx).view.process.process
+            robot, after, home = process.actions[action].robot, False, None
+            for each, movement in process.movements():
+                after = after or each.id == action
+                if each.robot != robot or routine_or_none(each, movement) is not Routine.FREE_HOME:
+                    continue
+                home = dict(movement.target.joints[robot])
+                if after:
+                    break
+            self._homes[action] = home
+        return self._homes[action]
 
     def _saved_carry(self, ctx: PluginContext, action: str, again: bool = False) -> SavedCarry | str:
         """The saved carry of an action's bar, or why there is none.
@@ -741,17 +768,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
     def _loading_way(self, ctx: PluginContext, part: GuidePart, names: Sequence[str]) -> list[float] | None:
         """The loading posture a way home may end in instead: the first row of its bar's saved carry.
 
-        Each joint is turned by whole turns to the value nearest the arms now. None with the box off, without a
-        saved carry of the bar, or with one for other joints.
+        On the whole turns the travel to load took (`_turned`). None with the box off, without a saved carry of the
+        bar, or with one for other joints.
         """
         actions = self._run(ctx).view.process.process.actions
         joined = next((each for each in self._carrying if actions[each].bar == actions[part.action].bar), None)
         carry = self._saved_carry(ctx, joined, again=True) if self.home_to_loading and joined is not None else None
         if not isinstance(carry, SavedCarry) or not set(names) <= set(carry.start):
             return None
-        robot = ctx.scene.snapshot.robots[robot_id(self.serial_for(part))]
-        return unwrap_to_nearest([carry.start[name] for name in names], [robot.joints[name] for name in names],
-                                 *turn_limits(robot.model.urdf, names)).tolist()
+        start = self._turned(ctx, carry, joined, self.serial_for(part)).start
+        return [start[name] for name in names]
 
     def _search(self, ctx: PluginContext) -> FreeSearch:
         """The run's Advanced planning settings: the held transfer's planner, the roadmaps and saved carries' folder."""
@@ -874,6 +900,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
                            if (serial := find_robot_serial(ctx.config.robots, robot.serial or ""))}
             self._outcomes.clear()
             self._loading.clear()
+            self._homes.clear()
             self._goal = self._basis = None
             # * Built with any station of the robot: `_follow_stations` puts each drive on its action's.
             self.parts = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle,
