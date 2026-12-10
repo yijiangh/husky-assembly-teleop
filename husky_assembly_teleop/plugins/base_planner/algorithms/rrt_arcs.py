@@ -18,7 +18,7 @@ import numpy as np
 
 from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....shared.planner.rrt_connect import connect
-from ..follow import XICR_SPREAD, true_xicr, turning_centre, xicr_range
+from ..follow import XICR_SPREAD, true_xicr, xicr_range
 from ..path import (ARC_STEP, BasePath, densify, driven, move_margins, round_corners, steer, steer_cost, steer_points,
                     timed_path)
 from ..world import COLLISION_MARGIN, PlanningWorld
@@ -136,24 +136,21 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
                               hit=world.collision_hit(own, margin, name, pose))
 
     try:
-        model = planned_model(settings)
-        x_model = model["xICR"]
+        x_model = planned_model(settings)["xICR"]
     except (FileNotFoundError, ValueError) as error:
         return PlanResult(None, f"follower model: {error}", time.time() - started)
     low_icr, high_icr = xicr_range(true_xicr(x_model, settings.true_x_icr), settings.x_icr_spread)
     icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
     # The worst case, for the search: the farthest the turning centre may be from base_footprint.
-    # ! Every length is a turning centre (xICR / steering efficiency).
-    c_model = turning_centre(x_model, model)
-    farthest = turning_centre(max(abs(low_icr), abs(high_icr)), model)
-    turn_step = yaw_step(world, own, (turning_centre(low_icr, model), turning_centre(high_icr, model), c_model))
+    farthest = max(abs(low_icr), abs(high_icr))
+    turn_step = yaw_step(world, own, (low_icr, high_icr, x_model))
     # Where the last failed `clear` hit, as driven with which xICR, and what.
     failure: list = []
 
     def clear(poses) -> bool:
         """Whether driving through `poses` (yaw unwrapped) stays clear, for every xICR in the range."""
         for icr in icrs:
-            for pose in driven(poses, turning_centre(icr, model), c_model, POSITION_STEP, turn_step):
+            for pose in driven(poses, icr, x_model, POSITION_STEP, turn_step):
                 if abort.is_set():
                     return False
                 other = world.hit_by(own, pose, margin)
@@ -167,8 +164,7 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
 
     def found(poses, direct: bool = False) -> PlanResult[BasePath]:
         for icr in icrs:
-            debug.path(DRIVEN[0], driven(poses, turning_centre(icr, model), c_model, POSITION_STEP, turn_step),
-                       DRIVEN[1])
+            debug.path(DRIVEN[0], driven(poses, icr, x_model, POSITION_STEP, turn_step), DRIVEN[1])
         lap(f"found: {len(poses)} waypoints, checked for {len(icrs)} xICR values, {low_icr:+.3f} to {high_icr:+.3f} m, "
             f"follower model {settings.follower_model} (xICR {x_model:+.3f} m)")
         # `densify` gives the poses after the first: put the start back, or the plan starts past it.

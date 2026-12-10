@@ -8,9 +8,9 @@ The model is the simulator's (`crl_husky.base_model`), so the values can be give
 the tracked point, with each input acting `delay` seconds after it was sent:
 
 - forward speed  = speed_efficiency · v
-- sideways speed = xICR · ω   (xICR: how far the tracked point lies ahead of the point the robot turns about;
-  negative when it lies behind)
 - turn rate      = steering_efficiency · ω
+- sideways speed = xICR · turn rate   (xICR: how far the tracked point lies ahead of the point the robot turns
+  about; negative when it lies behind)
 
 The input is the follower's commands, or the wheel odometry (`SOURCES`); with both, the delay splits into command to
 wheels and wheels to motion. Commands pass the limits of the platform that drove the run first (`replay.acting`), so
@@ -177,12 +177,15 @@ def _stack(data: list[tuple], delay: float) -> tuple[np.ndarray, ...]:
 
 
 def _fit(forward, sideways, turn, v, w) -> tuple[float, float, float, dict]:
-    """Least-squares gains through the origin: forward on v, sideways and turn on ω; NaN without excitation."""
+    """Least-squares gains through the origin: forward on v, sideways and turn on ω; NaN without excitation.
+
+    xICR is sideways travel per radian turned: the sideways gain over the steering efficiency.
+    """
     driving, turning = np.abs(v) > DRIVING, np.abs(w) > TURNING
     speed, r2_forward = _gain(v, forward, driving)
-    x_icr, r2_sideways = _gain(w, sideways, turning)
+    sideways_gain, r2_sideways = _gain(w, sideways, turning)
     steering, r2_turn = _gain(w, turn, turning)
-    return speed, steering, x_icr, {"forward": r2_forward, "sideways": r2_sideways, "turn": r2_turn}
+    return speed, steering, sideways_gain / steering, {"forward": r2_forward, "sideways": r2_sideways, "turn": r2_turn}
 
 
 def _gain(command: np.ndarray, measured: np.ndarray, exciting: np.ndarray) -> tuple[float, float]:

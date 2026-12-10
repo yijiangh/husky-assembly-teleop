@@ -9,7 +9,7 @@ details (per command, per run, stalls, through the wheels) go to the CSV files o
 Runs are grouped by robot and condition (`responses`). Per run:
 
 - Steady state, from STEADY_AFTER seconds after the step to the stop: mean forward speed, sideways speed and turn rate
-  of the tracked point (mocap), so speed efficiency = forward / v, steering efficiency = turn / ω, xICR = sideways / ω.
+  of the tracked point (mocap): speed efficiency = forward / v, steering efficiency = turn / ω, xICR = sideways / turn.
   With wheel odometry, the same through the wheels.
 - Stalls: where the wheels fall below STALL of the command inside the steady part (the robot briefly stops; seen
   with commands sent over Wi-Fi), only the longest stall-free stretch counts; a run without SHORTEST_STEADY seconds of
@@ -111,7 +111,7 @@ QUANTITIES = {"speed_efficiency": ("speed efficiency", 1.0, 2), "steering_effici
 #: The quantities of the step response (QUANTITIES keys).
 STEP = ("delay", "wheel_delay", "wheel_rise")
 #: The model's values fitted per group: label, factor to the unit, decimals (`_model`).
-FITTED = {"steering efficiency": (1.0, 2), "turning centre [cm]": (100.0, 1), "xICR [cm]": (100.0, 1),
+FITTED = {"steering efficiency": (1.0, 2), "turning centre [cm]": (100.0, 1),
           "speed efficiency": (1.0, 2)}
 #: Smallest colour or axis span per plotted value (in its unit), so a constant value is not stretched into noise.
 MIN_SPAN = {"x_icr": 2.0, "steering_efficiency": 0.05, "speed_efficiency": 0.05}
@@ -203,10 +203,8 @@ def write(experiment: Experiment) -> int:
              f"rate ω (positive: left). Its values are steady ones, from {STEADY_AFTER:g} s after the command starts "
              "until it stops.",
              "- **Steering efficiency**: turn rate per commanded turn rate.",
-             "- **Turning centre**: how far the tracked point lies ahead of the point the robot turns about "
-             "(negative: behind).",
-             "- **xICR**: turning centre × steering efficiency, the form the model takes. ! It changes when either "
-             "of the two does.",
+             "- **Turning centre** (the model's xICR): how far the tracked point lies ahead of the point the robot "
+             "turns about (negative: behind).",
              "- **Speed efficiency**: forward speed per commanded speed, on straights. ! On a turn the forward speed "
              "also depends on the turn rate; commands_cells.png shows it there too.",
              "- **Delay** (mocap): from the command to the motion, as a pure delay. ! It includes the Wi-Fi from the "
@@ -374,7 +372,7 @@ def steady(run: dict[str, np.ndarray]) -> Steady | None:
         forward=mean_forward, sideways=mean_sideways, turn=mean_turn,
         speed_efficiency=mean_forward / v if abs(v) > DRIVING else math.nan,
         steering_efficiency=mean_turn / w if turning else math.nan,
-        x_icr=mean_sideways / w if turning else math.nan,
+        x_icr=mean_sideways / mean_turn if turning and abs(mean_turn) > 1e-9 else math.nan,
         wheel_v=wheel_v, wheel_w=wheel_w, delay=delay, wheel_delay=wheel_delay, wheel_rise=wheel_rise,
         steady=float(end - begin), stalled=stalled)
 
@@ -445,7 +443,6 @@ def fit_table(runs: pd.DataFrame) -> pd.DataFrame:
         fits = (("turning centre [cm]", turning, turning.sideways, turning.turn, 100.0, 1),
                 ("turning centre, left turns [cm]", left, left.sideways, left.turn, 100.0, 1),
                 ("turning centre, right turns [cm]", right, right.sideways, right.turn, 100.0, 1),
-                ("xICR [cm]", turning, turning.sideways, turning.w, 100.0, 1),
                 ("steering efficiency", turning, turning.turn, turning.w, 1.0, 2),
                 ("speed efficiency", straight, straight.forward, straight.v, 1.0, 2))
         for label, used, output, by, factor, digits in fits:
@@ -541,7 +538,7 @@ def _model(mine: pd.DataFrame) -> dict[str, tuple[float, float]]:
     """
     turning, straight = mine[mine.w.abs() > TURNING], mine[(mine.w.abs() <= TURNING) & (mine.v.abs() > DRIVING)]
     fits = {"steering efficiency": (turning.turn, turning.w), "turning centre [cm]": (turning.sideways, turning.turn),
-            "xICR [cm]": (turning.sideways, turning.w), "speed efficiency": (straight.forward, straight.v)}
+            "speed efficiency": (straight.forward, straight.v)}
     found = {}
     for label, (output, by) in fits.items():
         if len(output) >= 2:

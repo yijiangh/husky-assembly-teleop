@@ -35,7 +35,8 @@ from test_base_planner_rrt import _snapshot, alice, robots, world  # noqa: F401 
 
 #: Cindy in a carry pose, as her real wiggles of 7 Dec 2026 read: the turning centre and the steering efficiency.
 CENTRE, EFFICIENCY = -0.128, 1.1
-X_ICR = CENTRE * EFFICIENCY
+#: The base model's xICR is the turning centre.
+X_ICR = CENTRE
 #: A path: a quarter turn on the spot, then 1.5 m straight on.
 TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.pi / 2))
                   + steer((0.0, -3.0, math.pi / 2), (0.0, -1.5, math.pi / 2)))
@@ -43,7 +44,7 @@ TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.
 SMALL_TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.radians(20.0))))
 #: Cindy's own follower model, and her carry pose's true xICR at its steering efficiency (the follower on its model).
 OWN = load_model("cindy_tiles")
-TRUE_X_ICR = CENTRE * OWN["steering_efficiency"]
+TRUE_X_ICR = CENTRE
 
 
 #: The wiggle's left offset: forward travel per radian turned, metres.
@@ -53,7 +54,7 @@ LEFT = 0.02
 def wiggle(serial: str = "a200-0806") -> WiggleRecord:
     """A done wiggle of Cindy in the carry pose."""
     found = WiggleEstimate(turning_centre=CENTRE, left=CENTRE, right=CENTRE, r2=0.9, left_offset=LEFT,
-                           steering_efficiency=EFFICIENCY, x_icr=X_ICR, turned_left=1.7, turned_right=1.7, steps=20,
+                           steering_efficiency=EFFICIENCY, turned_left=1.7, turned_right=1.7, steps=20,
                            problem="")
     return WiggleRecord(serial, "2026-12-07T15:39:49+0100", 1796654389.0, False, WiggleSettings(), {}, "done", found)
 
@@ -110,10 +111,10 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     found = search_for_cindy(RobotLab(), HOLDS, monkeypatch)
     assert found.asked == [found.config.serial]
     own = load_model(found.config.base_model)
-    # * The simulated base turns at the model's steering efficiency: the wiggle's centre at it, not the wiggle's xICR.
-    true_x_icr = CENTRE * own["steering_efficiency"]
-    assert found.settings.true_x_icr == pytest.approx(true_x_icr) and true_x_icr != pytest.approx(X_ICR)
-    assert found.settings.true_y_icr == pytest.approx(LEFT * own["steering_efficiency"])
+    # * The follower keeps its model's steering efficiency; the wiggle's turning centre is the true xICR at any.
+    true_x_icr = CENTRE
+    assert found.settings.true_x_icr == pytest.approx(true_x_icr)
+    assert found.settings.true_y_icr == pytest.approx(LEFT)
     assert found.settings.follower_model == found.config.base_model
     assert found.measured == [(own["xICR"], pytest.approx(true_x_icr))]
     assert found.planner.wiggle_used(found.plan) is HOLDS and found.plan.path.follower_model is None
@@ -123,9 +124,9 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     assert recorded["settings"]["follower_wiggle"] is None
     assert recorded["conditions"]["wiggle"] == {
         "started": "2026-12-07T15:39:49+0100", "folder": None, "turning_centre": CENTRE,
-        "steering_efficiency": EFFICIENCY, "x_icr": pytest.approx(X_ICR), "arms_moved_deg": pytest.approx(0.4),
+        "steering_efficiency": EFFICIENCY, "arms_moved_deg": pytest.approx(0.4),
         "mode": OWN_MODEL, "model_sent": None, "x_icr_used": pytest.approx(true_x_icr), "left_offset": LEFT,
-        "y_icr_used": pytest.approx(LEFT * own["steering_efficiency"])}
+        "y_icr_used": pytest.approx(LEFT)}
 
 
 @pytest.mark.safety
@@ -148,7 +149,7 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
     own = load_model(found.config.base_model)
     assert found.settings.follower_wiggle == (pytest.approx(X_ICR), EFFICIENCY) and found.settings.true_x_icr is None
     # * The follower has no term for the left offset: the path as followed is checked with it, as the base's yICR.
-    assert found.settings.true_y_icr == pytest.approx(LEFT * EFFICIENCY)
+    assert found.settings.true_y_icr == pytest.approx(LEFT)
     assert found.measured == [(pytest.approx(X_ICR), None)]
     planned = found.models[0]
     assert planned["steering_efficiency"] == EFFICIENCY
@@ -158,7 +159,7 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
             "speed_efficiency": own["speed_efficiency"], "steering_efficiency": EFFICIENCY,
             "cmd_delay_sec": own["cmd_delay_sec"]}
     assert found.plan.path.follower_model == sent
-    assert f"xICR -14.1 cm from the wiggle, {WIGGLE_MODEL}" in found.message
+    assert f"xICR -12.8 cm from the wiggle, {WIGGLE_MODEL}" in found.message
     recorded = found.planner._plan_record["setup"]["conditions"]["wiggle"]
     assert recorded["mode"] == WIGGLE_MODEL and recorded["model_sent"] == sent
     assert recorded["x_icr_used"] == pytest.approx(X_ICR)
@@ -247,7 +248,7 @@ def test_a_path_the_follower_does_not_finish_is_refused_by_narrowed(world, robot
     """The quarter turn: the follower on Cindy's own model circles with her carry pose's turning centre."""
     world.sync(_snapshot(robots))
     path, unfinished = narrowed(world, alice, TURN, 0.10, {}, OWN, 0.05, None, TRUE_X_ICR)
-    assert path is None and unfinished.startswith("the path as followed (xICR -0.175 m) does not finish (not done")
+    assert path is None and unfinished.startswith("the path as followed (xICR -0.178 m) does not finish (not done")
 
 
 @pytest.mark.safety

@@ -37,7 +37,7 @@ from scipy.sparse.csgraph import dijkstra
 from ....config import robot_name, short_serial
 from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....world.collision_hit import CollisionHit
-from ..follow import XICR_SPREAD, followed, thinned, true_xicr, turning_centre, xicr_range
+from ..follow import XICR_SPREAD, followed, thinned, true_xicr, xicr_range
 from ..path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer,
                     timed_path)
 from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
@@ -188,7 +188,7 @@ class Settings:
             the follower model's centre.
         follower_wiggle: (xICR m, steering efficiency) a wiggle measured, put into the follower model: the follower
             drives with them (the path goes out with that model); None for the model as it is.
-        true_y_icr: The robot's true yICR, metres (a wiggle's left offset x steering efficiency); None for the
+        true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the
             model's. The follower knows none: the path as followed is checked with it.
     """
 
@@ -343,9 +343,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     x_model = model["xICR"]
     # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading. Check around
     # * the true one, the model's unless a wiggle measured it.
-    # ! Every length is a turning centre (xICR / steering efficiency), the xICR values only name the simulated bases.
-    c_model = turning_centre(x_model, model)
-    ahead, x_true = -c_model, true_xicr(x_model, settings.true_x_icr)
+    ahead, x_true = -x_model, true_xicr(x_model, settings.true_x_icr)
     low_icr, high_icr = xicr_range(x_true, settings.x_icr_spread)
     icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
     # The search checks the ends of the range only; the path as followed is checked at the ends and the true one.
@@ -353,8 +351,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     simulated = sorted({low_icr, x_true, high_icr})
     # How far the true turning centre may be from the follower's: a turn may leave the base this far off the path per
     # unit of chord turned.
-    swing = turning_centre(max(abs(x_model - low_icr), abs(x_model - high_icr)), model)
-    turn_step = yaw_step(world, own, (turning_centre(low_icr, model), turning_centre(high_icr, model), c_model))
+    swing = max(abs(x_model - low_icr), abs(x_model - high_icr))
+    turn_step = yaw_step(world, own, (low_icr, high_icr, x_model))
     # The last check that failed: where, with which xICR, and what happened.
     failure: list = []
 
@@ -369,7 +367,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         turns = any(abs(b[2] - a[2]) > 1e-9 for a, b in zip(poses[:-1], poses[1:]))
         poses = [_to_base(pose, ahead) for pose in poses]
         for icr in xicrs if turns else xicrs[:1]:
-            points = driven(poses, turning_centre(icr, model), c_model, POSITION_STEP, turn_step)
+            points = driven(poses, icr, x_model, POSITION_STEP, turn_step)
             # * The end first: most moves into something end in it, and it costs one check.
             for pose in points[-1:] + points[:-1]:
                 if abort.is_set():

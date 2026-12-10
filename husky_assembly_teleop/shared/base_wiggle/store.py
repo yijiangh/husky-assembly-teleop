@@ -62,8 +62,9 @@ class WiggleRecord:
         if not isinstance(arms, dict) or not all(isinstance(joints, (dict, type(None))) for joints in arms.values()):
             raise TypeError(f"arm_joints is not a dict of each arm's joints: {arms!r}")
         found = description["estimate"]
+        # * Records from before 10 Dec 2026 also hold x_icr, the turning centre × steering efficiency: left out.
         estimate = None if found is None else WiggleEstimate(
-            **{name: math.nan if value is None else value for name, value in found.items()})
+            **{name: math.nan if value is None else value for name, value in found.items() if name != "x_icr"})
         started = description["started"]
         return cls(serial=description["robot"], started=started,
                    time=datetime.strptime(started, "%Y-%m-%dT%H:%M:%S%z").timestamp(),
@@ -72,9 +73,9 @@ class WiggleRecord:
 
     @property
     def measured(self) -> bool:
-        """bool: Whether it ended done with a turning centre and an xICR."""
+        """bool: Whether it ended done with a turning centre and a steering efficiency."""
         return (self.outcome == "done" and self.estimate is not None and math.isfinite(self.estimate.turning_centre)
-                and math.isfinite(self.estimate.x_icr))
+                and math.isfinite(self.estimate.steering_efficiency))
 
 
 @dataclass(frozen=True)
