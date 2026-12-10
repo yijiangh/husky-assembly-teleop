@@ -1430,6 +1430,72 @@ def test_park_stows_the_arm_then_drives_and_a_parked_robot_has_nothing_to_do(mon
     assert lab.guide.parts[following].kind == DRIVE and lab.guide.parts[following].robot == ""
 
 
+class ArmByArm(StowPlanner):
+    """Finds no path for both arms together; for one arm alone it fails as often as `blocked` says, then finds one."""
+
+    def __init__(self, robots, blocked=None):
+        """No plan yet; arm -> how many searches for it alone find no path."""
+        super().__init__(robots)
+        self.blocked = dict(blocked or {})
+
+    def request_plan(self, request):
+        """No path for both arms, nor for an arm still blocked; else a path that stands at the goal."""
+        if request.also or self.blocked.get(request.arm, 0) > 0:
+            if not request.also:
+                self.blocked[request.arm] -= 1
+            self.requests.append(request)
+            return answered(Plan(1, request, "failed", None, "no path in 60 s"))
+        return super().request_plan(request)
+
+
+@pytest.mark.parametrize("blocked, order, failure", [
+    ({}, ["left_ur_arm", "right_ur_arm"], ""),
+    ({"left_ur_arm": 1}, ["right_ur_arm", "left_ur_arm"], ""),
+    ({"left_ur_arm": 2}, ["right_ur_arm"], "right_ur_arm went home alone, then left_ur_arm found no path"),
+    ({"left_ur_arm": 1, "right_ur_arm": 1}, [], "nor for either alone: left_ur_arm: no path in 60 s; right_ur_arm"),
+])
+def test_a_way_home_without_a_path_for_both_arms_goes_home_one_arm_at_a_time(monkeypatch, blocked, order, failure):
+    """Cindy's B20_R way home, Off: once every way found no path, one arm goes home alone, then the other.
+
+    The left arm first; the right first when the left finds no path alone; a failure names the arm without a path.
+    """
+    lab = Guide(monkeypatch, "B20_R_home")
+    planner = lab.ctx.plugins["arm_planner"] = ArmByArm(lab.robots, blocked)
+    cindy = robot_id("a200-0806")
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        assert guide.part.label == "B20_R_home: home"
+        index = guide.index
+        guide._done.update(range(guide._action_span("B20_R")[0], index))  # * in order: Go needs one press
+        home = guide._authored_goal(lab.ctx, guide.part)
+        for press in range(guide_module.AUTO_PLAN_TRIES - 1):
+            guide.prepare(lab.ctx)
+            await lab.ticks()
+            assert "no path (arm planner)" in guide.procedure.outcome.detail, "Off: one way per Prepare"
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        for arm in order:
+            assert guide.procedure.prompt.startswith(f"Run B20_R_home: home, {arm} alone")
+            lab.guide.press_go(lab.ctx)
+            await lab.ticks(5)
+            joints = lab.ctx.scene.snapshot.robots[cindy].joints
+            assert all(joints[name] == pytest.approx(home[name]) for name in arm_joint_names(arm)), f"{arm} home"
+        if failure:
+            outcome = guide.procedure.outcome
+            assert outcome.level == BAD and failure in outcome.detail and not guide.is_done(lab.ctx, guide.part, index)
+            return
+        assert guide.procedure.outcome.label == "done" and guide.is_done(lab.ctx, guide.part, index)
+        assert guide.goal_text == f"goal: home one arm at a time, {order[0]} first, then {order[1]}"
+        assert any(f"went home one arm at a time, {order[0]} first" in line for line in lab.ctx.lines("info"))
+        assert not guide._no_path, "a path found starts over"
+
+    asyncio.run(walk())
+    together = [request for request in planner.requests if request.also]
+    assert len(together) == guide_module.AUTO_PLAN_TRIES, "both arms first, every way"
+
+
 class NoStow(StowPlanner):
     """Finds no stow path."""
 

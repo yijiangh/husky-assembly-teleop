@@ -165,7 +165,7 @@ AUTO_STATION, CUSTOM_STATION, NO_STATIONS = "Auto", "custom", "—"
 NAV_STYLE = f"<style>{step_buttons_css(44)}</style>"
 #: The parts the process panel draws at their movement's target (where the arms go); every other at its start.
 SHOWN_AT_TARGET = frozenset((MOVE, SERVO, INSERT, RETREAT))
-#: Seconds a stow's end may take to show in the snapshot.
+#: Seconds a stow's end may take to show in the snapshot; an arm's end on the way home one arm at a time too.
 STOW_SETTLE = 2.0
 #: What Prepare says for each kind that moves a robot.
 PREPARE_LABELS = {DRIVE: "Prepare: plan the drive", MOVE: "Prepare: plan the move",
@@ -187,6 +187,10 @@ ALL_DONE = "every part is done"
 PLAN_CARRY, STOP_CARRY = "Plan carry again", "Stop planning"
 ANY = "any"
 CLASS_OPTIONS = (ANY, *LOADING_CLASSES)
+
+
+class NoArmPath(RuntimeError):
+    """The arm planner searched a free move and found no path (not: no goal, a search cancelled)."""
 
 
 def simulation_problem(ctx: PluginContext) -> str:
@@ -1645,8 +1649,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 # * Nothing to move: the arms stand at the design's goal (a monitor restarted after the move).
                 ctx.log_info(f"guide: {part.label}: the arms stand at its goal already, nothing to move")
                 self._done.add(index)
-            else:
-                await self._execute(ctx, part, rehearse)
+            elif await self._execute(ctx, part, rehearse):
+                self._done.add(index)  # * the way home one arm at a time: the arm planner ran it, not the executor
         except BaseException as error:
             if isinstance(error, asyncio.CancelledError) and self._replacing is part:
                 # * Replaced on purpose (Prepare or Done elsewhere): Auto goes on.
@@ -1938,13 +1942,27 @@ class AssemblyGuidePlugin(HuskyPlugin):
             raise RuntimeError(f"the run did not mark {part.action} done within {MARK_WAIT:g} s: the log says "
                                f"why") from error
 
-    async def _execute(self, ctx: PluginContext, part: GuidePart, rehearse: bool) -> None:
-        """Plan the part's motion if it has one, preview it, then let the executor run it, answering its questions."""
+    async def _execute(self, ctx: PluginContext, part: GuidePart, rehearse: bool) -> bool:
+        """Plan the part's motion if it has one, preview it, then let the executor run it, answering its questions.
+
+        A way home whose search for both arms found no path, every way tried (`_plan_on_arm_planner`), goes home one
+        arm at a time instead (`_home_arm_by_arm`).
+
+        Returns:
+            bool: True if it went home one arm at a time: the executor ran nothing.
+        """
         serial = self._acting(part)
         route = basis = None
         unknown: frozenset[str] = frozenset()
         if any(plan.kind in MOTION_KINDS for plan in part.plans):
-            route, basis, path, warned = await self._plan(ctx, part, serial)
+            try:
+                route, basis, path, warned = await self._plan(ctx, part, serial)
+            except NoArmPath as error:
+                if rehearse or part.routine is not Routine.FREE_HOME or len(part.plans) != 1 \
+                        or self._no_path.get(part.movement, 0) < AUTO_PLAN_TRIES:
+                    raise
+                await self._home_arm_by_arm(ctx, part, serial, str(error))
+                return True
             self._basis = (part, basis)
             self._previewing = ("joints", serial, tuple(route.result.trajectory.joint_names), basis.base)
             warnings = "".join(f"{line} " for line in route.warnings)
@@ -1967,6 +1985,84 @@ class AssemblyGuidePlugin(HuskyPlugin):
             await self._send(ctx, part, rehearse, serial, route, basis, unknown)
         finally:
             self.moving = None
+        return False
+
+    async def _home_arm_by_arm(self, ctx: PluginContext, part: GuidePart, serial: str, why: str) -> None:
+        """The way home one arm at a time: each arm planned alone to the process's home while the other stands.
+
+        Planned, previewed and sent on Go on the arm planner, as a park's stow; the second arm is planned once the
+        first stands at home. When the first arm finds no path, the other goes first. The goal line and the log say
+        which way it went.
+
+        Raises:
+            NoArmPath: Naming the arm that found no path.
+        """
+        loaded = self._run(ctx).view.process
+        action = loaded.process.actions[part.action]
+        spec = classify(loaded.process, action, action.movements[part.movement_index],
+                        self._process(ctx).transfer_as_free)
+        goals = {arm.arm: tuple(spec.goal_joints[name] for name in arm.joints) for arm in spec.arms}
+        ctx.log_warn(f"guide: {part.label}: both arms together found no path ({why}); one arm at a time instead")
+        self.goal_text = "goal: home one arm at a time (both arms together found no path)"
+        refused = {}
+        for first in goals:
+            refused[first] = await self._arm_home(ctx, part, serial, first, goals[first])
+            if not refused[first]:
+                break
+        else:
+            raise NoArmPath("no path (arm planner) for both arms, nor for either alone: "
+                            + "; ".join(f"{arm}: {line}" for arm, line in refused.items()))
+        second = next(arm for arm in goals if arm != first)
+        order = f"{first} first, then {second}"
+        self.goal_text = f"goal: home one arm at a time, {order}"
+        if line := await self._arm_home(ctx, part, serial, second, goals[second]):
+            raise NoArmPath(f"{first} went home alone, then {second} found no path (arm planner): {line}")
+        self._no_path.pop(part.movement, None)
+        ctx.log_info(f"guide: {part.label} went home one arm at a time, {order}")
+        self._record(ctx, "home_arm_by_arm", part, order=[first, second])
+
+    async def _arm_home(self, ctx: PluginContext, part: GuidePart, serial: str, arm: str,
+                        goal: Sequence[float]) -> str:
+        """Plan one arm alone to its home joints `goal`, preview it, send it on Go and wait until it stands there.
+
+        Returns:
+            str: Why it found no path (nothing moved); "" once the arm stands at home.
+        """
+        planner: ArmPlannerContract = ctx.require("arm_planner")
+        names = tuple(arm_joint_names(arm))
+        self.procedure.doing = f"waiting for the live scene to show {part.movement}"
+        # * Go too waits inside: a plan made for a scene that changed before Go is refused.
+        async with showing(ctx, self._process(ctx), part.action, part.movement):
+            self.procedure.doing = f"planning {part.label}: {arm} alone"
+            plan = await planner.request_plan(ArmPlanRequest(serial, arm, tuple(float(value) for value in goal)))
+            if plan.state == "cancelled":
+                raise RuntimeError(f"the search for {arm} alone was cancelled")
+            if plan.state != "ready":
+                ctx.log_info(f"guide: {part.label}: no path for {arm} alone ({plan.message})")
+                return plan.message
+            ctx.log_info(f"guide: {part.label}: {arm} goes home alone, the other arm stands")
+            self._previewing = ("joints", serial, names, ctx.kinematics.base_pose(serial))
+            real = bool(simulation_problem(ctx))
+            unknown = await self._ask(ctx, plan.path, f"Run {part.label}, {arm} alone (both arms together found no "
+                                                      f"path): {plan.message}. Check the arm clears the bars and the "
+                                                      f"other arm; e-stop in hand, then Go.", "run",
+                                      [robot_id(serial)], waits=real or plan.warning and self.mode != GOD)
+        self.moving = part
+        try:
+            await self._commit(ctx, planner, plan, unknown, serial, f"{part.label}, {arm} alone")
+        finally:
+            self.moving = None
+
+        def there() -> bool:
+            """Whether the arm stands at home, measured."""
+            robot = ctx.scene.snapshot.robots.get(robot_id(serial))
+            return robot is not None and arm_arrived([robot.joints.get(name) for name in names], goal)
+
+        try:
+            await ctx.wait_until(there, timeout_s=STOW_SETTLE, description=f"{serial}'s {arm} to show at home")
+        except WaitTimeout as error:
+            raise RuntimeError(f"{arm} alone ended away from its home joints: Prepare again") from error
+        return ""
 
     async def _send(self, ctx: PluginContext, part: GuidePart, rehearse: bool, serial: str, route, basis,
                     unknown: frozenset[str]) -> None:
@@ -2150,14 +2246,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
         try with the long turns the other way round (`other_turn`); a Prepare after a search without a path goes on
         in that order, so in Mode Off the second press tries the other way. The way home has that other way too: it
         then ends a whole turn off the process's joints, the same posture; a travel to load ends on them exactly.
-        Before both, a way home searches to its bar's loading posture (`_loading_way`), to drive out as it drove in.
+        Before both, a way home searches to its bar's loading posture (`_loading_way`), to drive out as it drove in;
+        once every way found no path, it goes home one arm at a time (`_execute`).
         A support approach's goal is the IK solution the pop-up's Next asked for (`ik_skip`); one past the first warns.
 
         Returns:
             tuple | None: The route, its basis, the timed path and whether the plan warns; or None.
 
         Raises:
-            RuntimeError: If it finds no goal or no path: the motion planner is not tried (it would fail too, slowly).
+            RuntimeError: If it finds no goal or no path (NoArmPath): the motion planner is not tried (it would fail
+                too, slowly).
         """
         if not self._on_arm_planner(part):
             return None
@@ -2253,7 +2351,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             run.request_record("plan_failed", action=part.action, movement=part.movement, data={
                 "planner": ARM_PLANNER, "tries": tries, "status": plan.state, "reason": plan.message,
                 "by": self.name})
-            raise RuntimeError(f"no path (arm planner): {plan.message}")
+            raise (RuntimeError if plan.state == "cancelled" else NoArmPath)(f"no path (arm planner): {plan.message}")
         self._no_path.pop(part.movement, None)
         warnings = (plan.message,) if plan.warning else ()
         if way:
