@@ -79,7 +79,8 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
         start: (x, y, yaw) where it is.
         goal: (x, y, yaw) where it should end up.
         algorithm: The algorithm to search with.
-        settings: Its settings, `follower_model` filled in, and `true_x_icr` or `follower_wiggle` from a wiggle.
+        settings: Its settings, `follower_model` filled in, and `true_x_icr` or `follower_wiggle`, and `true_y_icr`
+            from a wiggle.
         abort: Set from another thread to end the search early.
         debug: Where the search records its inner workings.
 
@@ -102,8 +103,7 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
             result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
         if result.path is not None:
             slowed_path, unfinished = narrowed(world, own, result.path, settings.margin, close, planned_model(settings),
-                                               settings.x_icr_spread, abort, settings.true_x_icr,
-                                               getattr(settings, "true_y_icr", None))
+                                               settings.x_icr_spread, abort, settings.true_x_icr, settings.true_y_icr)
             result = (replace(result, path=slowed_path) if slowed_path is not None
                       else PlanResult(None, unfinished or "cancelled", result.seconds))
         return result, {world.snapshot.label(object_id): margin for object_id, margin in close.items()}

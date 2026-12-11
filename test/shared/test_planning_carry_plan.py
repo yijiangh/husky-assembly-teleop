@@ -144,7 +144,7 @@ def replan(purged, tmp_path, loading_class: str) -> CarryReplan:
     script.parent.mkdir(exist_ok=True)
     script.write_text(SCRIPT.replace("CARRY_FROM", str(folder / CARRY_FILE)))
     return CarryReplan(str(root), purged.process, "B20_J", STATION, loading_class, workers=2,
-                       work_root=tmp_path / "work", script=script)
+                       work_root=tmp_path / "work", script=script, planner="prm")
 
 
 def ended(job: CarryReplan) -> int:
@@ -187,7 +187,8 @@ def test_a_carry_being_planned_can_be_stopped_and_keeps_nothing(purged, tmp_path
     with pytest.raises(Refused, match="stopped"):
         job.adopt()
     with pytest.raises(Refused, match="no roadmap of B21 at "):
-        CarryReplan(str(tmp_path / "root"), purged.process, "B21_J", STATION, ANY_CLASS, script=tmp_path)
+        CarryReplan(str(tmp_path / "root"), purged.process, "B21_J", STATION, ANY_CLASS, script=tmp_path,
+                    planner="prm")
     with pytest.raises(Refused, match="no loading pose class 'sideways'"):
         CarryReplan(str(tmp_path / "root"), purged.process, "B20_J", STATION, "sideways", script=tmp_path)
 

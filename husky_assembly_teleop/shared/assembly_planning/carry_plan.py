@@ -259,7 +259,7 @@ class CarryReplan:
 
     def __init__(self, roadmap_root: str, process: Process, action_id: str, station: tuple[float, float, float],
                  loading_class: str = ANY_CLASS, workers: int = REPLAN_WORKERS, work_root: Path = REPLAN_ROOT,
-                 script: Path | None = None, planner: str = "prm",
+                 script: Path | None = None, planner: str = "birrt",
                  drive: Mapping[str, float | None] | None = None):
         """Check that the bar has a roadmap (the BiRRT: that the starts file exists) and the script exists.
 
