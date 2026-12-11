@@ -480,6 +480,9 @@ class Route(RouteSearch):
                              f"{HELD_PLAN_MARGINS.default * 1e3:g})")
                 self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s"
                           f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
+                if back:
+                    self.warnings.append(f"the transfer ends {back * 1e3:.0f} mm before its target on the insert's "
+                                         f"line: the pending mate's halves overlap at the target")
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_mate_note(info, self.terms)}"
@@ -494,8 +497,6 @@ class Route(RouteSearch):
                     goal = self.ik_goal(targets_back={part.arm: pose for part, pose in backed.items()})
                     self.log(f"{self.step.label}: the next try ends {back * 1e3:.0f} mm before the target on the "
                              f"insert's line")
-                    self.warnings.append(f"the transfer ends {back * 1e3:.0f} mm before its target on the insert's "
-                                         f"line: the pending mate's halves overlap at the target")
         budget = "1 try on the roadmap" if prm else f"{tries} tries of {HELD['max_time']:.0f} s"
         raise Refused(f"{self.planner}: {'; '.join(failures)} ({budget})")
 

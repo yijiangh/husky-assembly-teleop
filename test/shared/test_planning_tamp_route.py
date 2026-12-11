@@ -756,6 +756,25 @@ def test_a_goal_refused_for_the_pending_mate_is_backed_off_along_the_insert(purg
 
 
 @pytest.mark.slow
+def test_a_goal_backed_off_twice_warns_once_with_how_far(purged, configs, mirrors, monkeypatch):
+    """Refused for the pending mate twice: the third try ends 2 mm before the target, and one warning says 2 mm."""
+    calls = []
+
+    def plan(_planner, state, **options):
+        calls.append(options)
+        if len(calls) < 3:
+            return None, {"failure_reason": "goal_touches_pending_mate",
+                          "strict_contacts": {"goal_hits": [["bars/B20", "bars/B12"]]}}
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_J_transfer"),
+                          design_scene(purged, "B20_J_transfer"), configs, search=FreeSearch(), log=lambda _line: None)
+    backed = [warning for warning in route.warnings if "before its target on the insert's line" in warning]
+    assert route.ok and route.attempts == 3 and len(backed) == 1 and backed[0].startswith("the transfer ends 2 mm")
+
+
+@pytest.mark.slow
 def test_the_prm_planner_gets_no_margins(purged, configs, mirrors, monkeypatch, tmp_path):
     """The roadmap checks contact only: it is not handed the search's margins."""
     _roadmap(purged, tmp_path)
