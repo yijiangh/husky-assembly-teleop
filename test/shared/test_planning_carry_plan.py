@@ -250,6 +250,24 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
 
 
+def test_the_drive_in_goes_to_tamp_as_the_base_planner_plans_it(purged, tmp_path):
+    """Every setting of `drive_settings` goes to tamp as its flag, the wiggle's too; one that is None is left out."""
+    (tmp_path / STARTS_FILE).parent.mkdir(parents=True)
+    (tmp_path / STARTS_FILE).write_text("[]")
+    drive = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.05, "x_icr": -0.128, "y_icr": 0.02,
+             "steering_efficiency": 1.1}
+
+    def command(**changes) -> str:
+        return " ".join(CarryReplan(str(tmp_path), purged.process, "B20_J", STATION, "back", work_root=tmp_path,
+                                    script=tmp_path, planner="birrt", drive={**drive, **changes}).command)
+
+    assert ("--drive-xicr -0.1280 --drive-xicr-spread 0.0500 --drive-lead 0.5000 --drive-margin 0.1000 "
+            "--drive-narrow-margin 0.0500 --drive-yicr 0.0200 --drive-steering-efficiency 1.1000 --save-carry"
+            in command())
+    without = command(y_icr=None, steering_efficiency=None)
+    assert "--drive-xicr -0.1280" in without and "--drive-yicr" not in without and "--drive-steering" not in without
+
+
 def test_every_reason_tamps_carry_search_fails_with_has_its_words():
     """The BiRRT's reasons (`carry_search.failure`): how far the best class got, or how all found paths failed."""
     carry_search = pytest.importorskip("husky_assembly_tamp.motion_planner.carry_search")

@@ -166,18 +166,29 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
     assert recorded["x_icr_used"] == pytest.approx(X_ICR)
 
 
-def test_drive_settings_are_the_defaults_a_drive_is_planned_with_and_the_wiggles_xicr_the_follower_takes():
-    """The lattice's defaults at the panel's margin; a holding wiggle's xICR only when the follower drives with it."""
-    lab, planner = RobotLab(), BasePlannerPlugin()
-    serial = lab.configs[2].serial
+@pytest.mark.parametrize("case, wiggled", [
+    ("base_wiggle not loaded", (None, None, None)),
+    ("the follower keeps its own model", (CENTRE, LEFT, None)),
+    ("the follower takes the wiggle's model", (CENTRE, LEFT, EFFICIENCY)),
+    ("the arms moved since the wiggle", (None, None, None)),
+    ("the arms stowed", (None, None, None)),
+])
+def test_drive_settings_are_what_a_search_plans_with_now(case, wiggled, monkeypatch):
+    """The lattice's defaults at the panel's margin; the wiggle's values only where the search takes them too.
+
+    Its turning centre and left offset whenever it holds with the arms out of stow, its steering efficiency only while
+    the follower drives with its model.
+    """
+    lab = stowed_lab() if case == "the arms stowed" else RobotLab()
+    lab.cindy.base.takes_model = case == "the follower takes the wiggle's model"
+    holding = {"base_wiggle not loaded": None, "the arms moved since the wiggle": MOVED}.get(case, HOLDS)
+    found = search_for_cindy(lab, holding, monkeypatch)
     defaults = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.05}
-    assert planner.drive_settings(lab.ctx, serial) == {**defaults, "x_icr": None}, "base_wiggle not loaded"
-    lab.ctx.plugins["base_wiggle"] = SimpleNamespace(holding=lambda ctx, serial: HOLDS)
-    assert planner.drive_settings(lab.ctx, serial)["x_icr"] is None, "the follower keeps its own model"
-    lab.cindy.base.takes_model = True
-    assert planner.drive_settings(lab.ctx, serial) == {**defaults, "x_icr": pytest.approx(X_ICR)}
-    lab.ctx.plugins["base_wiggle"] = SimpleNamespace(holding=lambda ctx, serial: MOVED)
-    assert planner.drive_settings(lab.ctx, serial)["x_icr"] is None
+    expected = {**defaults, **dict(zip(("x_icr", "y_icr", "steering_efficiency"), wiggled))}
+    assert found.planner.drive_settings(lab.ctx, found.config.serial) == expected
+    searched, driven = found.settings, found.settings.follower_wiggle
+    x_icr, efficiency = driven if driven is not None else (searched.true_x_icr, None)
+    assert (x_icr, searched.true_y_icr, efficiency) == wiggled, "as the search planned"
 
 
 @pytest.mark.safety

@@ -195,28 +195,11 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         # * The robot is planned as it is: its arms, and what it holds.
         snapshot, guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
         config = next(robot for robot in ctx.config.robots if robot.serial == serial)
-        # * Without a follower model chosen, plan with the one the robot's follower assumes. A wiggle's values come
-        # * only from here (below), never with the request (e.g. replayed settings): what is sent must match.
-        settings = replace(settings, follower_model=settings.follower_model or config.base_model, true_x_icr=None,
-                           follower_wiggle=None, true_y_icr=None)
+        # * Without a follower model chosen, plan with the one the robot's follower assumes.
+        settings = replace(settings, follower_model=settings.follower_model or config.base_model)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
-        # * Arms out of stow, the newest wiggle holding: a follower that takes a model with a path drives with the
-        # * wiggle's xICR and steering efficiency, and is simulated so; else it keeps its own model, and the path is
-        # * checked around the wiggle's turning centre.
-        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
-        follower_model = None
-        if wiggle is not None and wiggle.holds:
-            estimate = wiggle.wiggle.estimate
-            if getattr(ctx.world.robots[serial].base, "takes_model", False):
-                settings = replace(settings, follower_wiggle=(estimate.turning_centre, estimate.steering_efficiency))
-                follower_model = _sent_model(settings, wiggle.wiggle.time)
-            else:
-                # * The simulated base turns with the follower model's steering efficiency, not the wiggle's: at that
-                # * efficiency, the wiggle's turning centre is this xICR.
-                settings = replace(settings, true_x_icr=estimate.turning_centre)
-            # * The wiggle's left offset: the follower has no term for it, the path as followed is checked with it.
-            if math.isfinite(estimate.left_offset):
-                settings = replace(settings, true_y_icr=estimate.left_offset)
+        settings, wiggle = self._wiggled(ctx, serial, settings, away)
+        follower_model = None if settings.follower_wiggle is None else _sent_model(settings, wiggle.wiggle.time)
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -521,13 +504,37 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
 
     def drive_settings(self, ctx: PluginContext, serial: str) -> dict[str, float | None]:
         """See `BasePlannerContract.drive_settings`."""
-        settings = self._algorithm(BasePlanRequest(serial, (0.0, 0.0, 0.0)))[1]
-        wiggle = self.wiggle_holding(ctx, serial)
-        wiggled = (wiggle is not None and wiggle.holds
-                   and getattr(ctx.world.robots[serial].base, "takes_model", False))
+        config = next(robot for robot in ctx.config.robots if robot.serial == serial)
+        snapshot, _guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
+        settings, _wiggle = self._wiggled(ctx, serial, self._algorithm(BasePlanRequest(serial, (0.0, 0.0, 0.0)))[1],
+                                          from_stow(snapshot.robots[robot_id(serial)], config))
+        driven = settings.follower_wiggle
         return {"margin": settings.margin, "narrow_margin": settings.narrow_margin, "lead": settings.lead,
-                "x_icr_spread": settings.x_icr_spread,
-                "x_icr": wiggle.wiggle.estimate.turning_centre if wiggled else None}
+                "x_icr_spread": settings.x_icr_spread, "x_icr": _wiggle_x_icr(settings), "y_icr": settings.true_y_icr,
+                "steering_efficiency": None if driven is None else driven[1]}
+
+    def _wiggled(self, ctx: PluginContext, serial: str, settings: Any, away: float) -> tuple[Any, Holding | None]:
+        """`settings` with the wiggle's values a search plans with, and the wiggle asked about (None if none was).
+
+        - Arms out of stow (`away` radians, over STOW_TOLERANCE), the newest wiggle holding: a follower that takes a
+          model with a path drives with the wiggle's turning centre and steering efficiency, and is simulated so;
+          else it keeps its own model and the path is checked around the wiggle's turning centre. Either way the path
+          as followed is checked with the wiggle's left offset, for which the follower has no term.
+        - ! A wiggle's values come only from here, never with the request (e.g. replayed settings): what is sent must
+          match what was planned.
+        """
+        settings = replace(settings, true_x_icr=None, follower_wiggle=None, true_y_icr=None)
+        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
+        if wiggle is None or not wiggle.holds:
+            return settings, wiggle
+        found = wiggle.wiggle.estimate
+        if getattr(ctx.world.robots[serial].base, "takes_model", False):
+            settings = replace(settings, follower_wiggle=(found.turning_centre, found.steering_efficiency))
+        else:
+            settings = replace(settings, true_x_icr=found.turning_centre)
+        if math.isfinite(found.left_offset):
+            settings = replace(settings, true_y_icr=found.left_offset)
+        return settings, wiggle
 
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
         """The request's algorithm (the default for "") and its settings: the panel's, with the request's values.

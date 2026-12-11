@@ -58,6 +58,8 @@ class BasePlannerContract(PlannerContract[BasePlanRequest], Protocol):
         ! `ctx`'s plugin must name base_wiggle in its `uses` or `requires`.
 
         Returns:
-            dict: `margin`, `narrow_margin`, `lead` and `x_icr_spread`, metres, and `x_icr`: the xICR of the robot's
-            newest wiggle when it holds and the follower drives with it, else None (the follower model's).
+            dict: `margin`, `narrow_margin`, `lead` and `x_icr_spread`, metres. With the arms out of stow and the
+            robot's newest wiggle holding: its turning centre `x_icr` and left offset `y_icr`, metres, and its
+            `steering_efficiency` while the follower drives with its model; each None otherwise (the follower
+            model's).
         """

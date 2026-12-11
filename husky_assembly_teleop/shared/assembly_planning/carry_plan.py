@@ -42,7 +42,8 @@ BIRRT_MAX_TIME = 180.0
 BIRRT_SEED = 1
 #: The base planner's settings a drive in is checked with (`BasePlannerContract.drive_settings`), and tamp's flag each.
 DRIVE_FLAGS = {"x_icr": "--drive-xicr", "x_icr_spread": "--drive-xicr-spread", "lead": "--drive-lead",
-               "margin": "--drive-margin", "narrow_margin": "--drive-narrow-margin"}
+               "margin": "--drive-margin", "narrow_margin": "--drive-narrow-margin", "y_icr": "--drive-yicr",
+               "steering_efficiency": "--drive-steering-efficiency"}
 #: The command that plans a bar's carry and keeps it, by planner (`RunSettings.plan_cdfm_planner`), with the process
 #: folder, the bar and the station filled in.
 PLAN_COMMANDS = {
