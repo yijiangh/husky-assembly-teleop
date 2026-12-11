@@ -18,6 +18,7 @@ def test_a_pair_keeps_its_rule_else_the_default():
     assert ARM_PLAN_MARGINS.usual(LINK, BOX) == 0.01
 
 
+@pytest.mark.safety
 def test_a_tool_keeps_its_own_margin_from_the_links_of_its_arm_and_no_clearance_follows_it():
     """Told by the scene's tools (`tool_arms`): the tool against its arm's links only; the smallest stays 1 cm."""
     arms = {"tools/a200-0804/ur_arm": "robots/0804/ur_arm_"}
@@ -31,6 +32,7 @@ def test_a_tool_keeps_its_own_margin_from_the_links_of_its_arm_and_no_clearance_
     assert ARM_PLAN_MARGINS.describe() == "1 cm, 5 cm from the floor"
 
 
+@pytest.mark.safety
 def test_tamps_copies_of_the_numbers_are_these():
     """The margins and the clamp's rounding tamp plans carries ahead with are its own copy: they must be the same."""
     tamp = pytest.importorskip("husky_assembly_tamp.motion_planner.plan_margins")

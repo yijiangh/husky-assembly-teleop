@@ -391,6 +391,7 @@ def test_joint_limits_come_from_the_urdf_within_the_ur_limits(world):
     np.testing.assert_allclose(lower, np.radians([-360.0, -270.0, -180.0, -240.0, -240.0, -240.0]), atol=1e-6)
 
 
+@pytest.mark.safety
 def test_a_tool_keeps_half_a_millimetre_from_its_own_arm_and_every_other_pair_what_it_kept(world):
     """Cindy's left tool passes within a centimetre of its own wrist_1 as wrist_3 turns: no clamp, no smaller stop.
 
@@ -609,6 +610,7 @@ def test_a_failed_search_says_what_blocked_it(world, config):
                                   "ur_arm_elbow_joint +0°")
 
 
+@pytest.mark.safety
 def test_a_cancel_after_the_search_found_a_path_ends_its_fine_check(world, config, monkeypatch):
     """The flag set once the search has its corners: the path's fine check stops at once, the plan is "cancelled"."""
     start, goal = start_and_goal(config)

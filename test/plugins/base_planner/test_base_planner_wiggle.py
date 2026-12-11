@@ -15,6 +15,7 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.plugins.base_planner import search as search_module
 from husky_assembly_teleop.plugins.base_planner.algorithms import Debug
 from husky_assembly_teleop.plugins.base_planner.algorithms import lattice as lattice_module
+from husky_assembly_teleop.plugins.base_planner.algorithms.base import planned_model
 from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice, Settings
 from husky_assembly_teleop.plugins.base_planner.algorithms.rrt_arcs import RrtArcs
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
@@ -70,10 +71,10 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
     `settings` go with the request; `panel` are the settings the panel shows (None: no panel).
 
     Returns:
-        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; and the
-            model), and the search.
+        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; the
+            model; true_y_icr), and the search.
     """
-    planner, seen, measured, models, asked = BasePlannerPlugin(), [], [], [], []
+    planner, seen, measured, models, asked, y_icrs = BasePlannerPlugin(), [], [], [], [], []
     planner.panel_settings = None if panel is None else lambda label: dict(panel)
     if holding is not None:
         lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
@@ -82,9 +83,10 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
     lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN)
 
     def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None,
-                          _true_y_icr=None):
+                          true_y_icr=None):
         measured.append((model["xICR"], true_x_icr))
         models.append(model)
+        y_icrs.append(true_y_icr)
         return replace(path, margin=margin), ""
 
     monkeypatch.setattr(search_module, "narrowed", narrowed_recorder)
@@ -96,8 +98,8 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
     result = search.work()
     message, _warn = search.accepted(result)
     plan = Plan(1, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), "ready", result.path)
-    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, models=models, asked=asked,
-                           message=message, plan=plan, config=lab.configs[2])
+    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, models=models, y_icrs=y_icrs,
+                           asked=asked, message=message, plan=plan, config=lab.configs[2])
 
 
 def stowed_lab() -> RobotLab:
@@ -115,7 +117,7 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     # * The follower keeps its model's steering efficiency; the wiggle's turning centre is the true xICR at any.
     true_x_icr = CENTRE
     assert found.settings.true_x_icr == pytest.approx(true_x_icr)
-    assert found.settings.true_y_icr == pytest.approx(LEFT)
+    assert found.settings.true_y_icr == found.y_icrs[0] == LEFT
     assert found.settings.follower_model == found.config.base_model
     assert found.measured == [(own["xICR"], pytest.approx(true_x_icr))]
     assert found.planner.wiggle_used(found.plan) is HOLDS and found.plan.path.follower_model is None
@@ -150,7 +152,7 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
     own = load_model(found.config.base_model)
     assert found.settings.follower_wiggle == (pytest.approx(X_ICR), EFFICIENCY) and found.settings.true_x_icr is None
     # * The follower has no term for the left offset: the path as followed is checked with it, as the base's yICR.
-    assert found.settings.true_y_icr == pytest.approx(LEFT)
+    assert found.settings.true_y_icr == found.y_icrs[0] == LEFT
     assert found.measured == [(pytest.approx(X_ICR), None)]
     planned = found.models[0]
     assert planned["steering_efficiency"] == EFFICIENCY
@@ -272,6 +274,32 @@ def test_a_path_the_follower_does_not_finish_is_refused_by_narrowed(world, robot
     world.sync(_snapshot(robots))
     path, unfinished = narrowed(world, alice, TURN, 0.10, {}, OWN, 0.05, None, TRUE_X_ICR)
     assert path is None and unfinished.startswith("the path as followed (xICR -0.178 m) does not finish (not done")
+
+
+@pytest.mark.safety
+def test_the_wiggles_left_offset_drives_every_simulated_follower_as_the_bases_yicr(world, robots, alice,  # noqa: F811
+                                                                                   monkeypatch):
+    """The lattice's check as followed and `narrowed` both simulate the base with yICR = the left offset, sign kept."""
+    world.sync(_snapshot(robots))
+    seen = {}
+
+    def recorder(module):
+        real = module.followed
+
+        def followed(poses, x_icr, model, linear, angular, y_icr=None):
+            seen.setdefault(module.__name__.rsplit(".", 1)[-1], set()).add(y_icr)
+            return real(poses, x_icr, model, linear, angular, y_icr)
+
+        monkeypatch.setattr(module, "followed", followed)
+
+    recorder(lattice_module)
+    recorder(search_module)
+    settings = Settings(true_x_icr=TRUE_X_ICR, true_y_icr=LEFT)
+    result = lattice_module.plan(world, alice, (0.0, -3.0, 0.0), (1.0, -3.0, 0.3), threading.Event(), settings)
+    assert result.path is not None, result.reason
+    _path, unfinished = narrowed(world, alice, result.path, 0.10, {}, planned_model(settings), 0.05, None, TRUE_X_ICR,
+                                 LEFT)
+    assert unfinished == "" and LEFT > 0.0 and seen == {"lattice": {LEFT}, "search": {LEFT}}
 
 
 @pytest.mark.safety

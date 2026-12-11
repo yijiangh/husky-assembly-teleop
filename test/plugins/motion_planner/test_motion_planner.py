@@ -218,6 +218,7 @@ def test_a_callers_timeout_stops_the_search(monkeypatch):
     assert stopped == [True]
 
 
+@pytest.mark.safety
 def test_a_caller_cancelling_its_plan_frees_the_worker_for_the_next_request(monkeypatch):
     """A caller cancelling the future it waits on (the guide's Cancel) ends the running search, and the next one runs.
 

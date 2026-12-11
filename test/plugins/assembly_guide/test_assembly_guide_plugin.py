@@ -1448,6 +1448,7 @@ class ArmByArm(StowPlanner):
         return super().request_plan(request)
 
 
+@pytest.mark.safety
 @pytest.mark.parametrize("blocked, order, failure", [
     ({}, ["left_ur_arm", "right_ur_arm"], ""),
     ({"left_ur_arm": 1}, ["right_ur_arm", "left_ur_arm"], ""),
@@ -2763,6 +2764,7 @@ def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is
     asyncio.run(walk())
 
 
+@pytest.mark.safety
 def test_with_the_build_placed_the_carry_is_planned_and_compared_in_the_process_frame(monkeypatch):
     """The process as authored is what tamp plans in: the station goes there in that frame, and back for the chip."""
     lab, _saved = carried(monkeypatch)

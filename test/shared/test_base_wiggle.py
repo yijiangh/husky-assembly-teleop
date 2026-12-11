@@ -82,6 +82,18 @@ def test_the_estimate_recovers_the_model(x_icr, efficiency):
     assert result.problem == ""
 
 
+@pytest.mark.safety
+@pytest.mark.parametrize("y_icr", [0.03, -0.03])
+def test_the_left_offset_is_the_base_models_yicr_sign_and_all(y_icr):
+    """A base turning about a point 3 cm to the left of its tracked point (crl_husky's yICR +0.03) reads +3 cm.
+
+    The planner passes the left offset to the follower simulation as the base's yICR, as it is.
+    """
+    result = estimate(*_simulate(BaseModel(x_icr=-0.10, y_icr=y_icr, steering_efficiency=1.1)))
+    assert result.left_offset == pytest.approx(y_icr, abs=1e-4)
+    assert result.turning_centre == pytest.approx(-0.10, abs=1e-4) and result.problem == ""
+
+
 def test_the_estimate_ignores_the_command_delay_and_the_platforms_ramps():
     """Commands acting 0.2 s late through the A200's acceleration limits: the turning centre within 2 mm."""
     model = BaseModel(x_icr=-0.10, steering_efficiency=0.95, **A200_LIMITS)
