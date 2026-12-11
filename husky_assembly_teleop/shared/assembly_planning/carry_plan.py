@@ -24,6 +24,8 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from scipy.spatial.transform import Rotation
+from scaffolding_assembly_core.geometry import Pose, compose
 from scaffolding_assembly_core.process import Process
 from scaffolding_assembly_core.process.solutions import solved_against
 
@@ -94,7 +96,8 @@ class SavedCarry:
         joint_names: The twelve arm joints, in the rows' order.
         rows: The path, one tuple of joint values per waypoint; the first is the loading posture.
         station: (x, y, yaw) in metres and radians of the base where the bar is mounted, as the drive in was checked
-            from; None when it was not checked.
+            from; None when it was not checked. ! In the process's frame as authored: `station_in` with the build's
+            placement gives it in the world.
         base: The base pose the carry was planned at, (x, y, z, qx, qy, qz, qw).
         loading_class: The loading pose's class, "horizontal", "vertical" or "back"; "" when the file does not say.
     """
@@ -201,6 +204,18 @@ def read_carry(roadmap_root: str, process: Process, action_id: str, planner: str
     return SavedCarry(file, names, rows, station, base, str(data.get("loading_class") or ""))
 
 
+def station_in(frame: Pose, station: tuple[float, float, float]) -> tuple[float, float, float]:
+    """A station (x, y, yaw) given inside `frame`, in the frame `frame` is in.
+
+    With the build's placement: a saved carry's station in the world; with its inverse: a station of the lab in the
+    process's frame as authored, which tamp plans in.
+    """
+    pose = compose(frame, Pose.from_arrays((station[0], station[1], 0.0),
+                                           Rotation.from_euler("z", station[2]).as_quat()))
+    heading = Rotation.from_quat(pose.orientation).apply([1.0, 0.0, 0.0])
+    return float(pose.position[0]), float(pose.position[1]), math.atan2(heading[1], heading[0])
+
+
 def carry_script() -> Path:
     """The script of tamp that plans a carry and keeps it.
 
@@ -245,7 +260,7 @@ class CarryReplan:
             process: The process, read from a folder.
             action_id: The jointing action, e.g. "B21_J".
             station: (x, y, yaw) in metres and radians of the base where the bar is mounted: the drive in is
-                checked from there.
+                checked from there. ! In the process's frame as authored (`station_in`), as tamp reads the process.
             loading_class: A key of LOADING_CLASSES, or ANY_CLASS.
             workers: Worker processes of the roadmap planner.
             work_root: The local folder tamp works in.

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 from planning_fixtures import purged_process, robot_config
 from robot_lab import FakeRun, RobotLab
 
@@ -62,6 +63,7 @@ class Process:
     """The process plugin: its boxes and its selection."""
 
     obstacles_collide = transfer_as_free = True
+    placement = Pose()
 
     def __init__(self, loaded, movement: str):
         """Select `movement`."""
@@ -2520,7 +2522,27 @@ def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is
         lab.ctx.t += 0.5
         lab.guide.plan_carry(lab.ctx)
         await lab.ticks()
-        assert lab.guide._replan.running and lab.guide._replan.station == (1.0, -2.0, 0.5)
+        assert lab.guide._replan.running and lab.guide._replan.station == pytest.approx((1.0, -2.0, 0.5))
+
+    asyncio.run(walk())
+
+
+def test_with_the_build_placed_the_carry_is_planned_and_compared_in_the_process_frame(monkeypatch):
+    """The process as authored is what tamp plans in: the station goes there in that frame, and back for the chip."""
+    lab, _saved = carried(monkeypatch)
+    # * The build stands 1 m along x and a quarter turn on: the lab's station (3.0, 0.5, 0) is (0.5, -2.0, -90°) in it.
+    lab.process.placement = Pose((1.0, 0.0, 0.0), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    monkeypatch.setattr(guide_module, "read_carry", lambda *_args: SavedCarry(
+        Path("carry.json"), ("joint",), ((0.0,),), (0.5, -2.0, -math.pi / 2), (0.0,) * 7, "back"))
+
+    async def walk():
+        await lab.ticks()
+        assert "carry from another station" not in lab.guide._carry_line.content, "the same spot, in the world"
+        lab.guide.plan_carry(lab.ctx)
+        lab.ctx.t += 0.5
+        lab.guide.plan_carry(lab.ctx)
+        await lab.ticks()
+        assert lab.guide._replan.station == pytest.approx((0.5, -2.0, -math.pi / 2))
 
     asyncio.run(walk())
 
