@@ -236,9 +236,16 @@ class Executor:
 class BasePlanner:
     """Plans at once; its commit puts the base on the goal."""
 
+    #: What a drive without settings of its own is planned with (`drive_settings`).
+    DRIVE = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.03, "x_icr": -0.017}
+
     def __init__(self, bases):
         """No plan yet."""
         self.bases, self.plan, self.requests = bases, None, []
+
+    def drive_settings(self, ctx, serial):
+        """The same for every robot."""
+        return dict(self.DRIVE)
 
     def request_plan(self, request):
         """A path that stands at the goal."""
@@ -2087,10 +2094,10 @@ class Replan:
 
     made: list = []
 
-    def __init__(self, _root, _process, action, station, loading_class, planner="prm"):
+    def __init__(self, _root, _process, action, station, loading_class, planner="prm", drive=None):
         """Not started."""
         self.bar, self.action, self.station, self.loading_class = action.split("_")[0], action, station, loading_class
-        self.planner = planner
+        self.planner, self.drive = planner, drive
         self.target, self.log_file, self.last, self.seconds = Path("carry.json"), Path("replan.log"), "", 120.0
         self.running, self.code, self.result = False, None, None
         Replan.made.append(self)
@@ -2228,7 +2235,7 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         await lab.ticks()
         job = lab.guide._replan
         assert job.running and (job.action, job.loading_class, job.station) == ("B20_J", "back", (3.0, 0.5, 0.0))
-        assert job.planner == "birrt"
+        assert job.planner == "birrt" and job.drive == BasePlanner.DRIVE, "the base planner's settings go along"
         assert lab.guide._carry_plan.disabled and not lab.guide._carry_stop.disabled
         assert "planning B20" in lab.guide._carry_line.content and "2:00" in lab.guide._carry_line.content
         # * While it plans, another press is refused.
