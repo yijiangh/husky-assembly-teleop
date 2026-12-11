@@ -30,7 +30,7 @@ from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _mate_note, _off_station
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, OWN_ARM_MARGIN, OWN_ARM_NOTE
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
 from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
 from husky_assembly_teleop.world.kinematics import stow_joints
@@ -420,6 +420,8 @@ def test_held_transfers_are_checked_between_their_waypoints_and_keep_an_arm_plan
     for floor in (floor_id("obstacles"), TAMP_FLOOR):
         assert held.usual(floor, bar) == held.usual(link, floor) == FLOOR_PLAN_DISTANCE
     assert held.usual(link, bar) == arm.default and held.describe() == arm.describe()
+    # One definition for both: a tool keeps the same from its own arm free or holding.
+    assert held.own_arm == arm.own_arm == OWN_ARM_MARGIN and not hasattr(tamp_route, "OWN_ARM_MARGIN")
 
 
 def test_free_search_gives_tamp_its_three_settings():
@@ -675,11 +677,11 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
            and len({part.rsplit("/", 1)[-1][:len("right_ur")] for part in pair}) == 1}
     assert own and len(close) > len(own)
     assert all(kept["pair_margins"][pair] < distance or distance == 0.0 for pair, distance in close.items())
-    assert all(kept["pair_margins"][pair] == tamp_route.OWN_ARM_MARGIN for pair in own)
+    assert all(kept["pair_margins"][pair] == OWN_ARM_MARGIN for pair in own)
     assert all(0.0 < kept["pair_margins"][pair] for pair, distance in close.items() if pair not in own and distance)
     for side in ("left", "right"):
         tool, link = f"tools/a200-{CINDY}/{side}_ur_arm", f"{CINDY_ID}/{side}_ur_arm_forearm_link"
-        assert kept["pair_margins"][frozenset((tool, link))] == tamp_route.OWN_ARM_MARGIN
+        assert kept["pair_margins"][frozenset((tool, link))] == OWN_ARM_MARGIN
     check = mirror.search_check(HELD_JOINTS, kept["margin"], pair_margins=kept["pair_margins"])
     assert check(kept["start"]) is None and check(kept["goal"]) is None
     # The same ends are refused without the clamps.
@@ -689,7 +691,7 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     pairs = {frozenset(names) for *_parts, names, _margin in check._pairs}
     assert any(bar in pair for pair in pairs)
     assert not any(bar in pair and any(part.startswith("tools/") for part in pair) for pair in pairs)
-    assert any("keeps only" in line and tamp_route.OWN_ARM_NOTE in line for line in lines)
+    assert any("keeps only" in line and OWN_ARM_NOTE in line for line in lines)
     mirror.sync(scene)
 
 
@@ -709,7 +711,7 @@ def test_the_runs_held_margin_is_the_searchs_default_and_named_in_the_line(purge
     assert route.ok and kept["margin"] == 0.008
     assert any("the run's held margin is 8 mm (usual 10)" in line for line in lines)
     # A tool's margin from its own arm is as before.
-    assert tamp_route.OWN_ARM_MARGIN in kept["pair_margins"].values()
+    assert OWN_ARM_MARGIN in kept["pair_margins"].values()
     lines.clear()
     assert plan_movement(mirror, purged, this, scene, configs, search=FreeSearch(), log=lines.append).ok
     assert kept["margin"] == 0.01 and not any("held margin" in line for line in lines)

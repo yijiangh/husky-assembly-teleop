@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, Clamp, MarginRule, PlanMargins
+import pytest
+
+from husky_assembly_teleop.shared.planner.plan_margins import (
+    ARM_PLAN_MARGINS, OWN_ARM_MARGIN, RESOLUTION, Clamp, MarginRule, PlanMargins, on_own_arm)
+from husky_assembly_teleop.world.clearance import FLOOR_PLAN_DISTANCE, PLAN_DISTANCE
 
 FLOOR, BOX, LINK = "obstacles/floor", "t/box", "robots/0804/ur_arm_wrist_1_link"
 WALL = "obstacles/boxes/border_x_min"
@@ -12,6 +16,29 @@ def test_a_pair_keeps_its_rule_else_the_default():
     """The floor rule gives any pair with the floor 5 cm, whichever side it is on; other pairs keep 1 cm."""
     assert ARM_PLAN_MARGINS.usual(LINK, FLOOR) == ARM_PLAN_MARGINS.usual(FLOOR, LINK) == 0.05
     assert ARM_PLAN_MARGINS.usual(LINK, BOX) == 0.01
+
+
+def test_a_tool_keeps_its_own_margin_from_the_links_of_its_arm_and_no_clearance_follows_it():
+    """Told by the scene's tools (`tool_arms`): the tool against its arm's links only; the smallest stays 1 cm."""
+    arms = {"tools/a200-0804/ur_arm": "robots/0804/ur_arm_"}
+    tool, other = "tools/a200-0804/ur_arm", "robots/0804/base_link"
+    assert ARM_PLAN_MARGINS.own_arm == OWN_ARM_MARGIN == 0.0005
+    assert ARM_PLAN_MARGINS.usual(tool, LINK, arms) == ARM_PLAN_MARGINS.usual(LINK, tool, arms) == OWN_ARM_MARGIN
+    assert ARM_PLAN_MARGINS.usual(tool, other, arms) == ARM_PLAN_MARGINS.usual(tool, BOX, arms) == 0.01
+    assert ARM_PLAN_MARGINS.usual(tool, FLOOR, arms) == 0.05 and ARM_PLAN_MARGINS.usual(tool, LINK) == 0.01
+    assert on_own_arm(arms, LINK, tool) and not on_own_arm(arms, LINK, other) and not on_own_arm({}, tool, LINK)
+    assert ARM_PLAN_MARGINS.unclamped == ARM_PLAN_MARGINS.smallest == 0.01
+    assert ARM_PLAN_MARGINS.describe() == "1 cm, 5 cm from the floor"
+
+
+def test_tamps_copies_of_the_numbers_are_these():
+    """The margins and the clamp's rounding tamp plans carries ahead with are its own copy: they must be the same."""
+    tamp = pytest.importorskip("husky_assembly_tamp.motion_planner.plan_margins")
+    assert (tamp.PLAN_MARGIN, tamp.FLOOR_MARGIN) == (PLAN_DISTANCE, FLOOR_PLAN_DISTANCE)
+    assert (tamp.OWN_ARM_MARGIN, tamp.RESOLUTION) == (OWN_ARM_MARGIN, RESOLUTION)
+    assert (ARM_PLAN_MARGINS.default, ARM_PLAN_MARGINS.rules[0].margin) == (PLAN_DISTANCE, FLOOR_PLAN_DISTANCE)
+    # One rule for a tool and its own arm there too: no link of it keeps another margin.
+    assert not hasattr(tamp, "WRIST_1_MARGIN")
 
 
 def test_a_third_margin_is_one_more_rule_and_the_first_matching_wins():
