@@ -2375,6 +2375,24 @@ def test_a_way_home_first_searches_back_to_its_bars_loading_posture(monkeypatch)
         assert planner.requests[-1].goals == pytest.approx(home)
 
 
+def test_only_the_robot_that_carried_the_bar_in_goes_home_to_its_loading_posture(monkeypatch):
+    """Alice supports B21, which Cindy carried in: Cindy's way home may end in the loading posture, Alice's never."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    row = tuple(0.1 * index for index in range(len(names)))
+    monkeypatch.setattr(guide_module, "read_carry", lambda _root, _process, action, _planner="prm": SavedCarry(
+        Path("carry.json"), names, (row,), None, (0.0,) * 7, "back"))
+
+    async def ways():
+        await lab.ticks()
+        parts = {part.label: part for part in lab.guide.parts}
+        return [lab.guide._loading_way(lab.ctx, parts[label], names)
+                for label in ("B21_R_home: home", "B21_HR_leave: leave")]
+
+    cindys, alices = asyncio.run(ways())
+    assert cindys is not None and alices is None
+
+
 def test_the_loading_posture_takes_the_whole_turns_nearest_the_process_home_not_the_arms_now(monkeypatch):
     """B20's travel to load and way home end on the carry's turn nearest Cindy's process home; else the arms'."""
     lab, _saved = carried(monkeypatch)

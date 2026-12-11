@@ -771,13 +771,15 @@ class AssemblyGuidePlugin(HuskyPlugin):
         return self._loading[action]
 
     def _loading_way(self, ctx: PluginContext, part: GuidePart, names: Sequence[str]) -> list[float] | None:
-        """The loading posture a way home may end in instead: the first row of its bar's saved carry.
+        """The loading posture a way home may end in instead: the first row of its robot's saved carry of its bar.
 
         On the whole turns the travel to load took (`_turned`). None with the box off, without a saved carry of the
-        bar, or with one for other joints.
+        bar by the same robot, or with one for other joints.
         """
         actions = self._run(ctx).view.process.process.actions
-        joined = next((each for each in self._carrying if actions[each].bar == actions[part.action].bar), None)
+        here = actions[part.action]
+        joined = next((each for each in self._carrying
+                       if actions[each].bar == here.bar and actions[each].robot == here.robot), None)
         carry = self._saved_carry(ctx, joined, again=True) if self.home_to_loading and joined is not None else None
         if not isinstance(carry, SavedCarry) or not set(names) <= set(carry.start):
             return None
