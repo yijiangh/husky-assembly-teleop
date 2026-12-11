@@ -13,7 +13,7 @@ import pytest
 from husky_assembly_teleop.robot_interface.base import FollowerState
 from husky_assembly_teleop.robot_interface.mocap_state import POSE_TIMEOUT
 from husky_assembly_teleop.shared.base_wiggle import run as run_module
-from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, WiggleRun, checked_angle, run_wiggle
+from husky_assembly_teleop.shared.base_wiggle.run import COAST, RAMP_DOWN, WiggleRun, checked_angle, run_wiggle
 from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleSettings, command_at
 from husky_assembly_teleop.world.clearance import BASE_DRIVE, Clearance, ClearanceRefused
 from husky_assembly_teleop.world.lab import floor_id
@@ -69,14 +69,17 @@ def turning_sent(lab) -> bool:
 
 
 def test_a_wiggle_follows_its_schedule_and_measures_the_turning_centre(wiggle_lab):
-    """Done: every command the schedule's, a zero twist last, the recording 1 s past it, and the centre measured."""
+    """Done: every command the schedule's or a turn ended early, a zero twist last, and the centre measured.
+
+    The recording runs 1 s past the zero twist.
+    """
     lab = wiggle_lab(centre=-0.1, efficiency=0.9)
     run, _ = run_with(lab)
     assert run.outcome == "done"
     rec, settings = run.recording, run.settings
     times, sent = rec.times(f"{SERIAL}_twist.command"), rec.values(f"{SERIAL}_twist.command")
     # * Within a microsecond: the times are rounded to nanoseconds, the phases end on ticks.
-    assert all(v == 0.0 and w in {command_at(settings, t - times[0] + d)[1] for d in (-1e-6, 1e-6)}
+    assert all(v == 0.0 and w in {0.0, *(command_at(settings, t - times[0] + d)[1] for d in (-1e-6, 1e-6))}
                for t, (v, w) in zip(times[:-1], sent[:-1]))
     assert twists(lab)[-1] == (0.0, 0.0) and max(w for _, w in twists(lab)) == pytest.approx(settings.rate)
     assert rec.times(f"{SERIAL}_mocap.floor_pose")[-1] - times[-1] >= RAMP_DOWN - 0.15
@@ -101,6 +104,26 @@ def test_a_robot_turning_15_percent_fast_is_not_aborted(wiggle_lab):
     lab = wiggle_lab(centre=-0.13, efficiency=1.15)
     run, _ = run_with(lab)
     assert run.outcome == "done" and run.estimate.steering_efficiency == pytest.approx(1.15, abs=0.02)
+
+
+@pytest.mark.parametrize("efficiency", [1.0, 1.55, 2.0])
+def test_a_robot_turning_faster_than_commanded_turns_no_further(wiggle_lab, efficiency):
+    """At up to twice the turn rate commanded, each turn still ends at its measured heading.
+
+    As Cindy's 1.53 with her arms out in front: a few degrees past it at most, the robot ends at its start heading and
+    the estimate is right.
+    """
+    lab = wiggle_lab(centre=-0.2, efficiency=efficiency, delay=COAST)
+    settings, headings = WiggleSettings(), []
+    run, _ = run_with(lab, lambda _seconds: headings.append(lab.driver.pose[2] - 0.3))
+    assert run.outcome == "done" and not run.estimate.problem
+    assert run.estimate.turning_centre == pytest.approx(-0.2, abs=0.005)
+    assert run.estimate.steering_efficiency == pytest.approx(efficiency, abs=0.03)
+    # * Past the heading by what it coasts over the commanded rate, and a tick's turn (the tick is 0.1 s here).
+    past = (efficiency - 1.0) * settings.rate * COAST + efficiency * settings.rate * 0.1 + 1e-9
+    assert max(headings) <= settings.angle + past and min(headings) >= -settings.angle - past
+    assert max(headings) > settings.angle - math.radians(4.0) and min(headings) < -settings.angle + math.radians(4.0)
+    assert abs(headings[-1]) <= past
 
 
 def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
@@ -246,20 +269,35 @@ def test_a_caller_holding_the_lease_keeps_it(wiggle_lab):
     assert run.outcome == "done" and lab.robot.lease_slot.lease is lease
 
 
-def test_turning_lost_early_is_not_made_up_past_the_checked_sweep(wiggle_lab):
-    """The base ignores the first left turn: the right turn is stopped once past the checked angle, not at -90°."""
+def test_turning_lost_early_is_not_made_up_past_the_angle(wiggle_lab):
+    """The base ignores the first left turn: the right turn ends at its measured heading, not at -90°."""
     lab = wiggle_lab()
-    settings = WiggleSettings()
-    limit = checked_angle(settings)
+    settings, headings = WiggleSettings(), []
 
     def at(seconds: float) -> None:
         lab.driver.deaf = seconds < 4.0
+        headings.append(lab.driver.pose[2] - 0.3)
 
     run, _ = run_with(lab, at)
-    assert run.outcome.startswith("aborted: turned -6")
+    assert run.outcome == "done" and max(headings) == 0.0
+    assert -settings.angle <= min(headings) < -settings.angle + settings.rate * (COAST + 0.1)
+
+
+def test_a_turn_past_the_checked_sweep_is_stopped(wiggle_lab):
+    """A base turning twice as fast and on for 0.7 s after its commands passes the checked angle: stopped there."""
+    lab = wiggle_lab(efficiency=2.0, delay=0.7)
+    settings = WiggleSettings()
+    limit = checked_angle(settings)
+    stopped = []
+
+    def at(_seconds: float) -> None:
+        if twists(lab)[-1:] == [(0.0, 0.0)] and len(twists(lab)) > 20 and abs(lab.driver.pose[2] - 0.3) > limit:
+            stopped.append(lab.driver.pose[2] - 0.3)
+
+    run, _ = run_with(lab, at)
+    assert run.outcome.startswith("aborted: turned ")
     assert run.outcome.endswith(f"from the start, past the checked ±{math.degrees(limit):.0f}°")
-    assert lab.driver.pose[2] - 0.3 > -limit - settings.rate * 0.1 - 1e-9, "at most one tick past the limit"
-    assert twists(lab)[-1] == (0.0, 0.0) and run.estimate is None
+    assert twists(lab)[-1] == (0.0, 0.0) and run.estimate is None and stopped
 
 
 def test_a_follower_driving_a_path_is_not_fought(wiggle_lab):
@@ -286,23 +324,23 @@ def test_the_lease_is_held_through_the_ramp_down(wiggle_lab):
     lab = wiggle_lab()
     held = []
 
-    def at(seconds: float) -> None:
-        if lab.base._cmd_vel.sent and twists(lab)[-1] == (0.0, 0.0) and seconds > WiggleSettings().duration:
-            held.append(lab.robot.lease_slot.lease is not None)
+    def at(_seconds: float) -> None:
+        held.append(lab.robot.lease_slot.lease is not None and twists(lab)[-1:] == [(0.0, 0.0)])
 
     run, _ = run_with(lab, at)
-    assert run.outcome == "done" and len(held) >= RAMP_DOWN / 0.1 - 2 and all(held)
+    # * The run's last ticks are the ramp-down's.
+    assert run.outcome == "done" and all(held[-round(RAMP_DOWN / 0.1 - 2):])
 
 
 def test_an_unexpected_error_while_driving_still_stops_the_base(wiggle_lab, monkeypatch):
     """Whatever raises inside the drive, a zero twist goes out last."""
     lab = wiggle_lab()
 
-    def failing(settings, seconds):
-        if seconds > 3.0:
+    def failing(_orientation):
+        if turning_sent(lab):
             raise RuntimeError("a bug")
-        return command_at(settings, seconds)
+        return 0.0
 
-    monkeypatch.setattr(run_module, "command_at", failing)
+    monkeypatch.setattr(run_module, "yaw_from_xyzw", failing)
     _, task = run_with(lab)
     assert isinstance(task.exception(), RuntimeError) and turning_sent(lab) and twists(lab)[-1] == (0.0, 0.0)
