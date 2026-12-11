@@ -86,6 +86,8 @@ GRASP_ROLL_RANGE = (-180.0, 180.0)
 #: An action's base offset from Rhino's: forward and left, mm, and turn, degrees (`RunSettings.base_offsets`).
 BASE_SHIFT_RANGE = (-500.0, 500.0)
 BASE_TURN_RANGE = (-180.0, 180.0)
+#: The name and picker of a station kept as a pose alone: a spot the operator saved (`StationPick`'s defaults).
+STATION_UNNAMED = ("", "operator, saved here")
 #: The free searches' ranges (`route_search.FreeSearch`): seconds and iterations per try, the joint step of the
 #: checks (rad), tries.
 PLAN_TIME_RANGE = (5.0, 600.0)
@@ -142,6 +144,10 @@ class RunSettings:
         base_offsets: Each action's start base moved from Rhino's, ((action, forward mm, left mm, turn degrees), ...),
             in the frame of Rhino's base as placed: where a drive to the action's start goes
             (`ProcessContract.base_offsets`).
+        stations: Each action's own loading station, ((action, x m, y m, yaw radians, name, by), ...), in the lab
+            frame: where the action's bar is loaded, the lab file's name for it ("" for a spot not in the file) and
+            who picked it, the operator or the guide (`ProcessContract.stations`, a `StationPick` each). The build's
+            placement does not move it. An action without one: the guide chooses.
     """
 
     insert_split_mm: float = 12.0
@@ -167,14 +173,18 @@ class RunSettings:
     placement: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     grasp_offsets: tuple = ()
     base_offsets: tuple = ()
+    stations: tuple = ()
 
     def __post_init__(self):
-        """Hold the placement and the offsets as tuples, as run.json's lists read."""
+        """Hold the placement, the offsets and the stations as tuples, as run.json's lists read."""
         object.__setattr__(self, "placement", tuple(float(value) for value in self.placement))
         object.__setattr__(self, "grasp_offsets", tuple((str(hold), float(slide), float(roll))
                                                         for hold, slide, roll in self.grasp_offsets))
         object.__setattr__(self, "base_offsets", tuple((str(action), float(forward), float(left), float(turn))
                                                        for action, forward, left, turn in self.base_offsets))
+        object.__setattr__(self, "stations", tuple(
+            (str(action), float(x), float(y), float(yaw), str(name), str(by))
+            for action, x, y, yaw, name, by in (((*entry, *STATION_UNNAMED)[:6]) for entry in self.stations)))
 
     @property
     def grasp_offset_map(self) -> dict[str, tuple[float, float]]:
@@ -185,6 +195,11 @@ class RunSettings:
     def base_offset_map(self) -> dict[str, tuple[float, float, float]]:
         """dict: `base_offsets` as action -> (forward mm, left mm, turn degrees)."""
         return {action: (forward, left, turn) for action, forward, left, turn in self.base_offsets}
+
+    @property
+    def station_map(self) -> dict[str, tuple[float, float, float]]:
+        """dict: `stations` as action -> (x m, y m, yaw radians, name, by), a `StationPick`'s fields."""
+        return {action: tuple(pick) for action, *pick in self.stations}
 
     @property
     def placement_pose(self) -> Pose:
@@ -345,7 +360,8 @@ def settings_for(settings: RunSettings, source: Mapping[str, str], hashes: Mappi
                  process: Process) -> tuple[RunSettings, list[str]]:
     """Settings made on another export, without the offsets of the actions changed since; and what was dropped.
 
-    A base offset goes when its action's file changed; a grasp offset when its hold's or its release's did.
+    A base offset and a loading station go when their action's file changed; a grasp offset when its hold's or its
+    release's did.
 
     Args:
         settings: The settings, as the other run kept them.
@@ -354,15 +370,17 @@ def settings_for(settings: RunSettings, source: Mapping[str, str], hashes: Mappi
         process: The loaded process.
 
     Returns:
-        tuple: The settings kept, and one line per offset dropped, e.g. "B40_J's base offset".
+        tuple: The settings kept, and one line per offset or station dropped, e.g. "B40_J's base offset".
     """
     changed = {action for action, sha in hashes.items() if source.get(action) != sha}
     holds = {hold_of(process, action) for action in changed} - {None}
     grasps = tuple(entry for entry in settings.grasp_offsets if entry[0] not in holds)
     bases = tuple(entry for entry in settings.base_offsets if entry[0] not in changed)
+    stations = tuple(entry for entry in settings.stations if entry[0] not in changed)
     dropped = ([f"{entry[0]}'s grasp offset" for entry in settings.grasp_offsets if entry not in grasps]
-               + [f"{entry[0]}'s base offset" for entry in settings.base_offsets if entry not in bases])
-    return replace(settings, grasp_offsets=grasps, base_offsets=bases), dropped
+               + [f"{entry[0]}'s base offset" for entry in settings.base_offsets if entry not in bases]
+               + [f"{entry[0]}'s loading station" for entry in settings.stations if entry not in stations])
+    return replace(settings, grasp_offsets=grasps, base_offsets=bases, stations=stations), dropped
 
 
 def continue_run(runs: list[Run], hashes: tuple[str, Mapping[str, str]]) -> Run | None:

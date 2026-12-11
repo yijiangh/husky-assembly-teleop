@@ -20,6 +20,7 @@ from ...shared.runs.as_built import KIND as AS_BUILT_KIND, append_record, as_bui
 from ...shared.assembly_run_contract import exported_end, first_pending, is_live, live_record
 from ...shared.assembly_planning.steps import first_step
 from ...shared.movement_exec_contract import step_running
+from ...shared.process_contract import station_problem
 from ...shared.process_scene.scene_bodies import live_ids
 from ...shared.runs.runs import (BASE_SHIFT_RANGE, BASE_TURN_RANGE, CDFM_PLANNERS, DONE, GRASP_CONTROLLERS,
                                  GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE,
@@ -84,6 +85,20 @@ def base_offsets_problem(value: Any) -> str:
                 <= BASE_SHIFT_RANGE[1] and BASE_TURN_RANGE[0] <= turn <= BASE_TURN_RANGE[1]):
             return (f"{action}'s base offset must be within {BASE_SHIFT_RANGE[1]:g} mm and {BASE_TURN_RANGE[1]:g}° "
                     f"of Rhino's, not {forward:g} mm, {left:g} mm, {turn:g}°")
+    return ""
+
+
+def stations_problem(value: Any) -> str:
+    """What is wrong with a loading stations setting ([[action, x m, y m, yaw radians, name, by], ...]), or ""."""
+    try:
+        stations = [(str(action), float(x), float(y), float(yaw)) for action, x, y, yaw, *_who in value]
+        if any(len(each) > 6 for each in value):
+            raise ValueError
+    except (TypeError, ValueError):
+        return f"the loading stations must be [action, x m, y m, yaw radians, name, by] each, not {value!r}"
+    for action, x, y, yaw in stations:
+        if problem := station_problem((x, y, yaw)):
+            return f"{action}'s loading station {problem}"
     return ""
 
 
@@ -264,19 +279,23 @@ class RunWrites:
         self._starting = None
         kept = self._settings
         # ! What moves a robot differently for one run's bars never goes over by itself (Take settings brings it):
-        #   the holds' grasps and the bases are as the process panel shows them without a run, else as authored; the
-        #   retreat stiff.
+        #   the holds' grasps, the bases and the loading stations are as the process panel shows them without a run,
+        #   else as authored and the lab's; the retreat stiff.
         process = ctx.require("process")
         offsets = () if self._run is not None else tuple(
             (hold, slide, roll) for hold, (slide, roll) in sorted(process.grasp_offsets.items()))
         bases = () if self._run is not None else tuple(
             (action, *offset) for action, offset in sorted(process.base_offsets.items()))
-        self._settings = replace(kept, grasp_offsets=offsets, base_offsets=bases, retreat_compliant=False)
+        stations = () if self._run is not None else tuple(
+            (action, *station) for action, station in sorted(process.stations.items()))
+        self._settings = replace(kept, grasp_offsets=offsets, base_offsets=bases, stations=stations,
+                                 retreat_compliant=False)
         if await self._start(ctx, None) is None:
             self._settings = kept
             return
         dropped = [what for what, gone in (("grasp offsets", kept.grasp_offsets != offsets),
                                            ("base offsets", kept.base_offsets != bases),
+                                           ("loading stations", kept.stations != stations),
                                            ("Retreat compliant", kept.retreat_compliant)) if gone]
         if dropped:
             ctx.log_info(f"new run: {' and '.join(dropped)} not taken over from the last run")
@@ -507,9 +526,9 @@ class RunWrites:
         for name, value in changes.items():
             if name not in SETTING_TYPES:
                 return f"there is no setting {name!r}"
-            if name in ("placement", "grasp_offsets", "base_offsets"):
+            if name in ("placement", "grasp_offsets", "base_offsets", "stations"):
                 problem = {"placement": placement_problem, "grasp_offsets": grasp_offsets_problem,
-                           "base_offsets": base_offsets_problem}[name](value)
+                           "base_offsets": base_offsets_problem, "stations": stations_problem}[name](value)
                 if problem:
                     return problem
             elif name in NUMBER_SETTINGS:

@@ -7,7 +7,9 @@ build, obstacles included; the floor stays, robot bases stay on it). Others may 
 (`request_marks`), an action's later movements with joints found live (`request_carry`, a `Carry`), and an action's
 load and transfer with its bar's saved carry (`request_saved_carry`).
 An action's base offset (Save base; the run keeps it, `RunSettings.base_offsets`) moves a drive to its start from
-Rhino's base (`drive_target`).
+Rhino's base (`drive_target`). An action's own loading station (a `StationPick`: one of its robot's named stations
+the operator or the guide picked, or where the robot stood at Save base on the guide's drive to the loading station;
+the run keeps it, `RunSettings.stations`) is where its bar is loaded; without one the guide chooses.
 
 Users type `ctx.require("process")` with it: `process: ProcessContract = ctx.require("process")`. The process, its
 actions and movements are the core's types (`scaffolding_assembly_core.process`).
@@ -18,7 +20,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Mapping, Protocol, Sequence
+from typing import Mapping, NamedTuple, Protocol, Sequence
 
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import IdMap
@@ -116,6 +118,67 @@ def offset_drive(offsets: Mapping[str, BaseOffset], action_id: str,
     offset = offsets.get(action_id)
     return (offset_target(rhino, offset), f"base offset ({offset_text(offset)})") if offset is not None \
         else (rhino, "Rhino's base")
+
+
+#: A loading station: (x m, y m, yaw radians) of the robot's base in the lab frame.
+Station = tuple[float, float, float]
+#: Who picked an action's station (`StationPick.by`): the operator, by name or where the robot stood; the guide's
+#: own choices start with GUIDE and go on with why, e.g. "guide: nearest with room".
+OPERATOR, SAVED_HERE, GUIDE = "operator", "operator, saved here", "guide"
+
+
+class StationPick(NamedTuple):
+    """An action's own loading station, and who picked it; as the run keeps it after the action's id.
+
+    Attributes:
+        x: Of the robot's base in the lab frame, metres.
+        y: Likewise.
+        yaw: Its heading, radians.
+        name: The lab file's name of the station it was picked as, e.g. "S6"; "" for a spot not in the lab file.
+        by: Who picked it: OPERATOR, SAVED_HERE, or GUIDE and why.
+    """
+
+    x: float
+    y: float
+    yaw: float
+    name: str = ""
+    by: str = SAVED_HERE
+
+    @property
+    def pose(self) -> Station:
+        """Station: Where the base stands."""
+        return self.x, self.y, self.yaw
+
+    @property
+    def by_guide(self) -> bool:
+        """bool: Whether the guide chose it, not the operator."""
+        return self.by.startswith(GUIDE)
+
+
+def pick_text(action_id: str, pick: StationPick) -> str:
+    """A pick for people, e.g. "station S6 (0.10, 0.70, -110°) · operator".
+
+    One without a name reads "station of B35_J (...) · operator, saved here".
+    """
+    return f"station {pick.name or f'of {action_id}'} {station_text(pick.pose)} · {pick.by}"
+
+
+#: A station lies within this of the lab's origin along x and y, metres.
+STATION_RANGE = 100.0
+
+
+def station_problem(station: Station) -> str:
+    """What is wrong with a loading station, as "must be ..., not ..."; "" when it is one."""
+    x, y, yaw = station[:3]
+    if all(map(math.isfinite, (x, y, yaw))) and max(abs(x), abs(y)) <= STATION_RANGE and abs(yaw) <= math.pi:
+        return ""
+    return (f"must be within {STATION_RANGE:g} m of the lab's origin with a yaw of -π to π radians, not "
+            f"x {x:g} m, y {y:g} m, yaw {yaw:g} rad")
+
+
+def station_text(station: Station) -> str:
+    """A station for people, e.g. "(2.45, -3.40, 165°)": x and y in metres, the yaw in degrees."""
+    return f"({station[0]:.2f}, {station[1]:.2f}, {math.degrees(station[2]):.0f}°)"
 
 
 #: The Drive folder of the Rhino files, and the one drawn as the room of the as-built page unless another is chosen.
@@ -251,6 +314,66 @@ class ProcessContract(Protocol):
         Returns:
             tuple: What was kept, or why nothing was ("not saved: ..."; logged too), and the record for the run (the
             action, robot, offset, live base and arm joints; empty when nothing was kept).
+        """
+
+    @property
+    def stations(self) -> Mapping[str, StationPick]:
+        """dict: Action -> its own loading station in the lab frame, and who picked it: where its bar is loaded.
+
+        For an action without one the guide chooses among its robot's stations from the lab file. The build's
+        placement does not move a station. The run keeps them (`RunSettings.stations`); the guide's Station row and
+        Save base on its drive to the loading station set one, as the guide does with its own choice once that drive
+        is sent; the panel's Reset station removes it.
+        """
+
+    def request_stations(self, stations: Mapping[str, Sequence]) -> None:
+        """Use these loading stations (each a `StationPick`'s fields), the run's: refused while a step runs.
+
+        ! Main thread only.
+        """
+
+    def request_set_station(self, action_id: str, pick: StationPick) -> str:
+        """Make `pick` an action's own loading station, replacing the one there was.
+
+        ! Main thread only. Refused while a step runs and for a pose that is no station (`station_problem`).
+
+        Returns:
+            str: What was kept, or why nothing was ("not set: ...").
+        """
+
+    def request_save_station(self, action_id: str, serial: str) -> tuple[str, dict]:
+        """Keep a robot's live base as an action's own loading station, replacing the one there was.
+
+        ! Main thread only. Refused while a step runs and for a robot not live. Whether the action loads its bar at
+        a station at all is the caller's to know. The process folder is not written: the run keeps the station.
+
+        Args:
+            action_id: The action.
+            serial: The robot, which must be live.
+
+        Returns:
+            tuple: What was kept, or why nothing was ("not saved: ..."; logged too), and the record for the run (the
+            action, robot, station, live base and arm joints; empty when nothing was kept).
+        """
+
+    @property
+    def open_stations(self) -> Mapping[str, StationPick]:
+        """dict: Action -> the station the guide would load its bar at now, for an action with none of its own.
+
+        The guide's choice while it is still open (`request_open_station`): not kept by the run, it may change with
+        the scene. Others read `stations` first.
+        """
+
+    def request_open_station(self, action_id: str, pick: StationPick | None) -> None:
+        """Say which station the guide would choose for an action now; None: no longer. ! Main thread only."""
+
+    def request_reset_station(self, action_id: str) -> str:
+        """Drop an action's own loading station: the guide chooses among its robot's from the lab file again.
+
+        ! Main thread only. Refused while a step runs and for an action without one.
+
+        Returns:
+            str: What was done, or why nothing was ("not reset: ...").
         """
 
     def drive_target(self, action_id: str, rhino: tuple[float, float, float]) -> tuple[tuple[float, float, float], str]:

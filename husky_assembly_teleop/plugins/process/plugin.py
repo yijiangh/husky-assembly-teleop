@@ -19,6 +19,12 @@ Base offsets: Save base (in the guide or the steps) keeps where a robot stands a
 base, and drives to the action's start go there (`drive_target`); the "base" box's Reset base removes the selected
 action's. The run keeps them (`request_base_offsets`), as it keeps the grasp offsets.
 
+Loading stations: an action may have a station of its own (`stations`, each a `StationPick`), a pose in the lab frame
+the build's placement does not move, with who picked it: the guide's Station row (a named station of the lab file),
+its Save base on the drive to the loading station (where the robot stands), or the guide's own choice once that drive
+is sent. The "base" box's Reset station removes the selected action's, and the guide chooses again. The run keeps them
+(`request_stations`).
+
 The "build" box places the build: x, y, z and roll, pitch, yaw of the authored world frame in the world
 (`placement.py`), typed or dragged with the gizmo (the bar lines under it show where the build goes), then Apply.
 Bars, connector halves, obstacles and arm targets move; robot bases too, projected onto the floor plane; the floor
@@ -86,7 +92,8 @@ from scaffolding_assembly_core.process import Action, Movement, Process, State, 
 from scaffolding_assembly_core.process.scenes import process_model
 from ...shared.assembly_run_contract import live_problem
 from ...shared.process_contract import (DEFAULT_RHINO_FILE, MARK_ASSUMED, MARK_DONE, RHINO_FOLDER, BaseOffset, Carry,
-                                        Selection, offset_drive, offset_of, offset_text)
+                                        Selection, StationPick, offset_drive, offset_of, offset_text, pick_text,
+                                        station_problem, station_text)
 from ...shared.assembly_planning.labels import Kind, MovementLabel, label_movement
 from ...shared.assembly_planning.movement import mating_drives
 from ...shared.assembly_planning.steps import as_run
@@ -218,6 +225,12 @@ class ProcessPlugin(HuskyPlugin):
         self.base_offsets: dict[str, BaseOffset] = {}
         self._base_press = SecondPress()
         self._base_said, self._base_said_at = "", 0.0
+        #: Action -> its own loading station (`ProcessContract.stations`); Reset station's second press. What it
+        #: said shows where Reset base's does.
+        self.stations: dict[str, StationPick] = {}
+        #: Action -> the station the guide would choose now (`ProcessContract.open_stations`): never kept.
+        self.open_stations: dict[str, StationPick] = {}
+        self._station_press = SecondPress()
         #: The process as the panel shows it: with the workaround, jointing actions in run order (`as_run`).
         self._shown: Process | None = None
         #: Every (action, movement) of the shown schedule, in order (`Process.movements`); `index` points into it.
@@ -386,6 +399,12 @@ class ProcessPlugin(HuskyPlugin):
                 "Reset base", hint="Drives to the selected action's start go to Rhino's base again, not to the base "
                                    "kept for it with Save base (in the guide or the steps). On a second press; refused "
                                    "while a step runs. The run keeps the change.")
+            self._reset_station = gui.add_button(
+                "Reset station", hint="Drop the loading station kept for the selected action (the guide's Station "
+                                      "row, its Save base on the drive to the loading station, or its own choice "
+                                      "once that drive was sent): the guide chooses among the robot's stations "
+                                      "from the lab file again. On a second press; refused while a step runs. The "
+                                      "run keeps the change.")
             # ! Always one line, so nothing below it moves.
             self._base_status = gui.add_html("")
         # * assembly_run's RUN band sits between the process and its actions (`layout.py`).
@@ -433,6 +452,7 @@ class ProcessPlugin(HuskyPlugin):
         place.on_click(ctx.defer("place the build", lambda: self.apply_placement(ctx, self._pose.pose)))
         grasp.on_click(ctx.defer_value("grasp offset", lambda label: self._on_grasp(ctx, str(label))))
         self._reset_base.on_click(ctx.defer("reset base", lambda: self.reset_base(ctx)))
+        self._reset_station.on_click(ctx.defer("reset station", lambda: self.reset_station(ctx)))
         self._ctx = ctx
         # ! Operator clicks only: draw writes the boxes back, and viser calls back for that too, which could undo a
         #   click queued in the same tick.
@@ -511,18 +531,11 @@ class ProcessPlugin(HuskyPlugin):
     def request_save_base(self, action_id: str, serial: str) -> tuple[str, dict]:
         """Keep a robot's live base as an action's base offset (`ProcessContract.request_save_base`)."""
         ctx = self._ctx
-        robot = ctx.scene.snapshot.robots.get(robot_id(serial))
         rhino = _rhino_floor(self.process, action_id) if self.process is not None else None
-        problem = ("no process loaded" if self.process is None else
-                   f"{action_id} is not in the process" if action_id not in self.process.actions else
-                   f"{action_id} has no base at its start" if rhino is None else
-                   step_running(ctx.world.robots) or
-                   (f"{short_serial(serial)} is not in the scene" if robot is None else live_problem(robot, ctx.now())))
+        problem = self._no_save(action_id, serial, "" if rhino is not None else f"{action_id} has no base at its start")
         offset = None
         if not problem:
-            live = ctx.kinematics.base_pose(serial)
-            offset = offset_of(rhino, (float(live.position[0]), float(live.position[1]),
-                                       yaw_from_xyzw(live.orientation)))
+            offset = offset_of(rhino, self._floor(serial))
             low, high = BASE_SHIFT_RANGE
             if not (low <= offset[0] <= high and low <= offset[1] <= high
                     and BASE_TURN_RANGE[0] <= offset[2] <= BASE_TURN_RANGE[1]):
@@ -534,9 +547,108 @@ class ProcessPlugin(HuskyPlugin):
         self._changed()
         line = f"{short_serial(serial)}'s base kept for {action_id}: {offset_text(offset)}; the run keeps it"
         ctx.log_info(line)
+        return line, self._save_record(action_id, serial, offset=list(offset))
+
+    def _no_save(self, action_id: str, serial: str, action_problem: str = "") -> str:
+        """Why a robot's live base cannot be kept for an action now; "" when it can.
+
+        `action_problem`: what the caller has against the action itself, told before a step running or the robot.
+        """
+        ctx = self._ctx
+        robot = ctx.scene.snapshot.robots.get(robot_id(serial))
+        return ("no process loaded" if self.process is None else
+                f"{action_id} is not in the process" if action_id not in self.process.actions else
+                action_problem or step_running(ctx.world.robots) or
+                (f"{short_serial(serial)} is not in the scene" if robot is None else live_problem(robot, ctx.now())))
+
+    def _floor(self, serial: str) -> tuple[float, float, float]:
+        """A robot's live base on the floor: (x, y, yaw), metres and radians."""
+        live = self._ctx.kinematics.base_pose(serial)
+        return float(live.position[0]), float(live.position[1]), yaw_from_xyzw(live.orientation)
+
+    def _save_record(self, action_id: str, serial: str, **kept) -> dict:
+        """The run's record of a live base kept for an action: `kept`, the robot, its base and its arm joints."""
+        live = self._ctx.kinematics.base_pose(serial)
+        robot = self._ctx.scene.snapshot.robots[robot_id(serial)]
         arms = {name: float(value) for name, value in robot.joints.items() if "ur_arm" in name}
-        return line, {"action": action_id, "serial": serial, "offset": list(offset),
-                      "base": [*map(float, live.position), *map(float, live.orientation)], "joints": arms}
+        return {"action": action_id, "serial": serial, **kept,
+                "base": [*map(float, live.position), *map(float, live.orientation)], "joints": arms}
+
+    def request_stations(self, stations: Mapping[str, Sequence]) -> None:
+        """Use the run's loading stations (`ProcessContract.request_stations`): refused only while a step runs."""
+        if refusal := step_running(self._ctx.world.robots):
+            self._ctx.log_warn(f"the run's loading stations not applied: {refusal}")
+            return
+        if dict(stations) != self.stations:
+            self.stations = {action: StationPick(*pick) for action, pick in stations.items()}
+            self._changed()
+
+    def request_set_station(self, action_id: str, pick: StationPick) -> str:
+        """Make `pick` an action's own loading station (`ProcessContract.request_set_station`)."""
+        ctx = self._ctx
+        wrong = station_problem(pick.pose)
+        problem = ("no process loaded" if self.process is None else
+                   f"{action_id} is not in the process" if action_id not in self.process.actions else
+                   step_running(ctx.world.robots) or (f"a loading station {wrong}" if wrong else ""))
+        if problem:
+            ctx.log_warn(f"loading station not set for {action_id}: {problem}")
+            return f"not set: {problem}"
+        self.stations = {**self.stations, action_id: pick}
+        self._changed()
+        line = f"{action_id}: {pick_text(action_id, pick)}; the run keeps it"
+        ctx.log_info(line)
+        return line
+
+    def request_save_station(self, action_id: str, serial: str) -> tuple[str, dict]:
+        """Keep a robot's live base as an action's own loading station (`ProcessContract.request_save_station`)."""
+        ctx = self._ctx
+        problem = self._no_save(action_id, serial)
+        station = None
+        if not problem:
+            station = self._floor(serial)
+            if wrong := station_problem(station):
+                problem = f"a loading station {wrong}"
+        if problem:
+            ctx.log_warn(f"loading station not kept for {action_id}: {problem}")
+            return f"not saved: {problem}", {}
+        self.stations = {**self.stations, action_id: StationPick(*station)}
+        self._changed()
+        line = (f"{short_serial(serial)}'s base kept as {action_id}'s loading station: {station_text(station)}; the "
+                f"run keeps it")
+        ctx.log_info(line)
+        return line, self._save_record(action_id, serial, station=list(station))
+
+    def request_open_station(self, action_id: str, pick: StationPick | None) -> None:
+        """Note the guide's open choice for an action (`ProcessContract.request_open_station`)."""
+        if pick is None:
+            self.open_stations.pop(action_id, None)
+        else:
+            self.open_stations[action_id] = pick
+
+    def request_reset_station(self, action_id: str) -> str:
+        """Drop an action's own loading station (`ProcessContract.request_reset_station`)."""
+        ctx = self._ctx
+        refusal = ("no process loaded" if self.process is None else
+                   f"{action_id} has no loading station of its own" if action_id not in self.stations else
+                   step_running(ctx.world.robots))
+        if refusal:
+            return f"not reset: {refusal}"
+        self.stations = {each: station for each, station in self.stations.items() if each != action_id}
+        ctx.log_info(f"loading station of {action_id} reset: the guide chooses among the lab file's stations")
+        self._changed()
+        return f"{action_id}: the guide chooses its loading station again"
+
+    def reset_station(self, ctx: PluginContext) -> None:
+        """Reset station, from the panel: on a second press, the guide chooses the selected action's station again.
+
+        A press that cannot reset says why at once, with no second press asked.
+        """
+        selected = self.selected
+        action_id = selected[0].id if selected is not None else None
+        ready = self.process is not None and action_id in self.stations and not step_running(ctx.world.robots)
+        if ready and not self._station_press.press(ctx.now(), action_id):
+            return
+        self._base_said, self._base_said_at = self.request_reset_station(action_id), ctx.now()
 
     def reset_base(self, ctx: PluginContext) -> None:
         """Reset base, from the panel: on a second press, drives to the selected action's start go to Rhino's base."""
@@ -900,7 +1012,7 @@ class ProcessPlugin(HuskyPlugin):
         places it.
         """
         self.authored, self.placement, self.grasp_offsets, self._grasp_for = process, IDENTITY, {}, None
-        self.base_offsets = {}
+        self.base_offsets, self.stations, self.open_stations = {}, {}, {}
         self._placed = process
         self._set_box(IDENTITY)
         self.process, self.index = process, 0
@@ -1168,14 +1280,23 @@ class ProcessPlugin(HuskyPlugin):
         return chip_line(chips)
 
     def _draw_base(self, ctx: PluginContext, selected) -> None:
-        """Reset base's waiting look, and the base box's line of chips: the selected action's base, then the others."""
+        """The base box: Reset base's and Reset station's waiting look, and its line of chips.
+
+        The chips: a press waiting or what the last one said, the selected action's base, its loading station when
+        it has one of its own, then how many other actions have an offset or a station.
+        """
         action_id = selected[0].id if selected is not None else None
         waiting = action_id is not None and self._base_press.waiting(ctx.now()) == action_id
         show_waiting(self._reset_base, waiting, "Reset base", None)
+        station_waiting = action_id is not None and self._station_press.waiting(ctx.now()) == action_id
+        show_waiting(self._reset_station, station_waiting, "Reset station", None)
         chips = ""
         if waiting:
             chips += chip("press again", BUSY, f"Press Reset base again within {SECOND_PRESS_SECONDS:g} s: drives to "
                                                f"{action_id}'s start go to Rhino's base")
+        elif station_waiting:
+            chips += chip("press again", BUSY, f"Press Reset station again within {SECOND_PRESS_SECONDS:g} s: "
+                                               f"the guide chooses {action_id}'s loading station again")
         elif self._base_said and ctx.now() - self._base_said_at < REFUSAL_SHOWN:
             failed = self._base_said.startswith("not reset")
             chips += chip("not reset" if failed else "reset", FAIL if failed else OK, hover(self._base_said))
@@ -1185,6 +1306,15 @@ class ProcessPlugin(HuskyPlugin):
                                                            f"{offset_text(offset)} (Save base)."))
         elif action_id is not None:
             chips += chip(f"{action_id}: Rhino's base", NONE, "Drives to this action's start go to Rhino's base.")
+        station = self.stations.get(action_id) if action_id is not None else None
+        if station is not None:
+            chips += chip(f"station {station.name}{' ' if station.name else ''}{station_text(station.pose)}", OK,
+                          hover(f"{action_id}'s bar is loaded at {pick_text(action_id, station)}: x, y in metres "
+                                f"and yaw in the lab frame. Reset station: the guide chooses again."))
+        elsewhere = sorted(each for each in self.stations if each != action_id)
+        if elsewhere:
+            chips += chip(f"{len(elsewhere)} other station{'s' if len(elsewhere) != 1 else ''}", NONE,
+                          hover("\n".join(pick_text(each, self.stations[each]) for each in elsewhere)))
         others = sorted(each for each in self.base_offsets if each != action_id)
         if others:
             chips += chip(f"{len(others)} other offset{'s' if len(others) != 1 else ''}", NONE,

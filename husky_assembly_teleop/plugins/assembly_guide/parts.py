@@ -12,6 +12,8 @@ and the mark, and folds the ungrasp into the retreat it runs with. Pure: any thr
 * A robot with a loading station (`world.lab`) that carries its bar (the transfer workaround off) drives twice: to
   the station, where the arms travel to load and the bar is mounted, then to the action's start with the bar held.
   Between the travel to load and the bar, it wiggles: the drive with the bar plans with the turning centre measured.
+  Which of its robot's stations an action loads at is the guide's to say, as the build goes on: the drive to the
+  station is built with the one given here, and the guide keeps its `base` on the station in force.
 * Parking is the simple rule for now: before an action of a robot, every other configured robot that holds no bar at
   the action's start stows its arms and drives to its parked pose (park.yaml), so it never stands in the way. A robot
   parked already has nothing to do. Actions by hand park nothing.
@@ -68,7 +70,8 @@ class GuidePart:
         movement_index: That movement's index in its action.
         step: The operator step it belongs to; None for the drive, the wiggle and Mark done.
         plans: The executor's parts it sends, in order (a retreat with its ungrasp).
-        base: (x, y, yaw) the drive (or the parking) goes to, metres and radians; None for every other part.
+        base: (x, y, yaw) the drive (or the parking) goes to, metres and radians; None for every other part. Of
+            the drive to a loading station: the station in force when the guide last looked (`drive_base`).
         robot: The serial of the robot a PARK part moves; "" for every other part (the action's robot acts).
         stow: A PARK part's arms and the six joints each stows at, radians, UR driver order.
         why: Why a REFUSED part is not supported (the classifier's words); "" for every other part.
@@ -121,8 +124,8 @@ def action_parts(loaded, action_id: str, robots, transfer_as_free: bool, park: b
         robots: The configured robots.
         transfer_as_free: The process plugin's transfer workaround.
         park: Park the robots the action does not use first (`park_parts`; the guide's "Park idle robots").
-        stations: Robot serial -> its loading station (x, y, yaw) in metres and radians (`world.lab`); None or no
-            entry: the robot loads where the action starts.
+        stations: Robot serial -> a loading station of it, (x, y, yaw) in metres and radians (`world.lab`); None or
+            no entry: the robot loads where the action starts.
     """
     action = loaded.process.actions[action_id]
     movements = action.movements

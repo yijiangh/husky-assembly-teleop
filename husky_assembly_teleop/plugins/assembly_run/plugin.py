@@ -110,9 +110,11 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
         self._authored: Process | None = None
         #: The build's placement as last seen, so a change in the process panel is told from one the run made.
         self._placement_seen = Pose()
-        #: The holds' grasp offsets and the actions' base offsets as last seen, likewise (`_follow_offsets`).
+        #: The holds' grasp offsets, the actions' base offsets and their loading stations as last seen, likewise
+        #: (`_follow_offsets`).
         self._grasp_offsets_seen: dict[str, tuple[float, float]] = {}
         self._base_offsets_seen: dict[str, tuple[float, float, float]] = {}
+        self._stations_seen: dict[str, tuple[float, float, float]] = {}
         #: The process's runs as read at the open, and the runs started since; the loaded export's action hashes.
         self._runs: list[Run] = []
         self._hashes: dict[str, str] = {}
@@ -342,6 +344,7 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
             self._source, self._authored, self._placement_seen = source, process.authored, process.placement
             self._grasp_offsets_seen = dict(process.grasp_offsets)
             self._base_offsets_seen = dict(process.base_offsets)
+            self._stations_seen = dict(process.stations)
             self._source = source
             loaded = loaded_process(source) if source is not None else None
             self._reset(loaded)
@@ -414,12 +417,17 @@ class AssemblyRunPlugin(RunWrites, HuskyPlugin):
             process.request_placement(kept)
 
     def _follow_offsets(self, process: ProcessContract) -> None:
-        """Keep the grasp and base offsets in the process panel and the run's the same, as `_follow_placement` does."""
+        """Keep the process panel's grasp and base offsets and loading stations and the run's the same.
+
+        As `_follow_placement` does: whichever changed last wins.
+        """
         for shown, kept, seen, setting, push in (
                 (dict(process.grasp_offsets), self._settings.grasp_offset_map, "_grasp_offsets_seen", "grasp_offsets",
                  process.request_grasp_offsets),
                 (dict(process.base_offsets), self._settings.base_offset_map, "_base_offsets_seen", "base_offsets",
-                 process.request_base_offsets)):
+                 process.request_base_offsets),
+                (dict(process.stations), self._settings.station_map, "_stations_seen", "stations",
+                 process.request_stations)):
             if shown != getattr(self, seen):
                 setattr(self, seen, shown)
                 if shown == kept:
