@@ -304,23 +304,30 @@ def test_drives_in_from_the_side_it_can_reach(world, robots, alice):  # noqa: F8
 
 
 @pytest.mark.slow
-def test_a_drive_in_refused_as_followed_is_searched_again_without_it(world, robots, alice, monkeypatch):  # noqa: F811
-    """B21 beside B20: the path to one drive in is refused as followed; the same direction searches again without it."""
+@pytest.mark.parametrize("longer_clear", [True, False])
+def test_a_drive_in_refused_as_followed_is_searched_again(world, robots, alice, monkeypatch,  # noqa: F811
+                                                          longer_clear):
+    """A path refused as followed is searched again with a longer drive in (B25), then without that drive in (B21)."""
     calls, found = [], object()
 
-    def one(_world, _own, _start, _goal, _abort, _settings, _debug, _deadline, _backwards, stuck, skip=(),
+    def one(_world, _own, _start, _goal, _abort, settings, _debug, _deadline, _backwards, stuck, skip=(),
             followed_in=None):
-        calls.append(tuple(skip))
-        if skip:
+        calls.append((settings.lead, tuple(skip)))
+        if skip or (longer_clear and settings.lead == lattice.LONG_LEAD):
             return lattice.PlanResult(found, "found", 0.1)
-        followed_in.append("backwards")
+        if followed_in is not None:
+            followed_in.append("backwards")
         stuck.append(lattice._Stuck(0.0, "the target", [], Counter(), None))
         return lattice.PlanResult(None, "the path as followed hits joints/J20-21_mocap", 0.1)
 
     monkeypatch.setattr(lattice, "_plan_one", one)
     world.sync(_snapshot(robots))
     result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, -2.0, 1.0), threading.Event())
-    assert result.path is found and calls == [(), ("backwards",)], "the first direction, again without its drive in"
+    again = [(lattice.LONG_LEAD, ())] + ([] if longer_clear else [(Settings().lead, ("backwards",))])
+    assert result.path is found and calls == [(Settings().lead, ()), *again], "the first direction, again"
+    # * The plan's line names the longer lead (`PlanResult.detail`).
+    lead = f"planned with lead {lattice.LONG_LEAD:.2f} m (refused as followed at {Settings().lead:.2f} m)"
+    assert result.detail == (lead if longer_clear else "")
 
 
 def test_with_both_drives_in_left_out_the_search_finishes_at_the_target_itself(world, robots, alice):  # noqa: F811
@@ -339,10 +346,12 @@ def test_a_path_refused_as_followed_is_the_reason_and_the_drawing(world, robots,
     The reason names Cindy and the xICR, the detail has both searches, the way drawn is the follower's trace up to
     where it hits her, and Collisions gets the robot there.
     """
-    def straight(poses, icr, model, linear, angular):
+    def straight(poses, icr, model, linear, angular, _y_icr=None):
         return np.linspace(poses[0], poses[-1], 400), ""
 
     monkeypatch.setattr(lattice, "followed", straight)
+    # * No search again with a longer drive in: this follower hits whatever the path, so it would only take time.
+    monkeypatch.setattr(lattice, "LONG_LEAD", 0.0)
     world.sync(_snapshot(robots))
     result = plan(world, alice, (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), threading.Event())
     assert result.path is None
@@ -485,7 +494,7 @@ def test_parks_in_a_passage_only_the_narrow_margin_fits_and_slows_there(world, r
         assert world.hit_by(alice, tuple(pose), narrow - 0.005) is None
     slow, _ = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
     assert slow.speed_scale is not None and slow.speed_scale.min() < 1.0 and slow.speed_scale[0] == 1.0
-    assert narrow - 0.01 <= slow.margin < margin and slow.close
+    assert slow.margin == margin and slow.close and narrow - 0.01 <= slow.close[0][2] < margin
     assert slow.duration > result.path.duration
 
 
@@ -578,9 +587,29 @@ def test_a_path_that_hits_as_followed_shows_the_robot_where_it_hits(world, robot
     world.sync(_snapshot(robots))
     straight = np.column_stack([np.linspace(0.0, 4.0, 81), np.zeros(81), np.zeros(81)])
     monkeypatch.setattr(lattice, "followed", lambda *args, **kwargs: (straight, ""))
+    # * No search again with a longer drive in: this follower hits whatever the path, so it would only take time.
+    monkeypatch.setattr(lattice, "LONG_LEAD", 0.0)
     result = plan(world, alice, (0.0, 0.0, 0.0), (4.0, 0.0, 0.0), threading.Event())
     assert result.path is None and result.reason.startswith("the path as followed") and " hits " in result.reason
     hit = result.hit
     assert hit is not None and hit.where == "the path as followed" and hit.robot == alice
     at = hit.scene.robots[alice].base.position
     assert 0.0 < at[0] < 4.0 and abs(at[1]) < 1e-6 and any("0806" in other for _, other in hit.pairs)
+
+
+def test_a_loaded_robots_path_turns_about_its_x_icr(world, robots, alice):  # noqa: F811
+    """A wiggle's turning centre 23 cm ahead at steering efficiency 1.65: the path sent swings base_footprint about it.
+
+    Not about the point 38 cm ahead (23 cm x 1.65), where a loaded Cindy's paths turned on 8 Dec 2026.
+    """
+    world.sync(_snapshot(robots))
+    settings = Settings(follower_model="cindy_tiles", follower_wiggle=(-0.23, 1.65), lead=0.0)
+    result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), threading.Event(), settings)
+    assert result.path is not None
+    points = np.array(result.path.points)
+    turning = np.abs(np.diff(points[:, 2])) > 1e-3
+    assert turning.sum() >= 3
+    for lever, still in ((0.23, True), (0.23 * 1.65, False)):
+        centres = points[:, :2] + lever * np.column_stack([np.cos(points[:, 2]), np.sin(points[:, 2])])
+        moved = np.linalg.norm(np.diff(centres, axis=0), axis=1)[turning]
+        assert (moved.max() < 1e-6) == still

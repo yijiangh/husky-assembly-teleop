@@ -248,11 +248,15 @@ def _label(movement: str, plan: PartPlan) -> str:
     return f"{movement}: {what}"
 
 
-def arm_arrived(joints, goal, tolerance: float = ARM_ARRIVED) -> bool:
-    """Whether measured joints are within `tolerance` of `goal`, per joint; False without a reading."""
+def arm_arrived(joints, goal, tolerance: float = ARM_ARRIVED, whole_turns: bool = False) -> bool:
+    """Whether measured joints are within `tolerance` of `goal`, per joint; False without a reading.
+
+    `whole_turns`: a joint a whole turn off its goal counts as there (the same posture): for home and stow only.
+    """
     if joints is None or any(have is None for have in joints):
         return False
-    return max(abs(float(have) - float(want)) for have, want in zip(joints, goal)) <= tolerance
+    gaps = [float(have) - float(want) for have, want in zip(joints, goal)]
+    return max(abs(math.remainder(gap, math.tau) if whole_turns else gap) for gap in gaps) <= tolerance
 
 
 def base_arrived(pose: Pose, goal: tuple[float, float, float]) -> bool:

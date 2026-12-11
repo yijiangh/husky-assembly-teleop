@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import threading
 import time
+from dataclasses import replace
 
 import numpy as np
 import pybullet as p
@@ -19,7 +20,8 @@ from husky_assembly_teleop.world.lab import floor_body, is_floor, platform_links
 from husky_assembly_teleop.shared.planner.rrt_connect import Corners
 from husky_assembly_teleop.plugins.arm_planner import planner as planner_module
 from husky_assembly_teleop.plugins.arm_planner.problem import Problem, load_problem, save_problem
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, RESOLUTION, tool_arms
+from husky_assembly_teleop.shared.planner.plan_margins import (
+    ARM_PLAN_MARGINS, OWN_ARM_MARGIN, RESOLUTION, on_own_arm, tool_arms)
 from husky_assembly_teleop.world.base_collision import arm_prefix
 from husky_assembly_teleop.plugins.arm_planner.planner import (ArmPath, _extend, joint_limits, path_hit, plan_arm,
                                                                plan_arms)
@@ -389,6 +391,34 @@ def test_joint_limits_come_from_the_urdf_within_the_ur_limits(world):
     np.testing.assert_allclose(lower, np.radians([-360.0, -270.0, -180.0, -240.0, -240.0, -240.0]), atol=1e-6)
 
 
+@pytest.mark.safety
+def test_a_tool_keeps_half_a_millimetre_from_its_own_arm_and_every_other_pair_what_it_kept(world):
+    """Cindy's left tool passes within a centimetre of its own wrist_1 as wrist_3 turns: no clamp, no smaller stop.
+
+    The tool's distance to its own arm is set by that arm's joints alone, so it keeps OWN_ARM_MARGIN on the way; the
+    margins of all other pairs, and so every clearance, are what they are without the rule.
+    """
+    config, mirror, _scene = dual_mirror(world)
+    names = arm_joint_names(LEFT)
+    start = tuple(next(arm for arm in config.arms if arm.name == LEFT).stow_joints)
+    turned = (*start[:5], start[5] + np.radians(150.0))
+    arms = tool_arms(mirror)
+    tool, wrist = config.model.tools[f"{LEFT}_tool0"].id, link_id(robot_id(DUAL), f"{LEFT}_wrist_1_link")
+    near = mirror.search_check(names, ARM_MOVE.plan).distances(turned)
+    gap = {frozenset(pair): distance for pair, distance in near.items()}[frozenset((tool, wrist))]
+    assert OWN_ARM_MARGIN < gap < ARM_MOVE.plan, "the posture this test needs: in wrist_3's band, under a millimetre"
+    margins = ARM_PLAN_MARGINS.clamped_at(mirror, names, start, turned)
+    assert not any(clamp.contact_only for clamp in margins.clamps)
+    assert margins.search_check(mirror, names)(turned) is None
+    # * Only a tool and the links of the arm it is on keep less; nothing about the clearance changes.
+    with_rule, without = margins.pair_margins(mirror), replace(margins, own_arm=None).pair_margins(mirror)
+    own = {pair for pair in with_rule if on_own_arm(arms, *pair)}
+    assert frozenset((tool, wrist)) in own and all(with_rule[pair] == OWN_ARM_MARGIN for pair in own)
+    assert {pair: margin for pair, margin in with_rule.items() if pair not in own} == without
+    assert margins.unclamped == margins.smallest == ARM_MOVE.plan
+    assert ARM_MOVE.pair_stops(margins.unclamped, margins.close_parts()) == {}
+
+
 def test_a_target_past_a_joint_limit_is_refused(world):
     """A wrist target beyond the URDF's 240 deg is refused, naming the joint, before any search."""
     config, mirror, scene = dual_mirror(world)
@@ -492,7 +522,8 @@ def test_the_floor_keeps_its_own_larger_margin(world, config):
     q, _ = low_pose(world, config, 0.02, 0.04)
     scene, floor = floor_scene(config, start)
     mirror = world.sync(scene, ALICE)
-    special = ARM_PLAN_MARGINS.pair_margins(mirror)
+    special = {pair: margin for pair, margin in ARM_PLAN_MARGINS.pair_margins(mirror).items()
+               if margin != OWN_ARM_MARGIN}
     assert special and all(floor.id in pair for pair in special)
     assert set(special.values()) == {FLOOR_PLAN_DISTANCE}
     assert mirror.search_check(NAMES, ARM_PLAN_MARGINS.default)(q) is None
@@ -577,6 +608,22 @@ def test_a_failed_search_says_what_blocked_it(world, config):
     assert " poses checked were blocked, mostly " in result.detail and "t/box 100 %" in result.detail
     assert result.detail.endswith("biggest turns: ur_arm_shoulder_pan_joint -180°, ur_arm_shoulder_lift_joint +0°, "
                                   "ur_arm_elbow_joint +0°")
+
+
+@pytest.mark.safety
+def test_a_cancel_after_the_search_found_a_path_ends_its_fine_check(world, config, monkeypatch):
+    """The flag set once the search has its corners: the path's fine check stops at once, the plan is "cancelled"."""
+    start, goal = start_and_goal(config)
+    mirror, scene = synced(world, snapshot(config, start))
+    abort = threading.Event()
+
+    def connect(*_args, **_kwargs):
+        abort.set()
+        return Corners([tuple(start), tuple(goal)])
+
+    monkeypatch.setattr(planner_module, "connect", connect)
+    result = plan_arms(mirror, scene, (ARM,), goal, abort)
+    assert result.path is None and result.reason == "cancelled"
 
 
 def test_a_longer_time_limit_also_allows_more_tries(world, config, monkeypatch):

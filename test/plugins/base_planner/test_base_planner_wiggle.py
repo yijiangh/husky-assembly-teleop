@@ -3,7 +3,7 @@
 import math
 import threading
 import time
-from dataclasses import replace
+from dataclasses import asdict, replace
 from html import unescape
 from types import SimpleNamespace
 
@@ -15,7 +15,8 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.plugins.base_planner import search as search_module
 from husky_assembly_teleop.plugins.base_planner.algorithms import Debug
 from husky_assembly_teleop.plugins.base_planner.algorithms import lattice as lattice_module
-from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice
+from husky_assembly_teleop.plugins.base_planner.algorithms.base import planned_model
+from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice, Settings
 from husky_assembly_teleop.plugins.base_planner.algorithms.rrt_arcs import RrtArcs
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
 from husky_assembly_teleop.plugins.base_planner.path import steer, timed_path
@@ -27,6 +28,7 @@ from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleEstimate, Wigg
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.planner_search import PlanResult
 from husky_assembly_teleop.ui.style import BUSY, OK
+from husky_assembly_teleop.world.clearance import STOP_DISTANCE
 from scaffolding_assembly_core.geometry import Pose, box_geometry
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.scene import Body
@@ -35,7 +37,8 @@ from test_base_planner_rrt import _snapshot, alice, robots, world  # noqa: F401 
 
 #: Cindy in a carry pose, as her real wiggles of 7 Dec 2026 read: the turning centre and the steering efficiency.
 CENTRE, EFFICIENCY = -0.128, 1.1
-X_ICR = CENTRE * EFFICIENCY
+#: The base model's xICR is the turning centre.
+X_ICR = CENTRE
 #: A path: a quarter turn on the spot, then 1.5 m straight on.
 TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.pi / 2))
                   + steer((0.0, -3.0, math.pi / 2), (0.0, -1.5, math.pi / 2)))
@@ -43,13 +46,17 @@ TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.
 SMALL_TURN = timed_path([(0.0, -3.0, 0.0)] + steer((0.0, -3.0, 0.0), (0.0, -3.0, math.radians(20.0))))
 #: Cindy's own follower model, and her carry pose's true xICR at its steering efficiency (the follower on its model).
 OWN = load_model("cindy_tiles")
-TRUE_X_ICR = CENTRE * OWN["steering_efficiency"]
+TRUE_X_ICR = CENTRE
+
+
+#: The wiggle's left offset: forward travel per radian turned, metres.
+LEFT = 0.02
 
 
 def wiggle(serial: str = "a200-0806") -> WiggleRecord:
     """A done wiggle of Cindy in the carry pose."""
-    found = WiggleEstimate(turning_centre=CENTRE, left=CENTRE, right=CENTRE, r2=0.9, left_offset=0.0,
-                           steering_efficiency=EFFICIENCY, x_icr=X_ICR, turned_left=1.7, turned_right=1.7, steps=20,
+    found = WiggleEstimate(turning_centre=CENTRE, left=CENTRE, right=CENTRE, r2=0.9, left_offset=LEFT,
+                           steering_efficiency=EFFICIENCY, turned_left=1.7, turned_right=1.7, steps=20,
                            problem="")
     return WiggleRecord(serial, "2026-12-07T15:39:49+0100", 1796654389.0, False, WiggleSettings(), {}, "done", found)
 
@@ -58,26 +65,31 @@ HOLDS = Holding(wiggle(), "", math.radians(0.4))
 MOVED = Holding(wiggle(), "the arms moved since the last wiggle (right elbow 12° off)", math.radians(12.0))
 
 
-def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=()) -> SimpleNamespace:
+def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=(), panel=None,
+                     detail: str = "") -> SimpleNamespace:
     """Plan a short drive for Cindy with the lattice stubbed to find TURN; `holding` from a fake base_wiggle plugin.
 
-    `settings` go with the request.
+    `settings` go with the request; `panel` are the settings the panel shows (None: no panel); `detail` comes with the
+    lattice's path.
 
     Returns:
-        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; and the
-            model), and the search.
+        SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; the
+            model; true_y_icr), and the search.
     """
-    planner, seen, measured, models, asked = BasePlannerPlugin(), [], [], [], []
+    planner, seen, measured, models, asked, y_icrs = BasePlannerPlugin(), [], [], [], [], []
+    planner.panel_settings = None if panel is None else lambda label: dict(panel)
     if holding is not None:
         lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
             holding=lambda ctx, serial: asked.append(serial) or holding)
     lattice = planner._algorithms[0]
-    lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN)
+    lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN, detail=detail)
 
-    def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None):
+    def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None,
+                          true_y_icr=None):
         measured.append((model["xICR"], true_x_icr))
         models.append(model)
-        return path, ""
+        y_icrs.append(true_y_icr)
+        return replace(path, margin=margin), ""
 
     monkeypatch.setattr(search_module, "narrowed", narrowed_recorder)
     lab.ctx.kinematics = SimpleNamespace(base_pose=lambda _serial: SimpleNamespace(
@@ -88,8 +100,8 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
     result = search.work()
     message, _warn = search.accepted(result)
     plan = Plan(1, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), "ready", result.path)
-    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, models=models, asked=asked,
-                           message=message, plan=plan, config=lab.configs[2])
+    return SimpleNamespace(planner=planner, settings=seen[0], measured=measured, models=models, y_icrs=y_icrs,
+                           asked=asked, message=message, plan=plan, config=lab.configs[2])
 
 
 def stowed_lab() -> RobotLab:
@@ -104,9 +116,10 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     found = search_for_cindy(RobotLab(), HOLDS, monkeypatch)
     assert found.asked == [found.config.serial]
     own = load_model(found.config.base_model)
-    # * The simulated base turns at the model's steering efficiency: the wiggle's centre at it, not the wiggle's xICR.
-    true_x_icr = CENTRE * own["steering_efficiency"]
-    assert found.settings.true_x_icr == pytest.approx(true_x_icr) and true_x_icr != pytest.approx(X_ICR)
+    # * The follower keeps its model's steering efficiency; the wiggle's turning centre is the true xICR at any.
+    true_x_icr = CENTRE
+    assert found.settings.true_x_icr == pytest.approx(true_x_icr)
+    assert found.settings.true_y_icr == found.y_icrs[0] == LEFT
     assert found.settings.follower_model == found.config.base_model
     assert found.measured == [(own["xICR"], pytest.approx(true_x_icr))]
     assert found.planner.wiggle_used(found.plan) is HOLDS and found.plan.path.follower_model is None
@@ -116,8 +129,9 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
     assert recorded["settings"]["follower_wiggle"] is None
     assert recorded["conditions"]["wiggle"] == {
         "started": "2026-12-07T15:39:49+0100", "folder": None, "turning_centre": CENTRE,
-        "steering_efficiency": EFFICIENCY, "x_icr": pytest.approx(X_ICR), "arms_moved_deg": pytest.approx(0.4),
-        "mode": OWN_MODEL, "model_sent": None, "x_icr_used": pytest.approx(true_x_icr)}
+        "steering_efficiency": EFFICIENCY, "arms_moved_deg": pytest.approx(0.4),
+        "mode": OWN_MODEL, "model_sent": None, "x_icr_used": pytest.approx(true_x_icr), "left_offset": LEFT,
+        "y_icr_used": pytest.approx(LEFT)}
 
 
 @pytest.mark.safety
@@ -139,6 +153,8 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
     found = search_for_cindy(lab, HOLDS, monkeypatch)
     own = load_model(found.config.base_model)
     assert found.settings.follower_wiggle == (pytest.approx(X_ICR), EFFICIENCY) and found.settings.true_x_icr is None
+    # * The follower has no term for the left offset: the path as followed is checked with it, as the base's yICR.
+    assert found.settings.true_y_icr == found.y_icrs[0] == LEFT
     assert found.measured == [(pytest.approx(X_ICR), None)]
     planned = found.models[0]
     assert planned["steering_efficiency"] == EFFICIENCY
@@ -148,10 +164,83 @@ def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monk
             "speed_efficiency": own["speed_efficiency"], "steering_efficiency": EFFICIENCY,
             "cmd_delay_sec": own["cmd_delay_sec"]}
     assert found.plan.path.follower_model == sent
-    assert f"xICR -14.1 cm from the wiggle, {WIGGLE_MODEL}" in found.message
+    assert f"xICR -12.8 cm from the wiggle, {WIGGLE_MODEL}" in found.message
     recorded = found.planner._plan_record["setup"]["conditions"]["wiggle"]
     assert recorded["mode"] == WIGGLE_MODEL and recorded["model_sent"] == sent
     assert recorded["x_icr_used"] == pytest.approx(X_ICR)
+
+
+@pytest.mark.parametrize("case, wiggled", [
+    ("base_wiggle not loaded", (None, None, None)),
+    ("the follower keeps its own model", (CENTRE, LEFT, None)),
+    ("the follower takes the wiggle's model", (CENTRE, LEFT, EFFICIENCY)),
+    ("the arms moved since the wiggle", (None, None, None)),
+    ("the arms stowed", (None, None, None)),
+])
+def test_drive_settings_are_what_a_search_plans_with_now(case, wiggled, monkeypatch):
+    """The lattice's defaults at the panel's margin; the wiggle's values only where the search takes them too.
+
+    Its turning centre and left offset whenever it holds with the arms out of stow, its steering efficiency only while
+    the follower drives with its model.
+    """
+    lab = stowed_lab() if case == "the arms stowed" else RobotLab()
+    lab.cindy.base.takes_model = case == "the follower takes the wiggle's model"
+    holding = {"base_wiggle not loaded": None, "the arms moved since the wiggle": MOVED}.get(case, HOLDS)
+    found = search_for_cindy(lab, holding, monkeypatch)
+    defaults = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.05}
+    expected = {**defaults, **dict(zip(("x_icr", "y_icr", "steering_efficiency"), wiggled))}
+    assert found.planner.drive_settings(lab.ctx, found.config.serial) == expected
+    searched, driven = found.settings, found.settings.follower_wiggle
+    x_icr, efficiency = driven if driven is not None else (searched.true_x_icr, None)
+    assert (x_icr, searched.true_y_icr, efficiency) == wiggled, "as the search planned"
+
+
+@pytest.mark.safety
+def test_a_drive_asked_without_settings_is_planned_with_the_panels_and_its_line_says_which(monkeypatch):
+    """The guide's drives follow the panel's settings, and so do `drive_settings` (Plan carry again)."""
+    lab, panel = RobotLab(), {**asdict(Settings()), "margin": 0.1, "lead": 1.0, "x_icr_spread": 0.03}
+    found = search_for_cindy(lab, None, monkeypatch, panel=panel)
+    assert (found.settings.lead, found.settings.x_icr_spread, found.settings.margin) == (1.0, 0.03, 0.1)
+    assert "; planned with xICR ± 0.03 m, lead 1.00 m" in found.message
+    driven = found.planner.drive_settings(lab.ctx, found.config.serial)
+    assert (driven["lead"], driven["x_icr_spread"], driven["narrow_margin"]) == (1.0, 0.03, 0.05)
+
+
+@pytest.mark.safety
+def test_a_requests_own_settings_win_over_the_panels(monkeypatch):
+    """A value the request brings is kept, whatever the panel shows."""
+    panel = {**asdict(Settings()), "margin": 0.1, "lead": 1.0, "x_icr_spread": 0.03}
+    found = search_for_cindy(RobotLab(), None, monkeypatch, settings=(("lead", 0.2), ("x_icr_spread", 0.05)),
+                             panel=panel)
+    assert (found.settings.lead, found.settings.x_icr_spread) == (0.2, 0.05)
+    assert "; planned with lead 0.20 m" in found.message and "xICR ±" not in found.message
+
+
+def test_a_path_found_with_a_longer_lead_says_so_in_its_line(monkeypatch):
+    """The lattice's note on a path found with a setting it changed (its 1 m drive in) goes into the plan's line."""
+    note = "planned with lead 1.00 m (refused as followed at 0.50 m)"
+    assert f"; {note}" in search_for_cindy(RobotLab(), None, monkeypatch, detail=note).message
+    assert "planned with" not in search_for_cindy(RobotLab(), None, monkeypatch).message
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("planned, moved, stop", [(0.10, 0.02, STOP_DISTANCE), (0.04, 0.10, 0.02)])
+def test_a_plan_waiting_for_go_keeps_the_clearance_of_its_own_margin(planned, moved, stop, monkeypatch):
+    """The Margin slider moved while the plan waits for Go: its margin and its commit's clearance stay as planned."""
+    panel = {**asdict(Settings()), "margin": planned}
+    found = search_for_cindy(RobotLab(), None, monkeypatch, panel=panel)
+    panel["margin"] = moved
+    assert found.planner.plan_margin(found.plan) == planned
+    assert found.planner.stop_distance(found.plan) == pytest.approx(stop)
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("panel", [None, {**asdict(Settings()), "margin": 0.1}])
+def test_a_panel_at_its_defaults_changes_nothing(panel, monkeypatch):
+    """With the panel untouched, or no panel, a drive is planned with the defaults and its line names no setting."""
+    found = search_for_cindy(RobotLab(), None, monkeypatch, panel=panel)
+    assert replace(found.settings, follower_model="") == replace(Settings(), margin=0.1)
+    assert "planned with" not in found.message
 
 
 @pytest.mark.safety
@@ -193,7 +282,33 @@ def test_a_path_the_follower_does_not_finish_is_refused_by_narrowed(world, robot
     """The quarter turn: the follower on Cindy's own model circles with her carry pose's turning centre."""
     world.sync(_snapshot(robots))
     path, unfinished = narrowed(world, alice, TURN, 0.10, {}, OWN, 0.05, None, TRUE_X_ICR)
-    assert path is None and unfinished.startswith("the path as followed (xICR -0.175 m) does not finish (not done")
+    assert path is None and unfinished.startswith("the path as followed (xICR -0.178 m) does not finish (not done")
+
+
+@pytest.mark.safety
+def test_the_wiggles_left_offset_drives_every_simulated_follower_as_the_bases_yicr(world, robots, alice,  # noqa: F811
+                                                                                   monkeypatch):
+    """The lattice's check as followed and `narrowed` both simulate the base with yICR = the left offset, sign kept."""
+    world.sync(_snapshot(robots))
+    seen = {}
+
+    def recorder(module):
+        real = module.followed
+
+        def followed(poses, x_icr, model, linear, angular, y_icr=None):
+            seen.setdefault(module.__name__.rsplit(".", 1)[-1], set()).add(y_icr)
+            return real(poses, x_icr, model, linear, angular, y_icr)
+
+        monkeypatch.setattr(module, "followed", followed)
+
+    recorder(lattice_module)
+    recorder(search_module)
+    settings = Settings(true_x_icr=TRUE_X_ICR, true_y_icr=LEFT)
+    result = lattice_module.plan(world, alice, (0.0, -3.0, 0.0), (1.0, -3.0, 0.3), threading.Event(), settings)
+    assert result.path is not None, result.reason
+    _path, unfinished = narrowed(world, alice, result.path, 0.10, {}, planned_model(settings), 0.05, None, TRUE_X_ICR,
+                                 LEFT)
+    assert unfinished == "" and LEFT > 0.0 and seen == {"lattice": {LEFT}, "search": {LEFT}}
 
 
 @pytest.mark.safety
@@ -205,7 +320,7 @@ def test_a_post_clear_at_the_models_xicr_is_reached_at_the_wiggles(world, robots
     as_wiggled, unfinished = narrowed(world, alice, SMALL_TURN, 0.10, {}, OWN, 0.05, None, TRUE_X_ICR)
     assert unfinished == ""
     assert as_modelled.margin == 0.10 and as_modelled.speed_scale is None and not as_modelled.close
-    assert as_wiggled.margin < 0.09 and as_wiggled.speed_scale.min() < 1.0
+    assert as_wiggled.margin == 0.10 and as_wiggled.close[0][2] < 0.09 and as_wiggled.speed_scale.min() < 1.0
     assert [label for _id, label, _kept in as_wiggled.close] == ["post"]
 
 

@@ -8,7 +8,7 @@ models in a compas_fab world (several seconds).
   ARM_MOVE clearance on the robot (`commit_clearance`) when committed with Clearance ticked, so the base
   pose must be known to send. Paths keep ARM_PLAN_MARGINS; a pair start or target is closer for keeps what it has
   there (`PlanMargins.clamped_at`), and its clearance is then half that (`close_parts`); everything else keeps
-  ARM_MOVE's.
+  ARM_MOVE's. A tool keeps OWN_ARM_MARGIN from its own arm and stops on contact only.
 """
 
 from __future__ import annotations
@@ -33,6 +33,7 @@ from ...shared.assembly_planning.mirrors import MirrorPool
 from ...shared.execution.send import ARRIVED, HOLD_NOT_SENT, INTERRUPTED, REFUSED, STOPPED, TIMEOUT, ArmMotion, \
     MotionCommand, send_motion
 from ...world.collision_hit import CollisionHit
+from ...shared.planner.plan_margins import OWN_ARM_NOTE
 from ...shared.planner.planner_search import PlanResult
 from ...shared.planner.plan import Plan
 from ...shared.planner.planner_search import Search, WAIT_MARGIN, unmeasured, with_guesses
@@ -173,7 +174,7 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
             how = "straight" if result.direct else "RRT"
             stand_ins = f" ({unmeasured(others)})" if others else ""
             message = (f"{how}: {result.path.duration:.1f} s, {result.path.rests} rests on the way, "
-                       f"{result.path.margins.note()}, "
+                       f"{result.path.margins.note()} ({OWN_ARM_NOTE}), "
                        f"found in {result.seconds:.1f} s{notes}{stand_ins}")
             # * A path keeping less than usual warns: its commit's clearance is smaller too (`close_note`).
             return message, bool(guessed or others or result.path.margin < ARM_MOVE.plan)

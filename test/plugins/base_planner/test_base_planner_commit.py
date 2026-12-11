@@ -31,7 +31,7 @@ from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
 from husky_assembly_teleop.shared.planner.plan import Plan, PlannerContract
 from husky_assembly_teleop.shared.planner.planner_search import PlanResult
 from husky_assembly_teleop.world.checks import BAD, GOOD, PENDING, WARN, Check
-from husky_assembly_teleop.world.clearance import ALL_ARMS, STOP_DISTANCE, Clearance
+from husky_assembly_teleop.world.clearance import ALL_ARMS, BASE_PLAN_DISTANCE, STOP_DISTANCE, Clearance
 
 SERIAL = "alice"
 
@@ -556,7 +556,7 @@ def test_a_run_that_ends_before_the_follower_stops_the_path(how, chip):
     chip is red for a trip (its own clearance, or a soft stop for another reason), grey for Cancel and Stop all.
     """
     # * Planned keeping only 2 cm from a bar (its start or target that close): its clearance is half of that.
-    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=COLLISION_MARGIN,
+    path = replace(planned((0.0, 0.0, 0.0), (1.0, 0.0, 0.0)), margin=BASE_PLAN_DISTANCE,
                    close=(("bars/B25", "B25", COLLISION_MARGIN),))
     follower = FollowerState(controller="pure_pursuit", state="following", reason="", path_id=7, timed=False,
                              piece=0, piece_count=1, turning=False, progress=0.0, reference=np.zeros(3),

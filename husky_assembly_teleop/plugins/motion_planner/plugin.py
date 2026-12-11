@@ -255,7 +255,10 @@ class MotionPlannerPlugin(HuskyPlugin):
         return self._submit(run_servo_step, request, "servo step")
 
     def request_cancel(self) -> None:
-        """Stop every request: queued ones answer "cancelled" unrun, the running one stops at its next try."""
+        """Stop every request: queued ones answer "cancelled" unrun, the running one stops within about a second.
+
+        tamp's searches end within a collision check; anything else before its next try (`tamp_route`).
+        """
         for _job, abort, _label in self._jobs:
             abort.set()
 
@@ -284,14 +287,21 @@ class MotionPlannerPlugin(HuskyPlugin):
         """Run one request on the worker, its label shown while it runs; what the planners print goes to `_log_tamp`.
 
         The whole request runs with stdout captured (`captured_lines`), the first request's model loading included.
+        A request stopped by its flag logs that the worker is free, or that it never started: a caller that gave up
+        gets no answer line.
         """
-        self._running = label
+        self._running, started, queued = label, time.monotonic(), abort.is_set()
         try:
             with captured_lines(self._log_tamp):
                 return work(self._pool, request, abort, self._log)
         finally:
             self._running = ""
             self._worlds = self._pool.serials
+            if queued:
+                self._log(f"{label}: cancelled before it started")
+            elif abort.is_set():
+                seconds = time.monotonic() - started
+                self._log(f"{label}: cancelled after {seconds:.1f} s of planning; the planner is free")
 
     def _finished(self, label: str, done: asyncio.Future) -> None:
         """Log how a request ended; keep its line for the panel and, if it failed, its hits for the collisions panel.
@@ -319,7 +329,7 @@ class MotionPlannerPlugin(HuskyPlugin):
         with ctx.view.ui() as gui:
             self._status = gui.add_html("")
             cancel = gui.add_button("Cancel", hint="Cancel every request: queued ones answer 'cancelled' without "
-                                                   "running, the running one stops at its next try")
+                                                   "running, the running one stops within about a second")
             if serials:
                 robots = gui.add_tab_group()
                 for serial in serials:

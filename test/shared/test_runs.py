@@ -100,7 +100,7 @@ def test_the_cdfm_planner_settings_read_back_and_an_older_run_json_reads_their_d
              if name not in ("plan_cdfm_planner", "plan_roadmap_root")}
     path.write_text(json.dumps({**info, "settings": older}))
     settings = read_run(run.folder).info.settings
-    assert settings == RunSettings() and (settings.plan_cdfm_planner, settings.plan_roadmap_root) == ("prm", "")
+    assert settings == RunSettings() and (settings.plan_cdfm_planner, settings.plan_roadmap_root) == ("birrt", "")
 
 
 def test_continue_run_picks_the_newest_matching(process, robots):

@@ -23,7 +23,7 @@ from ...colors import TARGET
 from ...shared.collisions_contract import CollisionsContract
 from ...shared.planner.planner_panel import PLAN_TAB, PlannerPanel, unknown_robots_chip
 from ...shared.planner.plan import Plan
-from ...shared.planner.plan_margins import ARM_PLAN_MARGINS
+from ...shared.planner.plan_margins import ARM_PLAN_MARGINS, OWN_ARM_NOTE
 from ...shared.planner.planner_search import with_guesses
 from ...ui.choice_row import ChoiceRow
 from ...ui.ghost import RobotGhost
@@ -123,7 +123,8 @@ class ArmPlannerPanel(PlannerPanel):
                                                    f"{ARM_STOP_DISTANCE * 100:g} cm of anything, itself included; a "
                                                    f"start that close is refused. Plans keep "
                                                    f"{ARM_PLAN_MARGINS.describe()}, or as much as the start and target "
-                                                   f"have; a pair kept under 1 cm stops at half that, everything else "
+                                                   f"have ({OWN_ARM_NOTE}, and stops on contact only); a pair kept "
+                                                   f"under 1 cm stops at half that, everything else "
                                                    f"still at {ARM_STOP_DISTANCE * 100:g} cm (an amber chip says so). "
                                                    f"Untick to move out of a tight spot.",
                                     before_commit=lambda gui: self._add_slowdown(ctx, gui))

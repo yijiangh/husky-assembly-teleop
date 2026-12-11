@@ -37,7 +37,8 @@ class PlanResult(Generic[P]):
         seconds: How long it took, syncing the world included.
         direct: Whether the straight move was already free.
         hit: What collides, when the start or goal does.
-        detail: More on a failed search for the log, e.g. what blocked it; too long for a chip.
+        detail: More on a failed search for the log, e.g. what blocked it, too long for a chip; on a found path, a
+            note for its plan's line, e.g. a setting the search changed to find it.
         closest: A failed search's way from where it began to where it got closest, as poses to draw (a base's
             (x, y, yaw) rows); None if it has none. A tuple, so plans still compare.
     """

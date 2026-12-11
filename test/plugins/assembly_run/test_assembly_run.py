@@ -1097,6 +1097,8 @@ def test_the_insert_settings_are_checked_saved_and_shown_back_by_the_panel(tmp_p
                                ({"spiral_turns": True}, "the spiral's turns must be 1 to 10 whole turns, not True"),
                                ({"plan_tries": 0}, "the search's tries must be 1 to 10 whole tries, not 0"),
                                ({"plan_max_time": 1000}, "the search's time per try must be 5 to 600 s, not 1000"),
+                               ({"plan_held_margin_mm": 4},
+                                "the held transfer's margin must be 5 to 10 mm, not 4"),
                                ({"servo_by_bar": 1}, "servo_by_bar must be True or False, not 1"),
                                ({"plan_cdfm_planner": "astar"},
                                 "the CDFM planner must be one of birrt, prm, not 'astar'"),

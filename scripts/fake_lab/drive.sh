@@ -2,6 +2,8 @@
 # Fake lab: copy the test's process folder from your Drive into the scratch Drive root (~/husky_fake_lab/drive), so
 # the monitor writes its runs/ there and never into the real Drive. Reads the real Drive, writes only the copy.
 #
+# Every folder directly under the real Drive's data_experiment/ is made in the copy too, empty, for what plugins save.
+#
 # Usage: drive.sh           copy the process files (a runs/ folder already in the copy is kept)
 #        drive.sh --fresh   also delete the copy's runs/, for a test from the very start
 #
@@ -34,6 +36,13 @@ fi
 copy="$FAKE_LAB_HOME/drive/$process"
 mkdir -p "$copy" "$FAKE_LAB_HOME/logs"
 rsync -a --exclude runs --exclude solutions "$real/$process/" "$copy/"
+# * The folders the plugins save into (as-built records, recordings, takes): the monitor never makes one directly under
+#   data_experiment/, so each one of the real Drive is made in the copy, empty. Only their names are read.
+for folder in "$real"/data_experiment/*/; do
+    if [ -d "$folder" ]; then
+        mkdir -p "$FAKE_LAB_HOME/drive/data_experiment/$(basename "$folder")"
+    fi
+done
 if [ -n "${FAKE_LAB_BENCH:-}" ]; then
     # * Only what a plan reads: the roadmap, its settings and tracking, the saved carry and loading poses. The
     #   benchmark's scene files, queries and pages stay behind.

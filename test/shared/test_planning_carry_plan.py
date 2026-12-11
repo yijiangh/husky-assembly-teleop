@@ -8,11 +8,14 @@ import time
 from pathlib import Path
 
 import pytest
+from scipy.spatial.transform import Rotation
 from planning_fixtures import purged_process
 
+from husky_assembly_teleop.shared.assembly_planning import carry_plan
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import (
-    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry)
+    ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry, station_in)
 from husky_assembly_teleop.shared.assembly_planning.route_search import Refused
+from scaffolding_assembly_core.geometry import Pose, invert
 from scaffolding_assembly_core.process.solutions import solved_against
 
 NAMES = [f"joint_{index}" for index in range(12)]
@@ -45,6 +48,14 @@ def test_a_saved_carry_gives_the_loading_posture_the_end_and_the_station(purged,
     assert carry.base == (1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 1.0)
     write_carry(purged, tmp_path, station=None)
     assert read_carry(str(tmp_path), purged.process, "B20_J").station is None
+
+
+def test_a_station_moves_with_the_builds_placement_and_back_by_its_inverse():
+    """The build 1 m along x, lifted and a quarter turn on: a station moves in the plane, yaw included."""
+    placement = Pose((1.0, 0.0, 0.2), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    assert station_in(placement, (0.5, -2.0, -math.pi / 2)) == pytest.approx((3.0, 0.5, 0.0))
+    assert station_in(invert(placement), (3.0, 0.5, 0.0)) == pytest.approx((0.5, -2.0, -math.pi / 2))
+    assert station_in(Pose(), (3.0, 0.5, 1.0)) == pytest.approx((3.0, 0.5, 1.0))
 
 
 def test_a_carry_turns_by_whole_turns_to_start_nearest_the_arms_where_its_ends_stay_within_limits():
@@ -133,7 +144,7 @@ def replan(purged, tmp_path, loading_class: str) -> CarryReplan:
     script.parent.mkdir(exist_ok=True)
     script.write_text(SCRIPT.replace("CARRY_FROM", str(folder / CARRY_FILE)))
     return CarryReplan(str(root), purged.process, "B20_J", STATION, loading_class, workers=2,
-                       work_root=tmp_path / "work", script=script)
+                       work_root=tmp_path / "work", script=script, planner="prm")
 
 
 def ended(job: CarryReplan) -> int:
@@ -176,7 +187,8 @@ def test_a_carry_being_planned_can_be_stopped_and_keeps_nothing(purged, tmp_path
     with pytest.raises(Refused, match="stopped"):
         job.adopt()
     with pytest.raises(Refused, match="no roadmap of B21 at "):
-        CarryReplan(str(tmp_path / "root"), purged.process, "B21_J", STATION, ANY_CLASS, script=tmp_path)
+        CarryReplan(str(tmp_path / "root"), purged.process, "B21_J", STATION, ANY_CLASS, script=tmp_path,
+                    planner="prm")
     with pytest.raises(Refused, match="no loading pose class 'sideways'"):
         CarryReplan(str(tmp_path / "root"), purged.process, "B20_J", STATION, "sideways", script=tmp_path)
 
@@ -223,6 +235,13 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     assert job.adopt().loading_class == "back" and job.target == root / "prm" / folder / CARRY_FILE
     assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
 
+    # * The base planner's settings go along; one that is None keeps tamp's default.
+    with_settings = CarryReplan(str(root), purged.process, "B20_J", STATION, "back", work_root=work, script=script,
+                                planner="birrt", drive={"x_icr": -0.0171, "x_icr_spread": 0.03, "lead": 0.5,
+                                                        "margin": None})
+    assert ("180.00 --drive-xicr -0.0171 --drive-xicr-spread 0.0300 --drive-lead 0.5000 --save-carry"
+            in " ".join(with_settings.command))
+
     failed = CarryReplan(str(root), purged.process, "B20_J", STATION, "vertical", work_root=work, script=script,
                          planner="birrt")
     failed.start()
@@ -230,3 +249,30 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     with pytest.raises(Refused, match=r"no path from a loading pose .* in the time \(carry_no_route\); log: "):
         failed.adopt()
     assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
+
+
+def test_the_drive_in_goes_to_tamp_as_the_base_planner_plans_it(purged, tmp_path):
+    """Every setting of `drive_settings` goes to tamp as its flag, the wiggle's too; one that is None is left out."""
+    (tmp_path / STARTS_FILE).parent.mkdir(parents=True)
+    (tmp_path / STARTS_FILE).write_text("[]")
+    drive = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.05, "x_icr": -0.128, "y_icr": 0.02,
+             "steering_efficiency": 1.1}
+
+    def command(**changes) -> str:
+        return " ".join(CarryReplan(str(tmp_path), purged.process, "B20_J", STATION, "back", work_root=tmp_path,
+                                    script=tmp_path, planner="birrt", drive={**drive, **changes}).command)
+
+    assert ("--drive-xicr -0.1280 --drive-xicr-spread 0.0500 --drive-lead 0.5000 --drive-margin 0.1000 "
+            "--drive-narrow-margin 0.0500 --drive-yicr 0.0200 --drive-steering-efficiency 1.1000 --save-carry"
+            in command())
+    without = command(y_icr=None, steering_efficiency=None)
+    assert "--drive-xicr -0.1280" in without and "--drive-yicr" not in without and "--drive-steering" not in without
+
+
+def test_every_reason_tamps_carry_search_fails_with_has_its_words():
+    """The BiRRT's reasons (`carry_search.failure`): how far the best class got, or how all found paths failed."""
+    carry_search = pytest.importorskip("husky_assembly_tamp.motion_planner.carry_search")
+    reasons = {*carry_search.OUTCOMES.values(), "carry_goal_unholdable", "carry_no_class", "carry_goals_refused",
+               "carry_starts_refused", "carry_loading_not_reachable", "carry_post_failed"}
+    assert reasons <= set(carry_plan.REPLAN_FAILURES)
+    assert "cannot travel to" in carry_plan.REPLAN_FAILURES["carry_loading_not_reachable"]

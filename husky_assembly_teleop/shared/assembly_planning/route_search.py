@@ -59,6 +59,8 @@ class FreeSearch:
         swept_check: Check a found path between its waypoints (`swept_check`); off, the path is taken as found.
         cdfm_planner: The held transfer's planner: "birrt" searches, "prm" follows the bar's precomputed roadmap.
         roadmap_root: The folder holding the `prm/<process folder name>__<bar>/` roadmaps; "" when there is none.
+        placement: Where the build stands (`RunSettings.placement`): a saved carry's station is in the frame it moves.
+        held_margin: What a searched held transfer keeps from everything, metres (`Route.held_margins`).
     """
 
     max_time: float = 120.0
@@ -68,6 +70,8 @@ class FreeSearch:
     swept_check: bool = True
     cdfm_planner: str = "birrt"
     roadmap_root: str = ""
+    placement: Pose = Pose()
+    held_margin: float = 0.01
 
     def tamp(self) -> dict:
         """The keyword arguments of tamp's `plan_free_dual_arm`."""
@@ -97,7 +101,8 @@ class RouteSearch:
             scene: The scene the searches run in (the planning scene, or it without the held bar).
             config: The acting robot's config.
             goal_joints: Joints to plan to instead of solving the goal, or None.
-            abort: Stops between tries.
+            abort: Set from another thread to stop: tamp's searches end within a collision check, the rest before
+                the next try.
             log: Gets the lines of every try, the checks, and the fallbacks of IK and the straight moves.
             search: The free searches' settings.
             tree: Records the free searches' trees while they run (`SearchTree`), or None.
@@ -188,7 +193,8 @@ class RouteSearch:
             RouteResult: Solved, with the first path clear between its waypoints.
 
         Raises:
-            Refused: If the start or goal collides, or no try gives a clear path (with the straight path's verdict).
+            Refused: If the start or goal collides, no try gives a clear path (with the straight path's verdict), or
+                "cancelled".
         """
         self.goal_joints = goal
         search, failures = self.search, []
@@ -200,11 +206,13 @@ class RouteSearch:
             with self.mirror.lend() as planner, world_frame_fk(planner), \
                     self.recorded(goal, search.max_iterations, RUNS, planner) as drawn:
                 try:
-                    path, info = plan_free_dual_arm(planner, self.mirror.state, goal, **search.tamp(), **drawn)
+                    path, info = plan_free_dual_arm(planner, self.mirror.state, goal, **search.tamp(), **drawn,
+                                                    abort=self.abort)
                 finally:
                     if self.tree is not None:
                         self.tree.end(found=path is not None)
             self.mirror.sync(self.scene)
+            self.stop_if_cancelled()
             if path is None and info.get("failure_reason") == "start_or_goal_in_collision":
                 self.refuse_endpoints(goal)
             failures.append(self.ended(path, started, f"tamp: {info.get('failure_reason', 'no reason')}"))
@@ -473,14 +481,22 @@ class RouteSearch:
         self.colliding += pairs
         return pairs
 
-    def next_attempt(self) -> None:
-        """Count one more try, unless planning was cancelled; the mirror synced for it.
+    def stop_if_cancelled(self) -> None:
+        """Stop planning here once it was cancelled.
 
         Raises:
             Refused: "cancelled", when `abort` is set.
         """
         if self.abort.is_set():
             raise Refused("cancelled")
+
+    def next_attempt(self) -> None:
+        """Count one more try, unless planning was cancelled; the mirror synced for it.
+
+        Raises:
+            Refused: "cancelled", when `abort` is set.
+        """
+        self.stop_if_cancelled()
         self.attempts += 1
         self.mirror.sync(self.scene)
 
@@ -504,7 +520,11 @@ class RouteSearch:
 
         Returns:
             RouteResult: Status "solved"; the start marked overridden where it moved off the authored one.
+
+        Raises:
+            Refused: "cancelled", when `abort` is set: a cancelled plan is never handed over as solved.
         """
+        self.stop_if_cancelled()
         rows = np.asarray(path, dtype=float)
         end = dict(zip(self.names, rows[-1].tolist()))
         end_error = {part: pose_error(self.flange(part, end), goal) for part, goal in (goals or {}).items()}

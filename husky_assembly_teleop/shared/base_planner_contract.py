@@ -51,3 +51,15 @@ class BasePlannerContract(PlannerContract[BasePlanRequest], Protocol):
 
         An ended run's detail says why it ended (e.g. the follower refused the path), cut to a hover's length.
         """
+
+    def drive_settings(self, ctx: PluginContext, serial: str) -> dict[str, float | None]:
+        """What a drive of `serial` asked for without settings of its own is planned with now.
+
+        ! `ctx`'s plugin must name base_wiggle in its `uses` or `requires`.
+
+        Returns:
+            dict: `margin`, `narrow_margin`, `lead` and `x_icr_spread`, metres. With the arms out of stow and the
+            robot's newest wiggle holding: its turning centre `x_icr` and left offset `y_icr`, metres, and its
+            `steering_efficiency` while the follower drives with its model; each None otherwise (the follower
+            model's).
+        """

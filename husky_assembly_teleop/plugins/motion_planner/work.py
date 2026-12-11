@@ -35,7 +35,7 @@ def run_plan(pool: MirrorPool, request: MotionPlanRequest, abort: threading.Even
     Args:
         pool: The worker's mirrors.
         request: The question.
-        abort: Set to stop between tries.
+        abort: Set to stop: tamp's searches end within a collision check, the rest before the next try.
         log: Gets the planners' fallback lines.
 
     Returns:

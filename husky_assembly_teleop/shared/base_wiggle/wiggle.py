@@ -105,15 +105,14 @@ class WiggleEstimate:
 
     Attributes:
         turning_centre: Sideways travel of the tracked point per radian turned, metres: how far it lies ahead of the
-            point the robot turns about. The offset the follower and the planner use.
+            point the robot turns about. The base model's xICR: the offset the follower and the planner use.
         left: The same, from the left turns only (positive ω).
         right: The same, from the right turns only.
         r2: Share of the sideways travel the fit explains.
         left_offset: How far the turning centre lies to the left of the tracked point, metres: forward travel per
-            radian turned, signed by the turn, so a steady forward creep both ways cancels in it. The model has no term
-            for it.
+            radian turned, signed by the turn, so a steady forward creep both ways cancels in it. The base
+            model's yICR: the planner checks the path as followed with it.
         steering_efficiency: Turn rate per turn rate commanded while turning steadily (`STEADY`).
-        x_icr: The turning centre × steering efficiency, as crl-husky's model files define xICR, metres.
         turned_left: Angle turned left, radians.
         turned_right: Angle turned right, radians.
         steps: Steps that turned, which the fit used.
@@ -126,7 +125,6 @@ class WiggleEstimate:
     r2: float
     left_offset: float
     steering_efficiency: float
-    x_icr: float
     turned_left: float
     turned_right: float
     steps: int
@@ -134,9 +132,9 @@ class WiggleEstimate:
 
     @property
     def text(self) -> str:
-        """One line for a panel: "turning centre -1.9 cm (left -2.1, right -1.7), xICR -1.8 cm, left offset ..."."""
+        """One line for a panel: "turning centre -1.9 cm (left -2.1, right -1.7), steering efficiency 0.95, ..."."""
         line = (f"turning centre {_cm(self.turning_centre)} cm (left {_cm(self.left)}, right {_cm(self.right)}), "
-                f"xICR {_cm(self.x_icr)} cm, left offset {_cm(self.left_offset)} cm")
+                f"steering efficiency {self.steering_efficiency:.2f}, left offset {_cm(self.left_offset)} cm")
         return f"{line}; {self.problem}" if self.problem else line
 
 
@@ -166,7 +164,7 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
     efficiency = _steady(*seconds, turn, command_times, command_w)
     result = dict(turning_centre=centre, left=_slope(chord[left], sideways[left]),
                   right=_slope(chord[right], sideways[right]), r2=r2, left_offset=_slope(chord, forward),
-                  steering_efficiency=efficiency, x_icr=centre * efficiency, turned_left=turned_left,
+                  steering_efficiency=efficiency, turned_left=turned_left,
                   turned_right=turned_right, steps=len(turn))
     if not len(turn):
         problems.append("no turning recorded")
@@ -175,9 +173,9 @@ def estimate(times, poses, command_times, command_w) -> WiggleEstimate:
             problems.append(f"too little turning {name}: {math.degrees(turned):.0f}° of "
                             f"{math.degrees(wanted):.0f}° commanded")
     if len(turn) and math.isnan(efficiency):
-        problems.append("no steady turn (legs too short): no steering efficiency or xICR")
+        problems.append("no steady turn (legs too short): no steering efficiency")
     if gap > COMMAND_TIMEOUT:
-        problems.append(f"commands {gap:.1f} s apart: steering efficiency and xICR are not reliable")
+        problems.append(f"commands {gap:.1f} s apart: the steering efficiency is not reliable")
     if abs(result["left"] - result["right"]) > AGREE:
         problems.append(f"left and right differ by {100 * abs(result['left'] - result['right']):.1f} cm")
     return WiggleEstimate(**result, problem="; ".join(problems))

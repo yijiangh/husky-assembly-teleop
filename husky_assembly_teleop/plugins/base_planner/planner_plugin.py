@@ -6,9 +6,10 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
 - A robot with its arms out of stow uses its newest wiggle, if that holds (`BaseWiggleContract`): a follower that
-  takes a model with a path drives with the wiggle's xICR and steering efficiency (planned so, sent with the path);
-  else it keeps its own model and the path is checked around the wiggle's turning centre. Without base_wiggle
-  loaded, the model's.
+  takes a model with a path drives with the wiggle's turning centre as xICR and its steering efficiency (planned so,
+  sent with the path); else it keeps its own model and the path is checked around the wiggle's turning centre.
+  Either way the path as followed is checked with the wiggle's left offset as yICR. Without base_wiggle loaded, the
+  model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's
@@ -156,6 +157,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         self._debug: Debug | None = None
         #: The panel's Debug view box: while ticked, every search records, whoever asked for it (e.g. the guide).
         self.debug_view = False
+        #: The panel's settings widgets by algorithm label, set by the panel: a request plans with them where it
+        #: brings no value of its own, whoever asked (e.g. the guide). None without a panel: the defaults.
+        self.panel_settings: Callable[[str], dict[str, Any]] | None = None
         # The ready plan's setup, planning time and recorded folder (None if not recorded), for its run.
         self._plan_record: dict | None = None
         # The ready plan's path and the joints it was planned with, for `stale_reason`; `forget` drops them.
@@ -185,30 +189,18 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             return Search(label=f"plan {short_serial(serial)}", message=f"planning for {short_serial(serial)}…",
                           work=lambda: PlanResult(None, reason, 0.0), time_limit=WAIT_MARGIN,
                           accepted=lambda _result: ("", False))
+        # * Settings off their defaults go in the plan's line: a changed panel setting is never silent.
+        changed = _changed_note(settings, self._defaults(algorithm))
         debug = Debug(on=request.debug or self.debug_view)
         # * Take the snapshot here, on the main thread; the worker syncs from it.
         # * The robot is planned as it is: its arms, and what it holds.
         snapshot, guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
         config = next(robot for robot in ctx.config.robots if robot.serial == serial)
-        # * Without a follower model chosen, plan with the one the robot's follower assumes. A wiggle's values come
-        # * only from here (below), never with the request (e.g. replayed settings): what is sent must match.
-        settings = replace(settings, follower_model=settings.follower_model or config.base_model, true_x_icr=None,
-                           follower_wiggle=None)
+        # * Without a follower model chosen, plan with the one the robot's follower assumes.
+        settings = replace(settings, follower_model=settings.follower_model or config.base_model)
         away = from_stow(snapshot.robots[robot_id(serial)], config)
-        # * Arms out of stow, the newest wiggle holding: a follower that takes a model with a path drives with the
-        # * wiggle's xICR and steering efficiency, and is simulated so; else it keeps its own model, and the path is
-        # * checked around the wiggle's turning centre.
-        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
-        follower_model = None
-        if wiggle is not None and wiggle.holds:
-            estimate = wiggle.wiggle.estimate
-            if getattr(ctx.world.robots[serial].base, "takes_model", False):
-                settings = replace(settings, follower_wiggle=(estimate.x_icr, estimate.steering_efficiency))
-                follower_model = _sent_model(settings, wiggle.wiggle.time)
-            else:
-                # * The simulated base turns with the follower model's steering efficiency, not the wiggle's: at that
-                # * efficiency, the wiggle's turning centre is this xICR.
-                settings = replace(settings, true_x_icr=estimate.turning_centre * _steering_efficiency(settings))
+        settings, wiggle = self._wiggled(ctx, serial, settings, away)
+        follower_model = None if settings.follower_wiggle is None else _sent_model(settings, wiggle.wiggle.time)
         if request.record and away > STOW_TOLERANCE:
             guessed = guessed + [f"arm {math.degrees(away):.0f}° from its stow pose, where experiments hold it"]
         guess = f" (guessed: {'; '.join(guessed)})" if guessed else ""
@@ -281,8 +273,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             shift = f"; {moved[0]}" if moved else ""
             wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}"
                        if wiggle is not None and wiggle.holds else "")
+            found_with = f"; {result.detail}" if result.detail else ""
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
-                    f"{stand_ins}{shift}{wiggled}{close_note(path, settings.margin)}"), \
+                    f"{stand_ins}{shift}{wiggled}{changed}{found_with}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,
@@ -346,7 +339,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         """Send the plan to the follower, then record the robot until the follower is done; save it if recorded.
 
         Recording and, committed with Clearance ticked, a clearance start before the send (`commit_clearance`): a
-        soft stop within STOP_DISTANCE, or half the request's margin when that is below BASE_PLAN_DISTANCE, and within
+        soft stop within STOP_DISTANCE, or half the plan's margin when that is below BASE_PLAN_DISTANCE, and within
         half of what the path keeps from each object it comes closer to (`close_parts`), so a path followed a little off
         does not trip it; a start already that close refuses it. Not checked against itself: the arms stand still.
         Refused while the base may not follow a path.
@@ -498,11 +491,11 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     # --- --- --- --- --- READING --- --- --- --- ---
 
     def plan_margin(self, plan: Plan[BasePlanRequest]) -> float | None:
-        """How far the path keeps from everything but its `close_parts`: the request's margin; None for bad settings."""
-        try:
-            return self._algorithm(plan.request)[1].margin
-        except ValueError:  # * its plan failed for that reason already
-            return None
+        """What the path keeps from everything but its `close_parts` as planned, whatever the panel shows now.
+
+        None without a path.
+        """
+        return None if plan.path is None else plan.path.margin
 
     def close_parts(self, plan: Plan[BasePlanRequest]) -> tuple[ClosePart, ...]:
         """The objects the path keeps less from (`BasePath.close`), each against anything of the robot."""
@@ -511,8 +504,42 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         return tuple(ClosePart(frozenset((object_id,)), kept, f"the robot and {label}")
                      for object_id, label, kept in plan.path.close)
 
+    def drive_settings(self, ctx: PluginContext, serial: str) -> dict[str, float | None]:
+        """See `BasePlannerContract.drive_settings`."""
+        config = next(robot for robot in ctx.config.robots if robot.serial == serial)
+        snapshot, _guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
+        settings, _wiggle = self._wiggled(ctx, serial, self._algorithm(BasePlanRequest(serial, (0.0, 0.0, 0.0)))[1],
+                                          from_stow(snapshot.robots[robot_id(serial)], config))
+        driven = settings.follower_wiggle
+        return {"margin": settings.margin, "narrow_margin": settings.narrow_margin, "lead": settings.lead,
+                "x_icr_spread": settings.x_icr_spread, "x_icr": _wiggle_x_icr(settings), "y_icr": settings.true_y_icr,
+                "steering_efficiency": None if driven is None else driven[1]}
+
+    def _wiggled(self, ctx: PluginContext, serial: str, settings: Any, away: float) -> tuple[Any, Holding | None]:
+        """`settings` with the wiggle's values a search plans with, and the wiggle asked about (None if none was).
+
+        - Arms out of stow (`away` radians, over STOW_TOLERANCE), the newest wiggle holding: a follower that takes a
+          model with a path drives with the wiggle's turning centre and steering efficiency, and is simulated so;
+          else it keeps its own model and the path is checked around the wiggle's turning centre. Either way the path
+          as followed is checked with the wiggle's left offset, for which the follower has no term.
+        - ! A wiggle's values come only from here, never with the request (e.g. replayed settings): what is sent must
+          match what was planned.
+        """
+        settings = replace(settings, true_x_icr=None, follower_wiggle=None, true_y_icr=None)
+        wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
+        if wiggle is None or not wiggle.holds:
+            return settings, wiggle
+        found = wiggle.wiggle.estimate
+        if getattr(ctx.world.robots[serial].base, "takes_model", False):
+            settings = replace(settings, follower_wiggle=(found.turning_centre, found.steering_efficiency))
+        else:
+            settings = replace(settings, true_x_icr=found.turning_centre)
+        if math.isfinite(found.left_offset):
+            settings = replace(settings, true_y_icr=found.left_offset)
+        return settings, wiggle
+
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
-        """The request's algorithm (the default for "") and its default settings with the request's values.
+        """The request's algorithm (the default for "") and its settings: the panel's, with the request's values.
 
         Raises:
             ValueError: If the algorithm or a setting is unknown.
@@ -522,10 +549,17 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         if algorithm is None:
             raise ValueError(f"unknown algorithm {label!r}")
         try:
-            # * Without a margin, the one the panel starts at: every caller plans the same way.
-            return algorithm, replace(algorithm.settings(), **{"margin": BASE_PLAN_DISTANCE, **dict(request.settings)})
+            # * What the request leaves out is the panel's, so every caller plans the same way; a panel left alone
+            #   holds the defaults, as does a monitor without one.
+            panel = self.panel_settings(label) if self.panel_settings is not None else {}
+            return algorithm, replace(self._defaults(algorithm), **{**panel, **dict(request.settings)})
         except TypeError as error:
             raise ValueError(f"bad settings for {label}: {error}") from None
+
+    @staticmethod
+    def _defaults(algorithm: Algorithm) -> Any:
+        """The algorithm's default settings at the margin the panel starts at."""
+        return replace(algorithm.settings(), margin=BASE_PLAN_DISTANCE)
 
     def _path_check(self, ctx: PluginContext, serial: str, sent_id: int, sent_at: float) -> Check:
         """How `serial`'s follower does with path `sent_id`, sent at ROS time `sent_at`."""
@@ -563,15 +597,18 @@ def wiggle_mode(path: BasePath) -> str:
     return WIGGLE_MODEL if path.follower_model is not None else OWN_MODEL
 
 
-def _steering_efficiency(settings) -> float:
-    """The steering efficiency of the follower model `settings` plan with; 1 if it cannot be loaded.
+#: How a setting off its default reads in a plan's line, by name; others read "name value".
+CHANGED_TEXT = {"x_icr_spread": "xICR ± {:.3g} m", "lead": "lead {:.2f} m", "margin": "margin {:.3g} m",
+                "narrow_margin": "narrow margin {:.3g} m", "turn_weight": "turn cost {:.1f} m/rad",
+                "curves": "curves {}"}
 
-    The search then fails on the same model and says why.
-    """
-    try:
-        return planned_model(settings)["steering_efficiency"]
-    except (FileNotFoundError, ValueError):
-        return 1.0
+
+def _changed_note(settings, defaults) -> str:
+    """The settings that differ from `defaults`, as "; planned with xICR ± 0.03 m, lead 1.00 m"; "" for none."""
+    theirs, usual = asdict(settings), asdict(defaults)
+    changed = [CHANGED_TEXT.get(name, name.replace("_", " ") + " {}").format(value)
+               for name, value in theirs.items() if value != usual[name]]
+    return f"; planned with {', '.join(changed)}" if changed else ""
 
 
 def _wiggle_x_icr(settings) -> float | None:
@@ -604,9 +641,9 @@ def _wiggle_record(wiggle: Holding | None, follower_model: dict | None, settings
     measured, found = wiggle.wiggle, wiggle.wiggle.estimate
     return {"started": measured.started, "folder": None if measured.folder is None else measured.folder.name,
             "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
-            "x_icr": found.x_icr, "arms_moved_deg": math.degrees(wiggle.moved),
+            "arms_moved_deg": math.degrees(wiggle.moved),
             "mode": OWN_MODEL if follower_model is None else WIGGLE_MODEL, "model_sent": follower_model,
-            "x_icr_used": _wiggle_x_icr(settings)}
+            "left_offset": found.left_offset, "x_icr_used": _wiggle_x_icr(settings), "y_icr_used": settings.true_y_icr}
 
 
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:

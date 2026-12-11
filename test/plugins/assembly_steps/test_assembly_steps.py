@@ -397,17 +397,19 @@ def test_a_plan_asks_with_the_runs_advanced_planning_settings():
     """The run's plan_* settings reach the request as its search and size the wait; the folder shows and asks them."""
     lab = Steps(("B20_R", 2))
     assert lab.plugin.make_search(lab.ctx, threading.Event()).time_limit == 3 * 120.0 + PLAN_TIME_MARGIN
-    lab.run.request_settings(plan_tries=1, plan_max_time=10.0, plan_swept_check=False)
+    lab.run.request_settings(plan_tries=1, plan_max_time=10.0, plan_swept_check=False, plan_held_margin_mm=8.0)
     lab.update()
     asyncio.run(lab.plan())
     request, = lab.planner.plans
-    assert request.search == FreeSearch(max_time=10.0, tries=1, swept_check=False, cdfm_planner="prm")
+    assert request.search == FreeSearch(max_time=10.0, tries=1, swept_check=False, cdfm_planner="birrt",
+                                        held_margin=0.008)
     # * Never under a held transfer's own budget (3 tries of 120 s), whatever the settings say.
     assert lab.plugin.make_search(lab.ctx, threading.Event()).time_limit == 3 * 120.0 + PLAN_TIME_MARGIN
     sliders = {widget.label: widget for widget in lab.ctx.gui.of_kind("slider")}
     swept, = [widget for widget in lab.ctx.gui.of_kind("checkbox") if widget.label == "Swept check"]
     assert (sliders["Max time s"].value, sliders["Tries"].value, swept.value) == (10.0, 1, False)
     assert (sliders["Max iterations"].value, sliders["Joint resolution rad"].value) == (50, 0.1)
+    assert sliders["Held margin mm"].value == 8.0
     sliders["Max iterations"].callback(80.0)
     swept.callback(True)
     assert (lab.run.view.settings.plan_max_iterations, lab.run.view.settings.plan_swept_check) == (80.0, True)

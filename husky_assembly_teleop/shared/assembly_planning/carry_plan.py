@@ -24,6 +24,8 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from scipy.spatial.transform import Rotation
+from scaffolding_assembly_core.geometry import Pose, compose
 from scaffolding_assembly_core.process import Process
 from scaffolding_assembly_core.process.solutions import solved_against
 
@@ -38,6 +40,10 @@ STARTS_FILE = Path("prm/carry/carry_v1/starts.json")
 #: The BiRRT's time for its searches, seconds, and its random seed (the saved carries were planned with these).
 BIRRT_MAX_TIME = 180.0
 BIRRT_SEED = 1
+#: The base planner's settings a drive in is checked with (`BasePlannerContract.drive_settings`), and tamp's flag each.
+DRIVE_FLAGS = {"x_icr": "--drive-xicr", "x_icr_spread": "--drive-xicr-spread", "lead": "--drive-lead",
+               "margin": "--drive-margin", "narrow_margin": "--drive-narrow-margin", "y_icr": "--drive-yicr",
+               "steering_efficiency": "--drive-steering-efficiency"}
 #: The command that plans a bar's carry and keeps it, by planner (`RunSettings.plan_cdfm_planner`), with the process
 #: folder, the bar and the station filled in.
 PLAN_COMMANDS = {
@@ -76,7 +82,11 @@ REPLAN_FAILURES = {
     "carry_no_class": "no class of loading pose was asked for",
     "carry_no_loading_posture": "the arms cannot hold the bar at any loading pose of this class without a collision",
     "carry_no_start_on_goal_solutions": "no loading posture of this class is on the arms' postures at the insert start",
+    "carry_no_room_at_goal": "every loading posture of this class leaves too little room around the arms and the "
+                             "bar at the insert base",
     "carry_starts_refused": "the base cannot drive in with any loading pose asked about",
+    "carry_loading_not_reachable": "every path found starts at a loading posture the empty arms cannot travel to "
+                                   "from home",
     "carry_goals_refused": "the insert or the retreat cannot follow from any end posture found",
     "carry_no_route": "no path from a loading pose to the insert start was found in the time",
     "carry_ends_refused": "every path found was refused after the search",
@@ -94,7 +104,8 @@ class SavedCarry:
         joint_names: The twelve arm joints, in the rows' order.
         rows: The path, one tuple of joint values per waypoint; the first is the loading posture.
         station: (x, y, yaw) in metres and radians of the base where the bar is mounted, as the drive in was checked
-            from; None when it was not checked.
+            from; None when it was not checked. ! In the process's frame as authored: `station_in` with the build's
+            placement gives it in the world.
         base: The base pose the carry was planned at, (x, y, z, qx, qy, qz, qw).
         loading_class: The loading pose's class, "horizontal", "vertical" or "back"; "" when the file does not say.
     """
@@ -124,7 +135,8 @@ class SavedCarry:
         roadmap's seed only. So a carry planned on a turn the monitor does not allow (tamp knows the URDF's
         limits, not the shoulder lift's narrower range, `turn_limits`) comes onto one it does; a joint no turn
         brings within the limits stays as planned, and the plan that reads it says which.
-        ! The travel to load and the held transfer both read the carry through this, so they agree on the turns.
+        ! The travel to load and the held transfer both read the carry through this, so they agree on the turns: the
+          travel turns it next to the robot's process home, the transfer next to the arms the travel left there.
         """
         rows = [list(row) for row in self.rows]
         for column, name in enumerate(self.joint_names):
@@ -201,6 +213,18 @@ def read_carry(roadmap_root: str, process: Process, action_id: str, planner: str
     return SavedCarry(file, names, rows, station, base, str(data.get("loading_class") or ""))
 
 
+def station_in(frame: Pose, station: tuple[float, float, float]) -> tuple[float, float, float]:
+    """A station (x, y, yaw) given inside `frame`, in the frame `frame` is in.
+
+    With the build's placement: a saved carry's station in the world; with its inverse: a station of the lab in the
+    process's frame as authored, which tamp plans in.
+    """
+    pose = compose(frame, Pose.from_arrays((station[0], station[1], 0.0),
+                                           Rotation.from_euler("z", station[2]).as_quat()))
+    heading = Rotation.from_quat(pose.orientation).apply([1.0, 0.0, 0.0])
+    return float(pose.position[0]), float(pose.position[1]), math.atan2(heading[1], heading[0])
+
+
 def carry_script() -> Path:
     """The script of tamp that plans a carry and keeps it.
 
@@ -235,7 +259,8 @@ class CarryReplan:
 
     def __init__(self, roadmap_root: str, process: Process, action_id: str, station: tuple[float, float, float],
                  loading_class: str = ANY_CLASS, workers: int = REPLAN_WORKERS, work_root: Path = REPLAN_ROOT,
-                 script: Path | None = None, planner: str = "prm"):
+                 script: Path | None = None, planner: str = "birrt",
+                 drive: Mapping[str, float | None] | None = None):
         """Check that the bar has a roadmap (the BiRRT: that the starts file exists) and the script exists.
 
         Nothing is copied or started yet.
@@ -245,12 +270,14 @@ class CarryReplan:
             process: The process, read from a folder.
             action_id: The jointing action, e.g. "B21_J".
             station: (x, y, yaw) in metres and radians of the base where the bar is mounted: the drive in is
-                checked from there.
+                checked from there. ! In the process's frame as authored (`station_in`), as tamp reads the process.
             loading_class: A key of LOADING_CLASSES, or ANY_CLASS.
             workers: Worker processes of the roadmap planner.
             work_root: The local folder tamp works in.
             script: tamp's script; None finds it (`carry_script`).
             planner: "prm" or "birrt" (`RunSettings.plan_cdfm_planner`).
+            drive: The base planner's settings the drive in is checked with, by DRIVE_FLAGS' keys; one left out or
+                None keeps tamp's default.
 
         Raises:
             Refused: No roadmap root, an unknown planner or class, no roadmap of the bar (the BiRRT: no starts file),
@@ -279,11 +306,13 @@ class CarryReplan:
         else:
             search = ("--cdfm-backend", "birrt", "--starts-file", str(starts), "--max-time", f"{BIRRT_MAX_TIME:g}",
                       "--seed", str(BIRRT_SEED), "--carry-dir", str(self._work))
+        settings = [part for key, flag in DRIVE_FLAGS.items() if (drive or {}).get(key) is not None
+                    for part in (flag, f"{drive[key]:.4f}")]
         self.command = (
             "nice", "-n", str(REPLAN_NICE), sys.executable, str(script), str(process.folder), "--bar", self.bar,
             *search, "--goal", "frames", "--cdfm-home-anchor", loading_class, "--station", f"{station[0]:.4f}",
-            f"{station[1]:.4f}", f"{math.degrees(station[2]):.2f}", "--save-carry", "--no-plot", "--save-dir",
-            str(self._root / "plans" / self._source.name), "--save-tag", tag)
+            f"{station[1]:.4f}", f"{math.degrees(station[2]):.2f}", *settings, "--save-carry", "--no-plot",
+            "--save-dir", str(self._root / "plans" / self._source.name), "--save-tag", tag)
         self._cwd = script.parent.parent
         self.last = ""
         self._reason = ""

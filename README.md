@@ -19,15 +19,19 @@ Once per PC, on Ubuntu 22.04 with ROS 2 Humble. All commands run in the workspac
 `venv/` and `install/`.
 
 **1. Clone** this repo with its submodules into `src/`, and next to it
-[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/ros2` at d487918 or later (ETH
-GitLab: ask the lab for access). crl-husky provides the robot configs, the onboard launch files with the safety sync,
-and `crl_husky_msgs`. The Cartesian controllers are needed only to simulate the arms; the robots carry their own.
+[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/lab-fixes` at 6bd818c or later (xICR
+and yICR as where the base turns about; ETH GitLab: ask the lab for access). crl-husky provides the robot configs, the
+onboard launch files with the safety sync, and `crl_husky_msgs`. The Cartesian controllers are needed only to
+simulate the arms; the robots carry their own.
+
+! `jg/lab-fixes` changes the base model files the robots load: it goes into `jg/ros2` on the day the robots are
+updated, and until then no robot drives a path this monitor planned with a crl-husky older than 6bd818c on board.
 
 ```bash
 sudo apt install git-lfs && git lfs install   # once per machine: the lab's obstacle meshes are in Git LFS
 mkdir -p src && cd src
 git clone --recursive git@github.com:yijiangh/husky-assembly-teleop.git
-git clone -b jg/ros2 git@gitlab.inf.ethz.ch:crl/robot-control/crl-husky.git
+git clone -b jg/lab-fixes git@gitlab.inf.ethz.ch:crl/robot-control/crl-husky.git
 git clone -b ros2 https://github.com/fzi-forschungszentrum-informatik/cartesian_controllers.git
 touch cartesian_controllers/cartesian_controller_{handles,simulation,tests,utilities}/COLCON_IGNORE   # not needed
 cd ..

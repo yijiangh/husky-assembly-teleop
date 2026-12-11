@@ -5,6 +5,9 @@ One place for the search, the clamp at its ends, the path's smallest margin and 
 
 - A pair keeps `PlanMargins.default`, or the margin of the first `MarginRule` matching one of its parts (the floor's
   FLOOR_PLAN_DISTANCE in ARM_PLAN_MARGINS). A new special margin is one more rule.
+- A tool against the links of the arm it is mounted on keeps `PlanMargins.own_arm` (OWN_ARM_MARGIN): their relative
+  pose is set by that one arm's joints alone, no base pose, measurement, calibration or scene in it, so a small
+  margin is enough, the same in every planner (free arm plans, held transfers, tamp's carries).
 - A pair its start or target is already closer for keeps a little less than it has there (`clamped_at`, a `Clamp`),
   rounded down to RESOLUTION; 0 is contact only.
 - ! Plans only: what stops a moving arm is `MoveKind.stop_for(unclamped)` (`world/clearance.py`), and for each
@@ -15,7 +18,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, replace
-from typing import Callable, Sequence
+from typing import Callable, Mapping, Sequence
 
 from scaffolding_assembly_core.ids import link_id
 from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror, SearchCheck
@@ -24,6 +27,12 @@ from ...world.base_collision import arm_prefix
 from ...world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE, ClosePart, cm_text
 from ...world.lab import is_floor
 
+#: What a tool keeps from the links of its own arm on a planned path, metres: only the arm's own joints set that
+#: distance, so the plan needs no room for what is measured. A clearance checks these pairs for contact only
+#: (`BaseCollisionWorld.self_hit`), whatever the move.
+OWN_ARM_MARGIN = 0.0005
+#: How a found path's line says it.
+OWN_ARM_NOTE = f"a tool keeps {OWN_ARM_MARGIN * 1e3:g} mm from its own arm"
 #: How finely `PlanMargins.clamped_at` rounds down the margin of a pair closer than usual at an end, metres.
 RESOLUTION = 0.0005
 
@@ -55,7 +64,8 @@ class Clamp:
         second: The other's.
         kept: What it keeps, metres: a little below its distance at the nearer end; 0 is contact only.
         usual: What it would keep otherwise (`PlanMargins.usual`).
-        contact_only: A tool and a link of its own arm, which a clearance checks for contact only (`arm_prefix`).
+        contact_only: A tool and a link of its own arm, which a clearance checks for contact only (`arm_prefix`);
+            clamped only when closer than `PlanMargins.own_arm` at an end.
     """
 
     first: str
@@ -73,18 +83,26 @@ class PlanMargins:
         default: What a pair no rule matches keeps, metres.
         rules: Special margins, the first matching one wins.
         clamps: Pairs closer than usual at the path's start or target, closest first (`clamped_at`).
+        own_arm: What a tool keeps from the links of its own arm, metres; None: what any other pair keeps. Not part
+            of `unclamped` or `smallest`: no clearance is set from it.
     """
 
     default: float
     rules: tuple[MarginRule, ...] = ()
     clamps: tuple[Clamp, ...] = ()
+    own_arm: float | None = None
 
     def rule_for(self, first: str, second: str) -> MarginRule | None:
         """The first rule matching either part, or None."""
         return next((rule for rule in self.rules if rule.matches(first) or rule.matches(second)), None)
 
-    def usual(self, first: str, second: str) -> float:
-        """What a pair keeps unless clamped: its rule's margin, else `default`."""
+    def usual(self, first: str, second: str, arms: Mapping[str, str] | None = None) -> float:
+        """What a pair keeps unless clamped: its rule's margin, else `default`.
+
+        With `arms` (`tool_arms`), a tool and a link of its own arm keep `own_arm`.
+        """
+        if self.own_arm is not None and arms and on_own_arm(arms, first, second):
+            return self.own_arm
         rule = self.rule_for(first, second)
         return self.default if rule is None else rule.margin
 
@@ -113,6 +131,9 @@ class PlanMargins:
         margins = {frozenset((part, other)): self.usual(part, other)
                    for part in parts if any(rule.matches(part) for rule in self.rules)
                    for other in parts if other != part}
+        if self.own_arm is not None:
+            margins.update({frozenset((tool, part)): self.own_arm for tool, arm in tool_arms(mirror).items()
+                            for part in parts if part.startswith(arm)})
         return {**margins, **{frozenset((clamp.first, clamp.second)): clamp.kept for clamp in self.clamps}}
 
     def search_check(self, mirror: CompasFabMirror, names: Sequence[str]) -> SearchCheck:
@@ -135,13 +156,8 @@ class PlanMargins:
                 margin = max(0.0, math.floor((distance - 1e-6) / RESOLUTION) * RESOLUTION)
                 kept[pair] = min(kept.get(pair, margin), margin)
         arms = tool_arms(mirror)
-
-        def own_arm(first: str, second: str) -> bool:
-            return any(tool in arms and link.startswith(arms[tool])
-                       for tool, link in ((first, second), (second, first)))
-
-        clamps = sorted((Clamp(*pair, margin, base.usual(*pair), own_arm(*pair)) for pair, margin in kept.items()),
-                        key=lambda clamp: clamp.kept)
+        clamps = sorted((Clamp(*pair, margin, base.usual(*pair, arms), on_own_arm(arms, *pair))
+                         for pair, margin in kept.items()), key=lambda clamp: clamp.kept)
         return replace(base, clamps=tuple(clamps))
 
     def describe(self) -> str:
@@ -162,8 +178,10 @@ class PlanMargins:
                 f"elsewhere {self.describe()}")
 
 
-#: An arm plan's margins: ARM_MOVE's plan margin (PLAN_DISTANCE), FLOOR_PLAN_DISTANCE from the floor.
-ARM_PLAN_MARGINS = PlanMargins(ARM_MOVE.plan, (MarginRule("the floor", is_floor, FLOOR_PLAN_DISTANCE),))
+#: An arm plan's margins: ARM_MOVE's plan margin (PLAN_DISTANCE), FLOOR_PLAN_DISTANCE from the floor, a tool
+#: OWN_ARM_MARGIN from its own arm.
+ARM_PLAN_MARGINS = PlanMargins(ARM_MOVE.plan, (MarginRule("the floor", is_floor, FLOOR_PLAN_DISTANCE),),
+                               own_arm=OWN_ARM_MARGIN)
 
 
 def mirror_parts(mirror: CompasFabMirror) -> list[str]:
@@ -182,6 +200,11 @@ def tool_arms(mirror: CompasFabMirror) -> dict[str, str]:
     """Each tool of the acting robot, by id, and the id prefix of the links of its arm (`arm_prefix`)."""
     return {name: link_id(mirror.robot_id, arm_prefix(mirror.cell.get_end_effector_link_name(tool.attached_to_group)))
             for name, tool in mirror.state.tool_states.items() if tool.attached_to_group is not None}
+
+
+def on_own_arm(arms: Mapping[str, str], first: str, second: str) -> bool:
+    """Whether a pair is a tool and a link of the arm it is mounted on (`arms`: `tool_arms`)."""
+    return any(tool in arms and link.startswith(arms[tool]) for tool, link in ((first, second), (second, first)))
 
 
 def part_name(part_id: str) -> str:

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from scipy.spatial.transform import Rotation
 from planning_fixtures import purged_process, robot_config
 from robot_lab import FakeRun, RobotLab
 
@@ -62,6 +63,7 @@ class Process:
     """The process plugin: its boxes and its selection."""
 
     obstacles_collide = transfer_as_free = True
+    placement = Pose()
 
     def __init__(self, loaded, movement: str):
         """Select `movement`."""
@@ -234,9 +236,16 @@ class Executor:
 class BasePlanner:
     """Plans at once; its commit puts the base on the goal."""
 
+    #: What a drive without settings of its own is planned with (`drive_settings`).
+    DRIVE = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.03, "x_icr": -0.017}
+
     def __init__(self, bases):
         """No plan yet."""
         self.bases, self.plan, self.requests = bases, None, []
+
+    def drive_settings(self, ctx, serial):
+        """The same for every robot."""
+        return dict(self.DRIVE)
 
     def request_plan(self, request):
         """A path that stands at the goal."""
@@ -1027,6 +1036,37 @@ def test_a_transfer_that_finds_no_path_plans_the_same_goal_again_in_auto_only(mo
         assert len({request.goals for request in planner.requests}) == 1
 
 
+def test_a_transfer_without_a_path_tries_a_long_turn_the_other_way_round(monkeypatch):
+    """Cindy's transfer, a pan 170° from its goal: Auto's second search goes -190° to it, the third as the first."""
+    pan = "right_ur_arm_shoulder_pan_joint"
+    names = [name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm)]
+
+    def pans(turned: float) -> tuple[list[float], float]:
+        """The pan's goal in each search Auto asks for when IK turns it by `turned`, and the pan now."""
+        lab = Guide(monkeypatch, "B21_J_transfer")
+        lab.guide.mode = AUTO
+        planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=False, turned={pan: turned})
+
+        async def plan():
+            await lab.ticks()
+            part = next(each for each in lab.guide.parts if each.movement == "B21_J_transfer" and each.kind != DRIVE)
+            loaded = lab.run.view.process
+            step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+            return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+        now = lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[pan]
+        return [request.goals[names.index(pan)] for request in planner.requests], now
+
+    # * First where the goal has the pan; then IK answers it 170° from the arm now, on the side with room for both.
+    (authored, *_), now = pans(0.0)
+    long_turn = np.radians(170.0) * (1.0 if now > 0.0 else -1.0)
+    goals, _ = pans(now + long_turn - authored)
+    other = now + long_turn - np.sign(long_turn) * 2 * np.pi
+    assert goals == pytest.approx([now + long_turn, other, now + long_turn])
+
+
 def test_a_transfer_goal_turns_each_joint_to_the_value_nearest_the_arms_now(monkeypatch):
     """Cindy's B21_J transfer, IK a whole turn off on one wrist: the search gets it a turn back, as motion planner."""
     wrist = "left_ur_arm_wrist_3_joint"
@@ -1240,6 +1280,44 @@ def test_both_arms_go_home_in_one_arm_planner_search(monkeypatch):
     assert len(route.result.trajectory.joint_names) == 12 and route.planner == "arm_planner.rrt_connect"
 
 
+def test_a_way_home_without_a_path_tries_the_long_turn_the_other_way_round_on_the_next_prepare(monkeypatch):
+    """Cindy's B20_R way home, her left pan 186° from it: in Mode Off the second Prepare searches a whole turn off."""
+    pan = "left_ur_arm_shoulder_pan_joint"
+
+    def lab_at(finds: bool, from_home: float | None = None):
+        """A guide at the way home and its planning call; Cindy's left pan `from_home` radians from the goal's."""
+        lab = Guide(monkeypatch, "B20_R_home")
+        planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=finds)
+
+        async def plan():
+            await lab.ticks()
+            part = next(each for each in lab.guide.parts if each.label == "B20_R_home: home")
+            loaded = lab.run.view.process
+            step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+            if from_home is not None:
+                lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[pan] = home + from_home
+            return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+        return planner, plan
+
+    home = 0.0
+    planner, plan = lab_at(finds=True)
+    asyncio.run(plan())
+    home = planner.requests[0].goals[0]
+    planner, plan = lab_at(finds=False, from_home=np.radians(186.0))
+    for _press in range(3):
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+    planner.finds = True
+    route, _basis, _path, _warned = asyncio.run(plan())
+    pans = [request.goals[0] for request in planner.requests]
+    assert pans == pytest.approx([home, home + 2 * np.pi, home, home + 2 * np.pi]), "the left arm's pan is first"
+    assert route.goal_joints[pan] == pytest.approx(home + 2 * np.pi), "the route ends where it was planned to"
+    # * A path found starts over: the next plan goes to the process's joints first.
+    asyncio.run(plan())
+    assert planner.requests[-1].goals[0] == pytest.approx(home)
+
+
 def test_the_arm_planner_waits_until_the_live_scene_shows_the_part(monkeypatch):
     """The live scene still shows the retreat (its bars, its contacts): nothing is planned until it shows the home."""
     lab = Guide(monkeypatch, "B20_R_home")
@@ -1350,6 +1428,73 @@ def test_park_stows_the_arm_then_drives_and_a_parked_robot_has_nothing_to_do(mon
     assert [request.serial for request in planner.requests] == ["a200-0804"]
     assert lab.base_planner.requests[0].goal == tuple(robot_config("a200-0804").park_pose)
     assert lab.guide.parts[following].kind == DRIVE and lab.guide.parts[following].robot == ""
+
+
+class ArmByArm(StowPlanner):
+    """Finds no path for both arms together; for one arm alone it fails as often as `blocked` says, then finds one."""
+
+    def __init__(self, robots, blocked=None):
+        """No plan yet; arm -> how many searches for it alone find no path."""
+        super().__init__(robots)
+        self.blocked = dict(blocked or {})
+
+    def request_plan(self, request):
+        """No path for both arms, nor for an arm still blocked; else a path that stands at the goal."""
+        if request.also or self.blocked.get(request.arm, 0) > 0:
+            if not request.also:
+                self.blocked[request.arm] -= 1
+            self.requests.append(request)
+            return answered(Plan(1, request, "failed", None, "no path in 60 s"))
+        return super().request_plan(request)
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("blocked, order, failure", [
+    ({}, ["left_ur_arm", "right_ur_arm"], ""),
+    ({"left_ur_arm": 1}, ["right_ur_arm", "left_ur_arm"], ""),
+    ({"left_ur_arm": 2}, ["right_ur_arm"], "right_ur_arm went home alone, then left_ur_arm found no path"),
+    ({"left_ur_arm": 1, "right_ur_arm": 1}, [], "nor for either alone: left_ur_arm: no path in 60 s; right_ur_arm"),
+])
+def test_a_way_home_without_a_path_for_both_arms_goes_home_one_arm_at_a_time(monkeypatch, blocked, order, failure):
+    """Cindy's B20_R way home, Off: once every way found no path, one arm goes home alone, then the other.
+
+    The left arm first; the right first when the left finds no path alone; a failure names the arm without a path.
+    """
+    lab = Guide(monkeypatch, "B20_R_home")
+    planner = lab.ctx.plugins["arm_planner"] = ArmByArm(lab.robots, blocked)
+    cindy = robot_id("a200-0806")
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        assert guide.part.label == "B20_R_home: home"
+        index = guide.index
+        guide._done.update(range(guide._action_span("B20_R")[0], index))  # * in order: Go needs one press
+        home = guide._authored_goal(lab.ctx, guide.part)
+        for press in range(guide_module.AUTO_PLAN_TRIES - 1):
+            guide.prepare(lab.ctx)
+            await lab.ticks()
+            assert "no path (arm planner)" in guide.procedure.outcome.detail, "Off: one way per Prepare"
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        for arm in order:
+            assert guide.procedure.prompt.startswith(f"Run B20_R_home: home, {arm} alone")
+            lab.guide.press_go(lab.ctx)
+            await lab.ticks(5)
+            joints = lab.ctx.scene.snapshot.robots[cindy].joints
+            assert all(joints[name] == pytest.approx(home[name]) for name in arm_joint_names(arm)), f"{arm} home"
+        if failure:
+            outcome = guide.procedure.outcome
+            assert outcome.level == BAD and failure in outcome.detail and not guide.is_done(lab.ctx, guide.part, index)
+            return
+        assert guide.procedure.outcome.label == "done" and guide.is_done(lab.ctx, guide.part, index)
+        assert guide.goal_text == f"goal: home one arm at a time, {order[0]} first, then {order[1]}"
+        assert any(f"went home one arm at a time, {order[0]} first" in line for line in lab.ctx.lines("info"))
+        assert not guide._no_path, "a path found starts over"
+
+    asyncio.run(walk())
+    together = [request for request in planner.requests if request.also]
+    assert len(together) == guide_module.AUTO_PLAN_TRIES, "both arms first, every way"
 
 
 class NoStow(StowPlanner):
@@ -1740,7 +1885,7 @@ def test_parts_built_again_end_auto_and_wait_for_what_runs(monkeypatch):
 
 
 def test_parts_are_not_built_again_while_a_part_runs(monkeypatch):
-    """Park idle robots switched on while the drive waits for Go: the parts stay until it ends."""
+    """Park idle robots switched on while the drive waits for Go: the parts stay until it ends; the guide says so."""
     lab = Guide(monkeypatch)
 
     async def walk():
@@ -1748,12 +1893,16 @@ def test_parts_are_not_built_again_while_a_part_runs(monkeypatch):
         lab.guide.prepare(lab.ctx)
         await lab.ticks()
         parts = lab.guide.parts
+        assert "Cancel applies it" not in lab.guide._notes.content
         lab.guide.park_idle = True
-        await lab.ticks()
+        await lab.ticks(3)
         assert lab.guide.parts is parts and lab.guide.procedure.waiting
+        # * Said below the buttons while it waits, and warned once in the log.
+        assert "Cancel applies it to the parts" in lab.guide._notes.content
+        assert [level for level, line in lab.ctx.logs if "Cancel applies it" in line] == ["warn"]
         lab.guide.cancel(lab.ctx)
         await lab.ticks()
-        assert lab.guide.parts is not parts
+        assert lab.guide.parts is not parts and "Cancel applies it" not in lab.guide._notes.content
 
     asyncio.run(walk())
 
@@ -2081,10 +2230,10 @@ class Replan:
 
     made: list = []
 
-    def __init__(self, _root, _process, action, station, loading_class, planner="prm"):
+    def __init__(self, _root, _process, action, station, loading_class, planner="prm", drive=None):
         """Not started."""
         self.bar, self.action, self.station, self.loading_class = action.split("_")[0], action, station, loading_class
-        self.planner = planner
+        self.planner, self.drive = planner, drive
         self.target, self.log_file, self.last, self.seconds = Path("carry.json"), Path("replan.log"), "", 120.0
         self.running, self.code, self.result = False, None, None
         Replan.made.append(self)
@@ -2178,6 +2327,116 @@ def test_loading_pose_shows_only_for_an_action_that_carries_its_bar(monkeypatch)
     asyncio.run(shown())
 
 
+def test_a_way_home_first_searches_back_to_its_bars_loading_posture(monkeypatch):
+    """Cindy's B20_R way home, B20 carried in: Off, the first Prepare searches to the carry's first row, then home."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    rows = {}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), names, (rows[action],), None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+    lab.process.request_select(next(index for index, (_a, movement) in enumerate(lab.process.movements)
+                                    if movement.id == "B20_R_home"))
+    planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=False)
+
+    async def plan():
+        await lab.ticks()
+        part = next(each for each in lab.guide.parts if each.label == "B20_R_home: home")
+        loaded = lab.run.view.process
+        step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+        return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+    async def now():
+        await lab.ticks()
+        joints = lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints
+        return [joints[name] for name in names]
+
+    # * Saved a whole turn off on one wrist: searched to on the turn nearest the arms now.
+    near = [value + 0.2 for value in asyncio.run(now())]
+    rows["B20_J"] = (*near[:5], near[5] + 2 * np.pi, *near[6:])
+    for _press in range(2):
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+    loading, home = (request.goals for request in planner.requests)
+    assert loading == pytest.approx(near) and home != pytest.approx(near), "then the process's home"
+    planner.finds = True
+    route, _basis, _path, _warned = asyncio.run(plan())
+    assert [route.goal_joints[name] for name in names] == pytest.approx(near), "the third press: the loading posture"
+    assert "loading posture" in lab.guide.goal_text
+    # * The box off, or no saved carry: home, as the process has it.
+    for off in ("box", "carry"):
+        lab.guide.home_to_loading = off != "box"
+        rows.pop("B20_J") if off == "carry" else None
+        asyncio.run(plan())
+        assert planner.requests[-1].goals == pytest.approx(home)
+
+
+def test_only_the_robot_that_carried_the_bar_in_goes_home_to_its_loading_posture(monkeypatch):
+    """Alice supports B21, which Cindy carried in: Cindy's way home may end in the loading posture, Alice's never."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    row = tuple(0.1 * index for index in range(len(names)))
+    monkeypatch.setattr(guide_module, "read_carry", lambda _root, _process, action, _planner="prm": SavedCarry(
+        Path("carry.json"), names, (row,), None, (0.0,) * 7, "back"))
+
+    async def ways():
+        await lab.ticks()
+        parts = {part.label: part for part in lab.guide.parts}
+        return [lab.guide._loading_way(lab.ctx, parts[label], names)
+                for label in ("B21_R_home: home", "B21_HR_leave: leave")]
+
+    cindys, alices = asyncio.run(ways())
+    assert cindys is not None and alices is None
+
+
+def test_the_loading_posture_takes_the_whole_turns_nearest_the_process_home_not_the_arms_now(monkeypatch):
+    """B20's travel to load and way home end on the carry's turn nearest Cindy's process home; else the arms'."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    wrist = names.index("right_ur_arm_wrist_3_joint")
+    rows = {}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), names, (rows[action],), None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+    planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=True)
+
+    async def goals():
+        """The travel to load's search goal and the way home's loading posture."""
+        await lab.ticks()
+        # * The right wrist a whole turn past the saved one, as after bars loaded from where the last one was.
+        lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[names[wrist]] = rows["B20_J"][wrist] + 2 * np.pi
+        guide, loaded = lab.guide, lab.run.view.process
+        load = next(each for each in guide.parts if each.label == "B20_J_load: travel to load")
+        step = loaded.steps[loaded.index_of(load.action, load.step.primary)]
+        await guide._plan_on_arm_planner(lab.ctx, load, "a200-0806", step)
+        way_home = next(each for each in guide.parts if each.label == "B20_R_home: home")
+        return planner.requests[-1].goals, guide._loading_way(lab.ctx, way_home, names)
+
+    async def home():
+        await lab.ticks()
+        return lab.guide._home_joints(lab.ctx, "B20_J")
+
+    process_home = asyncio.run(home())
+    homed = lab.process.authored.actions["B20_R"].movements[-1].target.joints["robots/cindy"]
+    assert process_home == pytest.approx(dict(homed)), "the joints B20's way home ends on"
+    # * Saved with the right wrist 69° off home; its other turn, 291° off, is within the wrist's ±240° too.
+    rows["B20_J"] = tuple(process_home[name] - (1.2 if index == wrist else 0.0) for index, name in enumerate(names))
+    load, way = asyncio.run(goals())
+    assert load == pytest.approx(rows["B20_J"]) and way == pytest.approx(rows["B20_J"]), "home's turn, both"
+    # * No home for the robot in the process: the turn nearest the arms now.
+    lab.guide._homes["B20_J"] = None
+    load, way = asyncio.run(goals())
+    assert load[wrist] == pytest.approx(rows["B20_J"][wrist] + 2 * np.pi) and way == pytest.approx(load)
+
+
 def test_the_process_panel_draws_the_shown_action_with_its_saved_carry(monkeypatch):
     """Its first row from the travel to load's end, its last from the transfer's; given again only once read again."""
     lab, _saved = carried(monkeypatch)
@@ -2222,7 +2481,7 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         await lab.ticks()
         job = lab.guide._replan
         assert job.running and (job.action, job.loading_class, job.station) == ("B20_J", "back", (3.0, 0.5, 0.0))
-        assert job.planner == "birrt"
+        assert job.planner == "birrt" and job.drive == BasePlanner.DRIVE, "the base planner's settings go along"
         assert lab.guide._carry_plan.disabled and not lab.guide._carry_stop.disabled
         assert "planning B20" in lab.guide._carry_line.content and "2:00" in lab.guide._carry_line.content
         # * While it plans, another press is refused.
@@ -2397,7 +2656,7 @@ def test_save_base_on_the_station_drive_keeps_where_the_robot_stands_as_the_acti
 
 
 def test_a_station_saved_or_reset_keeps_what_the_other_parts_left_and_makes_its_drive_to_do_again(monkeypatch):
-    """Only the drive whose station moved loses its result; reset, it goes to the lab file's station again."""
+    """A moved station redoes its drive and the parts up to the wiggle; reset, the drive goes to the lab file's."""
     lab, _saved = carried(monkeypatch)
 
     async def walk():
@@ -2405,13 +2664,15 @@ def test_a_station_saved_or_reset_keeps_what_the_other_parts_left_and_makes_its_
         guide = lab.guide
         _show_station_drive(lab)
         index = guide.index
-        guide._done.update((index, index + 2))
+        other = next(each for each, part in enumerate(guide.parts) if part.action != "B20_J")
+        assert guide.parts[index + 2].kind == WIGGLE
+        guide._done.update((other, index, index + 2))
         lab.bases[CINDY] = Pose((2.0, -1.0, 0.0))
         guide.save_base(lab.ctx)
         lab.ctx.t += 1.0
         guide.save_base(lab.ctx)
         await lab.ticks()
-        assert guide._done == {index + 2}, "the wiggle's result stays, the drive's went with its old station"
+        assert guide._done == {other}, "another action's part stays; the drive and the wiggle went with the old station"
         assert guide.part.base == (2.0, -1.0, 0.0) and guide.at_end(lab.ctx, guide.part)
         assert lab.process.request_reset_station("B20_J") == "B20_J: the guide chooses its loading station again"
         await lab.ticks()
@@ -2516,7 +2777,28 @@ def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is
         lab.ctx.t += 0.5
         lab.guide.plan_carry(lab.ctx)
         await lab.ticks()
-        assert lab.guide._replan.running and lab.guide._replan.station == (1.0, -2.0, 0.5)
+        assert lab.guide._replan.running and lab.guide._replan.station == pytest.approx((1.0, -2.0, 0.5))
+
+    asyncio.run(walk())
+
+
+@pytest.mark.safety
+def test_with_the_build_placed_the_carry_is_planned_and_compared_in_the_process_frame(monkeypatch):
+    """The process as authored is what tamp plans in: the station goes there in that frame, and back for the chip."""
+    lab, _saved = carried(monkeypatch)
+    # * The build stands 1 m along x and a quarter turn on: the lab's station (3.0, 0.5, 0) is (0.5, -2.0, -90°) in it.
+    lab.process.placement = Pose((1.0, 0.0, 0.0), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    monkeypatch.setattr(guide_module, "read_carry", lambda *_args: SavedCarry(
+        Path("carry.json"), ("joint",), ((0.0,),), (0.5, -2.0, -math.pi / 2), (0.0,) * 7, "back"))
+
+    async def walk():
+        await lab.ticks()
+        assert "carry from another station" not in lab.guide._carry_line.content, "the same spot, in the world"
+        lab.guide.plan_carry(lab.ctx)
+        lab.ctx.t += 0.5
+        lab.guide.plan_carry(lab.ctx)
+        await lab.ticks()
+        assert lab.guide._replan.station == pytest.approx((0.5, -2.0, -math.pi / 2))
 
     asyncio.run(walk())
 
@@ -2620,6 +2902,81 @@ def test_done_at_the_station_keeps_the_guides_choice_without_a_drive(monkeypatch
         lab.guide.done(lab.ctx)
         await lab.ticks()
         assert lab.process.stations == {"B20_J": StationPick(*FOUR["S8"], "S8", "guide: nearest with room")}
+
+    asyncio.run(walk())
+
+
+def test_a_park_before_the_station_drive_keeps_no_station_and_the_drive_goes_to_the_one_checked(monkeypatch):
+    """B50, 10 Dec: Alice's park drive, sent before Cindy's drive to the station, made the unchecked nearest her own.
+
+    Now the park keeps nothing; the station drive's Prepare checks, and only its Go keeps the station checked.
+    """
+    lab, _saved = carried(monkeypatch, FOUR)
+    lab.guide.park_idle = True
+    lab.ctx.plugins["arm_planner"] = StowPlanner(lab.robots)
+    lab.rooms["S8"] = NO_ROOM_AT_S8
+    alice = robot_config("a200-0804")
+    lab.alice.arms["ur_arm"].state.joint_positions.update(
+        {f"ur_arm_{name}": float(value) for name, value in zip(UR_JOINT_NAMES, alice.arms[0].stow_joints)})
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        park = next(index for index, each in enumerate(guide.parts)
+                    if each.action == "B20_J" and each.kind == PARK and each.robot == "a200-0804")
+        guide._show(lab.ctx, park, select=False)
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert guide.procedure.prompt.startswith("Drive alice (0804), park alice (0804)")
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert guide.is_done(lab.ctx, guide.parts[park], park) and lab.base_planner.requests[-1].goal == tuple(
+            alice.park_pose)
+        assert lab.process.stations == {} and lab.room_checks == [], "the park's drive keeps no station"
+        assert not any(event["event"] == "station chosen" for event in guide_events(lab))
+        # * The station drive's Prepare, at once in the tick it is shown (Auto, God): it checks before it plans.
+        _show_station_drive(lab)
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert lab.room_checks and lab.base_planner.requests[-1].goal == FOUR["S5"], "S8 has no room"
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.process.stations == {"B20_J": StationPick(*FOUR["S5"], "S5", "guide: nearest with room")}
+
+    asyncio.run(walk())
+
+
+def test_a_station_changed_after_its_travel_to_load_makes_the_drive_and_the_parts_up_to_the_wiggle_to_do_again(
+        monkeypatch):
+    """B50, 10 Dec: driven to S8, loaded, no room to wiggle; Station › Auto chose S5: drive, travel, wiggle again."""
+    lab, _saved = carried(monkeypatch, FOUR)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        _show_station_drive(lab)
+        index = guide.index
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.process.stations["B20_J"].name == "S8"
+        load, wiggle = guide.parts[index + 1], guide.parts[index + 2]
+        assert load.routine is Routine.FREE_TO_LOAD and wiggle.kind == WIGGLE
+        lab.executor.done.setdefault("B20_J", set()).update(load.done_keys)
+        guide._outcomes[index + 2] = Check("failed", BAD, "no wiggle here: the turn comes within 25 cm of bars/B34")
+        assert guide.is_done(lab.ctx, guide.part, index) and guide.is_done(lab.ctx, load, index + 1)
+        assert guide.next_to_do(lab.ctx, index) == index + 2
+        lab.rooms["S8"] = NO_ROOM_AT_S8
+        guide.pick_station(lab.ctx, "Auto")
+        await lab.ticks()
+        assert guide.station(lab.ctx, "B20_J") == FOUR["S5"]
+        assert not guide.is_done(lab.ctx, guide.part, index) and not guide.is_done(lab.ctx, load, index + 1)
+        assert lab.executor.forgot[-1] == ("B20_J", load.done_keys) and index + 2 not in guide._outcomes
+        assert guide.next_to_do(lab.ctx, index) == index, "God goes on from the drive, not the old wiggle failure"
+        assert any("loading station changed" in line for line in lab.ctx.lines("info"))
 
     asyncio.run(walk())
 

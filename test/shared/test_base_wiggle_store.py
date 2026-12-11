@@ -27,7 +27,7 @@ STARTED, AT = "2026-12-07T15:39:49+0100", 1796654389.0
 def found(centre: float = -0.128, efficiency: float = 1.1) -> WiggleEstimate:
     """An estimate with this turning centre and steering efficiency, no doubt."""
     return WiggleEstimate(turning_centre=centre, left=centre, right=centre, r2=0.9, left_offset=0.0,
-                          steering_efficiency=efficiency, x_icr=centre * efficiency, turned_left=1.7, turned_right=1.7,
+                          steering_efficiency=efficiency, turned_left=1.7, turned_right=1.7,
                           steps=20, problem="")
 
 
@@ -55,7 +55,7 @@ def test_a_record_reads_back_what_a_run_saved(tmp_path):
 
 def test_a_record_without_turning_reads_nan_and_is_not_measured():
     """Null values in the file read as NaN."""
-    nothing = replace(found(), turning_centre=math.nan, x_icr=math.nan, problem="no turning recorded")
+    nothing = replace(found(), turning_centre=math.nan, problem="no turning recorded")
     read = record(estimate=nothing)
     assert math.isnan(read.estimate.turning_centre) and not read.measured
 
@@ -144,7 +144,7 @@ def test_only_the_newest_wiggle_counts():
     store = WiggleStore()
     store.add(record(started="2026-12-07T15:00:00+0100"))
     assert holding(store.latest(SERIAL), AT, ARMS, False).holds
-    store.add(record(estimate=replace(found(), x_icr=math.nan)))
+    store.add(record(estimate=replace(found(), steering_efficiency=math.nan)))
     assert holding(store.latest(SERIAL), AT, ARMS, False).problem == "the last wiggle measured no turning centre"
 
 

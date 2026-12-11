@@ -19,7 +19,7 @@ from scipy.spatial.transform import Rotation
 
 from husky_assembly_teleop.experiments.assembly_plan_check import perturbed, run_check, select_actions, write_solutions
 from husky_assembly_teleop.shared.assembly_planning import route_search, search_tree, tamp_route
-from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT
+from husky_assembly_teleop.shared.assembly_planning.carry_plan import CARRY_FILE, CARRY_FORMAT, SavedCarry
 from husky_assembly_teleop.shared.assembly_planning.ik import branches, fitting_solver, ssik_unavailable
 from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.movement import Routine, classify
@@ -29,8 +29,8 @@ from husky_assembly_teleop.shared.assembly_planning.route_search import FreeSear
 from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
-from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR
-from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
+from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _mate_note, _off_station
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS, OWN_ARM_MARGIN, OWN_ARM_NOTE
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
 from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
 from husky_assembly_teleop.world.kinematics import stow_joints
@@ -420,6 +420,8 @@ def test_held_transfers_are_checked_between_their_waypoints_and_keep_an_arm_plan
     for floor in (floor_id("obstacles"), TAMP_FLOOR):
         assert held.usual(floor, bar) == held.usual(link, floor) == FLOOR_PLAN_DISTANCE
     assert held.usual(link, bar) == arm.default and held.describe() == arm.describe()
+    # One definition for both: a tool keeps the same from its own arm free or holding.
+    assert held.own_arm == arm.own_arm == OWN_ARM_MARGIN and not hasattr(tamp_route, "OWN_ARM_MARGIN")
 
 
 def test_free_search_gives_tamp_its_three_settings():
@@ -437,7 +439,7 @@ def test_the_search_settings_reach_tamps_free_search(purged, configs, mirrors, m
     """
     asked, answer = [], [None, {"failure_reason": "birrt_failed"}]
 
-    def plan(_planner, _state, goal, **options):
+    def plan(_planner, _state, goal, abort, **options):
         asked.append(options)
         return answer[0](goal) if callable(answer[0]) else answer[0], answer[1]
 
@@ -560,6 +562,28 @@ def test_the_travel_to_load_ends_on_the_saved_carrys_first_row(purged, configs, 
     assert any("m from the station (3.00, 0.50)" in warning for warning in route.warnings)
 
 
+def test_the_saved_carrys_station_is_compared_where_the_build_stands():
+    """The carry's station is in the process's frame: with the build placed, the robot is at it in the world."""
+    carry = SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), (0.5, -2.0, 0.0), (0.0,) * 7)
+    placement = Pose((1.0, 0.0, 0.0), tuple(Rotation.from_euler("z", math.pi / 2).as_quat()))
+    assert _off_station(carry, Pose((3.0, 0.5, 0.0)), placement) == []
+    assert "3.54 m from the station (3.00, 0.50)" in _off_station(carry, Pose((0.5, -2.0, 0.0)), placement)[0]
+    assert _off_station(carry, Pose((0.5, -2.0, 0.0))) == [], "the build as authored"
+
+
+def test_a_goal_touching_the_pending_mate_names_the_parts_that_overlap():
+    """The pairs tamp reports go into the reason in process ids, three at most; any other failure adds nothing."""
+    terms = lambda pairs: [tuple(side.replace("a200-0806", "cindy") for side in pair) for pair in pairs]  # noqa: E731
+    info = {"failure_reason": "goal_touches_pending_mate",
+            "strict_contacts": {"allowances_removed": 4, "goal_hits": [["bars/B20/joint_1", "bars/B12/joint_3"]]}}
+    assert _mate_note(info, terms) == ": at the goal bars/B20/joint_1 with bars/B12/joint_3 overlap"
+    info["strict_contacts"]["goal_hits"] = [["robots/a200-0806/tool", f"bars/B{index}"] for index in range(5)]
+    assert _mate_note(info, terms) == (": at the goal robots/cindy/tool with bars/B0; robots/cindy/tool with bars/B1; "
+                                       "robots/cindy/tool with bars/B2 and 2 more overlap")
+    assert _mate_note({"failure_reason": "birrt_failed", "strict_contacts": {"allowances_removed": 4}}, terms) == ""
+    assert _mate_note({"failure_reason": "birrt_failed"}, terms) == ""
+
+
 @pytest.mark.slow
 def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch, tmp_path):
     """The bar's saved carry is the roadmap plan's seed, on several workers with a local scene folder.
@@ -638,10 +662,9 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
     # * A margin wide enough that B20's ends have pairs inside it (5 cm: each wrist and its tool).
     wider = 0.05
-    monkeypatch.setattr(tamp_route, "HELD_PLAN_MARGINS", replace(tamp_route.HELD_PLAN_MARGINS, default=wider))
     lines = []
     route = plan_movement(mirror, purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"),
-                          configs, log=lines.append)
+                          configs, search=FreeSearch(held_margin=wider), log=lines.append)
     assert route.ok and kept["dense"] == 0.1 and kept["margin"] == wider and "self_margin" not in kept
     scene = scene_for(purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"), configs).scene
     mirror.sync(scene)
@@ -654,11 +677,11 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
            and len({part.rsplit("/", 1)[-1][:len("right_ur")] for part in pair}) == 1}
     assert own and len(close) > len(own)
     assert all(kept["pair_margins"][pair] < distance or distance == 0.0 for pair, distance in close.items())
-    assert all(kept["pair_margins"][pair] == tamp_route.OWN_ARM_MARGIN for pair in own)
+    assert all(kept["pair_margins"][pair] == OWN_ARM_MARGIN for pair in own)
     assert all(0.0 < kept["pair_margins"][pair] for pair, distance in close.items() if pair not in own and distance)
     for side in ("left", "right"):
         tool, link = f"tools/a200-{CINDY}/{side}_ur_arm", f"{CINDY_ID}/{side}_ur_arm_forearm_link"
-        assert kept["pair_margins"][frozenset((tool, link))] == tamp_route.OWN_ARM_MARGIN
+        assert kept["pair_margins"][frozenset((tool, link))] == OWN_ARM_MARGIN
     check = mirror.search_check(HELD_JOINTS, kept["margin"], pair_margins=kept["pair_margins"])
     assert check(kept["start"]) is None and check(kept["goal"]) is None
     # The same ends are refused without the clamps.
@@ -668,8 +691,87 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     pairs = {frozenset(names) for *_parts, names, _margin in check._pairs}
     assert any(bar in pair for pair in pairs)
     assert not any(bar in pair and any(part.startswith("tools/") for part in pair) for pair in pairs)
-    assert any("keeps only" in line and tamp_route.OWN_ARM_NOTE in line for line in lines)
+    assert any("keeps only" in line and OWN_ARM_NOTE in line for line in lines)
     mirror.sync(scene)
+
+
+@pytest.mark.slow
+def test_the_runs_held_margin_is_the_searchs_default_and_named_in_the_line(purged, configs, mirrors, monkeypatch):
+    """A held margin off the usual 10 mm is what tamp's search and reuse check keep by default; the line says it."""
+    mirror, kept, lines = _cindys(mirrors), {}, []
+
+    def plan(_planner, state, **options):
+        kept.update(options["search_margins"](mirror, list(HELD_JOINTS)))
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    this, scene = step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer")
+    route = plan_movement(mirror, purged, this, scene, configs, search=FreeSearch(held_margin=0.008),
+                          log=lines.append)
+    assert route.ok and kept["margin"] == 0.008
+    assert any("the run's held margin is 8 mm (usual 10)" in line for line in lines)
+    # A tool's margin from its own arm is as before.
+    assert OWN_ARM_MARGIN in kept["pair_margins"].values()
+    lines.clear()
+    assert plan_movement(mirror, purged, this, scene, configs, search=FreeSearch(), log=lines.append).ok
+    assert kept["margin"] == 0.01 and not any("held margin" in line for line in lines)
+
+
+@pytest.mark.slow
+def test_a_goal_refused_for_the_pending_mate_is_backed_off_along_the_insert(purged, configs, mirrors, monkeypatch):
+    """After tamp refuses the goal because the mate's halves overlap there, the next try ends 1 mm before it."""
+    calls = []
+
+    def plan(_planner, state, **options):
+        calls.append(options)
+        if len(calls) == 1:
+            return None, {"failure_reason": "goal_touches_pending_mate",
+                          "strict_contacts": {"goal_hits": [["bars/B20", "bars/B12"]]}}
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    this = step(purged, "B20_J_transfer")
+    route = plan_movement(_cindys(mirrors), purged, this, design_scene(purged, "B20_J_transfer"), configs,
+                          search=FreeSearch(), log=lambda _line: None)
+    assert route.ok and route.attempts == 2 and calls[0]["goal_conf"] != calls[1]["goal_conf"]
+    assert any("1 mm before its target on the insert's line" in warning for warning in route.warnings)
+    # * As the guide plans: with the goal it checked first. The backed-off goal is solved all the same.
+    checked, first = dict(zip(HELD_JOINTS, calls[0]["goal_conf"])), list(calls[1]["goal_conf"])
+    calls.clear()
+    given = plan_movement(_cindys(mirrors), purged, this, design_scene(purged, "B20_J_transfer"), configs,
+                          search=FreeSearch(), goal_joints=checked, log=lambda _line: None)
+    assert given.ok and given.attempts == 2 and list(calls[0]["goal_conf"]) == list(checked.values())
+    assert calls[1]["goal_conf"] == pytest.approx(first, abs=1e-6)
+    spec = classify(purged.process, this.action, this.movement)
+    ids = [each.id for each in this.action.movements]
+    insert = classify(purged.process, this.action, this.action.movements[ids.index(this.movement.id) + 1])
+    ends = {part.flange: part.target for part in insert.arms}
+    for part in spec.arms:
+        # * Each flange's goal sits 1 mm from its target, on the far side from the insert's end; the path ends on it.
+        back = np.subtract(route.goals[part.flange].position, part.target.position)
+        line = np.subtract(part.target.position, ends[part.flange].position)
+        assert np.linalg.norm(back) == pytest.approx(tamp_route.MATE_BACK_OFF, abs=1e-9)
+        assert np.dot(back, line) == pytest.approx(np.linalg.norm(back) * np.linalg.norm(line), rel=1e-6)
+        assert route.end_error[part.flange][0] < 2e-4
+
+
+@pytest.mark.slow
+def test_a_goal_backed_off_twice_warns_once_with_how_far(purged, configs, mirrors, monkeypatch):
+    """Refused for the pending mate twice: the third try ends 2 mm before the target, and one warning says 2 mm."""
+    calls = []
+
+    def plan(_planner, state, **options):
+        calls.append(options)
+        if len(calls) < 3:
+            return None, {"failure_reason": "goal_touches_pending_mate",
+                          "strict_contacts": {"goal_hits": [["bars/B20", "bars/B12"]]}}
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_J_transfer"),
+                          design_scene(purged, "B20_J_transfer"), configs, search=FreeSearch(), log=lambda _line: None)
+    backed = [warning for warning in route.warnings if "before its target on the insert's line" in warning]
+    assert route.ok and route.attempts == 3 and len(backed) == 1 and backed[0].startswith("the transfer ends 2 mm")
 
 
 @pytest.mark.slow
@@ -692,6 +794,10 @@ def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors,
     assert [call["random_seed"] for call in calls] == [0, 9973, 2 * 9973]
     assert not any("backend" in call or "prm_options" in call or "seed_path" in call for call in calls)
     assert route.result.reason.endswith("(tamp: birrt_failed) (3 tries of 120 s)")
+    hits = {"allowances_removed": 2, "goal_hits": [["bars/B20", "bars/B12"]]}
+    route, _calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(),
+                                   (None, {"failure_reason": "goal_touches_pending_mate", "strict_contacts": hits}))
+    assert "(tamp: goal_touches_pending_mate: at the goal bars/B20 with bars/B12 overlap)" in route.result.reason
 
 
 @pytest.mark.slow
@@ -859,6 +965,72 @@ def test_abort_cancels_before_a_try(purged, configs, mirrors):
     route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_R_home"), design_scene(purged, "B20_R_home"),
                           configs, abort=abort, log=lambda _line: None)
     assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 0)
+
+
+@pytest.mark.slow
+def test_a_cancel_during_tamps_held_search_ends_the_plan_and_the_next_one_runs(purged, configs, mirrors, monkeypatch):
+    """The real tamp, cancelled while its search runs: the search's next collision check ends the plan, after one try.
+
+    The reason is "cancelled", and a plan that follows on the same mirror runs all its tries.
+    """
+    from husky_assembly_tamp.motion_planner.dual_arm_task_space_rrt import core
+
+    abort, searches = threading.Event(), []
+
+    def search(**kwargs):
+        searches.append(kwargs["abort"])
+        abort.set()  # the operator's Cancel, while the search runs
+        kwargs["joint_collision_fn"](kwargs["start_conf"])
+        kwargs["debug_tree_out"].update(outcome="timeout")
+        return None, None
+
+    monkeypatch.setattr(core, "plan_pose_birrt", search)
+    transfer, snapshot, lines = step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"), []
+    route = plan_movement(_cindys(mirrors), purged, transfer, snapshot, configs, search=FreeSearch(), abort=abort,
+                          log=lines.append)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert searches == [abort] and not any("no path" in line for line in lines)
+    route = plan_movement(_cindys(mirrors), purged, transfer, snapshot, configs, search=FreeSearch(),
+                          abort=threading.Event(), log=lambda _line: None)
+    assert route.attempts == tamp_route.ATTEMPTS and route.result.reason.count("(tamp: timeout)") == route.attempts
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize("found", [True, False])
+def test_a_held_transfer_cancelled_as_tamp_answers_is_never_a_plan(purged, configs, mirrors, monkeypatch, found):
+    """The flag set while tamp runs: the route fails "cancelled" after that try, whatever tamp answers, a path too."""
+    abort, calls = threading.Event(), []
+
+    def plan(_planner, state, **options):
+        calls.append(options["abort"])
+        abort.set()
+        goal = options["goal_conf"]
+        start = [float(state.robot_configuration[name]) for name in HELD_JOINTS]
+        return ([start, [float(value) for value in goal]], {}) if found else (None, {"failure_reason": "cancelled"})
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_J_transfer"),
+                          design_scene(purged, "B20_J_transfer"), configs, search=FreeSearch(), abort=abort,
+                          log=lambda _line: None)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert route.result.trajectory is None and calls == [abort]
+
+
+@pytest.mark.slow
+def test_a_cancel_during_tamps_free_search_ends_the_plan(purged, configs, mirrors, monkeypatch):
+    """The way home, cancelled while tamp's free search runs: tamp gets the flag, the plan fails after that try."""
+    abort, calls = threading.Event(), []
+
+    def plan(_planner, _state, _goal, **options):
+        calls.append(options["abort"])
+        abort.set()
+        return None, {"failure_reason": "cancelled"}
+
+    monkeypatch.setattr(route_search, "plan_free_dual_arm", plan)
+    route = plan_movement(_cindys(mirrors), purged, step(purged, "B20_R_home"), design_scene(purged, "B20_R_home"),
+                          configs, abort=abort, log=lambda _line: None)
+    assert (route.result.status, route.result.reason, route.attempts) == ("failed", "cancelled", 1)
+    assert calls == [abort]
 
 
 @pytest.mark.slow

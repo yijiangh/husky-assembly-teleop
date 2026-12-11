@@ -682,7 +682,7 @@ def test_robotiq_and_refused_parts():
     assert result.status == DONE and result.done == (1,) and lab.published() == 0
     assert lab.run.files()[0]["outcome"]["status"] == "reached"
     lab = Lab(current=("B20_J", 3))
-    held = step_parts(lab.loaded, "B20_J", operator_steps(lab.loaded.process, lab.loaded.process.actions["B20_J"])[3],
+    held = step_parts(lab.loaded, "B20_J", operator_steps(lab.loaded.process, lab.loaded.process.actions["B20_J"])[2],
                       lab.configs, False)
     assert (held[0].kind, held[0].routine) == ("motion", Routine.TRANSFER_HELD) and held[-1].kind == "servo"
 
@@ -1228,6 +1228,30 @@ def test_the_bar_placed_and_clamped_by_hand_is_one_prompt_and_sends_the_tools_no
     result = run_guarded(scenario())
     assert result.status == DONE and result.done == (1, 2), result.reason
     assert all(not tool._command.messages for tool in lab.tools.values())
+    record, = lab.run.files()
+    assert record["movement"] == "B20_J_place_bar" and record["part"]["also"] == [2]
+
+
+@pytest.mark.safety
+def test_a_carried_bar_is_placed_and_clamped_in_one_step_with_one_confirm():
+    """Without the workaround the grasp goes with the bar placed by hand: one step, one prompt, both finished."""
+    lab = Lab(current=("B20_J", 1))
+    placing = operator_steps(lab.loaded.process, lab.loaded.process.actions["B20_J"])[1]
+    assert (placing.primary, placing.after_motion) == (1, (2,))
+    parts = step_parts(lab.loaded, "B20_J", placing, lab.configs, False)
+    assert [(part.kind, part.index, part.also) for part in parts] == [("operator", 1, (2,))]
+
+    async def scenario():
+        future = lab.plugin.request_execute(replace(lab.request("B20_J_transfer"), step=placing, parts=parts))
+        while lab.plugin.prompt is None:
+            await asyncio.sleep(0)
+        assert "places the bar by hand; clamp it: tighten the gripper screws" in lab.plugin.prompt.text
+        await answer(lab, True)
+        return await future
+
+    result = run_guarded(scenario())
+    assert result.status == DONE and result.done == (1, 2), result.reason
+    assert lab.plugin.finished(lab.loaded, "B20_J") >= {(1, 1), (1, 2)}
     record, = lab.run.files()
     assert record["movement"] == "B20_J_place_bar" and record["part"]["also"] == [2]
 
