@@ -287,16 +287,19 @@ class MotionPlannerPlugin(HuskyPlugin):
         """Run one request on the worker, its label shown while it runs; what the planners print goes to `_log_tamp`.
 
         The whole request runs with stdout captured (`captured_lines`), the first request's model loading included.
-        A request stopped by its flag logs that the worker is free: a caller that gave up gets no answer line.
+        A request stopped by its flag logs that the worker is free, or that it never started: a caller that gave up
+        gets no answer line.
         """
-        self._running, started = label, time.monotonic()
+        self._running, started, queued = label, time.monotonic(), abort.is_set()
         try:
             with captured_lines(self._log_tamp):
                 return work(self._pool, request, abort, self._log)
         finally:
             self._running = ""
             self._worlds = self._pool.serials
-            if abort.is_set():
+            if queued:
+                self._log(f"{label}: cancelled before it started")
+            elif abort.is_set():
                 seconds = time.monotonic() - started
                 self._log(f"{label}: cancelled after {seconds:.1f} s of planning; the planner is free")
 

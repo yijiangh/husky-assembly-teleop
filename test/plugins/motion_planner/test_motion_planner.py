@@ -149,8 +149,11 @@ def test_the_last_answers_hits_show_in_the_collisions_panel(monkeypatch):
 
 
 def test_cancel_answers_queued_requests_unrun(monkeypatch):
-    """Cancel stops the running request; the queued ones answer "cancelled" without touching a mirror."""
-    started = threading.Event()
+    """Cancel stops the running request; the queued ones answer "cancelled" without touching a mirror.
+
+    The log says the running one was cancelled after its time of planning, the queued ones before they started.
+    """
+    started, lines = threading.Event(), []
 
     def blocking(_pool, _request, abort, _log):
         started.set()
@@ -162,6 +165,7 @@ def test_cancel_answers_queued_requests_unrun(monkeypatch):
     async def scenario():
         pool = Pool()
         plugin = planner(pool)
+        plugin._log = lines.append
         first = plugin.request_plan(request("first"))
         queued = [plugin.request_ik(request("ik")), plugin.request_collisions(request("collisions"))]
         await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
@@ -178,6 +182,9 @@ def test_cancel_answers_queued_requests_unrun(monkeypatch):
     pool, (first, ik, collisions) = asyncio.run(scenario())
     assert first.result.reason == "stopped by its abort" and ik.reason == collisions.reason == "cancelled"
     assert pool.asked == []
+    assert any(line.startswith("first: cancelled after ") for line in lines)
+    assert {"ik: cancelled before it started", "collisions: cancelled before it started"} <= set(lines)
+    assert not any(line.startswith(("ik: cancelled after", "collisions: cancelled after")) for line in lines)
 
 
 def test_the_last_answer_is_one_line_with_a_short_hover():
