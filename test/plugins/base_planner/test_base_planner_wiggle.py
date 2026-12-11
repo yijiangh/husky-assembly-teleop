@@ -27,6 +27,7 @@ from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleEstimate, Wigg
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.planner_search import PlanResult
 from husky_assembly_teleop.ui.style import BUSY, OK
+from husky_assembly_teleop.world.clearance import STOP_DISTANCE
 from scaffolding_assembly_core.geometry import Pose, box_geometry
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.scene import Body
@@ -84,7 +85,7 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
                           _true_y_icr=None):
         measured.append((model["xICR"], true_x_icr))
         models.append(model)
-        return path, ""
+        return replace(path, margin=margin), ""
 
     monkeypatch.setattr(search_module, "narrowed", narrowed_recorder)
     lab.ctx.kinematics = SimpleNamespace(base_pose=lambda _serial: SimpleNamespace(
@@ -201,6 +202,17 @@ def test_a_requests_own_settings_win_over_the_panels(monkeypatch):
 
 
 @pytest.mark.safety
+@pytest.mark.parametrize("planned, moved, stop", [(0.10, 0.02, STOP_DISTANCE), (0.04, 0.10, 0.02)])
+def test_a_plan_waiting_for_go_keeps_the_clearance_of_its_own_margin(planned, moved, stop, monkeypatch):
+    """The Margin slider moved while the plan waits for Go: its margin and its commit's clearance stay as planned."""
+    panel = {**asdict(Settings()), "margin": planned}
+    found = search_for_cindy(RobotLab(), None, monkeypatch, panel=panel)
+    panel["margin"] = moved
+    assert found.planner.plan_margin(found.plan) == planned
+    assert found.planner.stop_distance(found.plan) == pytest.approx(stop)
+
+
+@pytest.mark.safety
 @pytest.mark.parametrize("panel", [None, {**asdict(Settings()), "margin": 0.1}])
 def test_a_panel_at_its_defaults_changes_nothing(panel, monkeypatch):
     """With the panel untouched, or no panel, a drive is planned with the defaults and its line names no setting."""
@@ -260,7 +272,7 @@ def test_a_post_clear_at_the_models_xicr_is_reached_at_the_wiggles(world, robots
     as_wiggled, unfinished = narrowed(world, alice, SMALL_TURN, 0.10, {}, OWN, 0.05, None, TRUE_X_ICR)
     assert unfinished == ""
     assert as_modelled.margin == 0.10 and as_modelled.speed_scale is None and not as_modelled.close
-    assert as_wiggled.margin < 0.09 and as_wiggled.speed_scale.min() < 1.0
+    assert as_wiggled.margin == 0.10 and as_wiggled.close[0][2] < 0.09 and as_wiggled.speed_scale.min() < 1.0
     assert [label for _id, label, _kept in as_wiggled.close] == ["post"]
 
 

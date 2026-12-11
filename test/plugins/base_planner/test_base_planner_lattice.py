@@ -491,7 +491,7 @@ def test_parks_in_a_passage_only_the_narrow_margin_fits_and_slows_there(world, r
         assert world.hit_by(alice, tuple(pose), narrow - 0.005) is None
     slow, _ = narrowed(world, alice, result.path, margin, {}, load_model(FOLLOWER_MODEL), Settings().x_icr_spread)
     assert slow.speed_scale is not None and slow.speed_scale.min() < 1.0 and slow.speed_scale[0] == 1.0
-    assert narrow - 0.01 <= slow.margin < margin and slow.close
+    assert slow.margin == margin and slow.close and narrow - 0.01 <= slow.close[0][2] < margin
     assert slow.duration > result.path.duration
 
 

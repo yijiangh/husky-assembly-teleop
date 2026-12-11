@@ -195,7 +195,7 @@ def roomier_goal(world: PlanningWorld, own: str, goal, margin: float) -> tuple[t
 def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept: dict[str, float], model: dict,
              spread: float, abort: threading.Event | None = None,
              true_x_icr: float | None = None, true_y_icr: float | None = None) -> tuple[BasePath | None, str]:
-    """`path` slowed where it comes closer than `margin`, with the smallest margin and the close objects it keeps.
+    """`path` slowed where it comes closer than `margin`, with `margin` and the close objects it keeps less from.
 
     ! A path the simulated follower does not finish with some xICR of the range is refused, whichever algorithm found
       it: the follower would circle it.
@@ -255,5 +255,4 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
                 note([where])
     nearest = tuple(sorted(((object_id, world.snapshot.label(object_id), kept) for object_id, kept in close.items()),
                            key=lambda item: item[2]))
-    least = min([margin, *close.values()])
-    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=least, close=nearest), ""
+    return replace(slowed(path, speed_scales(points, at_points, margin)), margin=margin, close=nearest), ""

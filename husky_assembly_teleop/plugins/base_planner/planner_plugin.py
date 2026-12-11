@@ -354,7 +354,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         """Send the plan to the follower, then record the robot until the follower is done; save it if recorded.
 
         Recording and, committed with Clearance ticked, a clearance start before the send (`commit_clearance`): a
-        soft stop within STOP_DISTANCE, or half the request's margin when that is below BASE_PLAN_DISTANCE, and within
+        soft stop within STOP_DISTANCE, or half the plan's margin when that is below BASE_PLAN_DISTANCE, and within
         half of what the path keeps from each object it comes closer to (`close_parts`), so a path followed a little off
         does not trip it; a start already that close refuses it. Not checked against itself: the arms stand still.
         Refused while the base may not follow a path.
@@ -506,11 +506,11 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     # --- --- --- --- --- READING --- --- --- --- ---
 
     def plan_margin(self, plan: Plan[BasePlanRequest]) -> float | None:
-        """How far the path keeps from everything but its `close_parts`: the request's margin; None for bad settings."""
-        try:
-            return self._algorithm(plan.request)[1].margin
-        except ValueError:  # * its plan failed for that reason already
-            return None
+        """What the path keeps from everything but its `close_parts` as planned, whatever the panel shows now.
+
+        None without a path.
+        """
+        return None if plan.path is None else plan.path.margin
 
     def close_parts(self, plan: Plan[BasePlanRequest]) -> tuple[ClosePart, ...]:
         """The objects the path keeps less from (`BasePath.close`), each against anything of the robot."""
