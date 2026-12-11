@@ -40,6 +40,7 @@ needed to run the new monitor.
 | [base_exp_manual.md](experiments/base_exp_manual.md) | Base controller experiments: goal and hypotheses, the three experiments (robot model, model over conditions, controllers), how to run them and where the results are. |
 | [base_planner_manual.md](experiments/base_planner_manual.md) | Base planner experiments: goals, tasks, how attempts are recorded, collected and analysed. |
 | [cdfm_planner_sim_manual.md](experiments/cdfm_planner_sim_manual.md) | The CDFM planner in the fake lab with the Transfer workaround off: a bar loaded at the station, driven in and carried (draft: B20 only). |
+| [sim_overseer_runbook.md](experiments/sim_overseer_runbook.md) | For an agent: how to run a whole process in the fake lab unattended in God mode, keep it going through failures (error watch, watchdog, skips by teleport) and report. |
 
 ## design/: how the code is built
 

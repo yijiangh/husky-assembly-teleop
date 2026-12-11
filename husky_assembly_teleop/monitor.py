@@ -47,6 +47,7 @@ from scaffolding_assembly_core.ids import robot_id, tracked_id
 from scaffolding_assembly_core.scene import Scene
 from .world.scene import PluginScene, take_snapshot, tracked_body
 from .ui.layout import default_layout_path, read_layout
+from .ui.remote import RemoteGui, RemoteServer
 from .ui.visualization import Visualization
 from .world.measured import TrackedObject, WorldState
 
@@ -140,6 +141,8 @@ class HuskyMonitor(Node):
         #: The last TRIPS_KEPT clearance trips of every plugin, oldest first; replaced on each trip.
         self.clearance_trips: tuple[ClearanceTrip, ...] = ()
         self._viz: Visualization | None = None
+        #: The remote panel, only when started with `remote_port` (`ui/remote.py`).
+        self._remote: RemoteServer | None = None
         # * Built before the plugins, so tasks started in their setup are timed too.
         self._timer = TickTimer(asyncio.get_running_loop(),
                                 late_after=self._config.tick_period * self._config.late_tick_warn_ratio,
@@ -212,6 +215,23 @@ class HuskyMonitor(Node):
                 self._stop(loaded, "failed in setup")
         for label in self._viz.place_plugin_windows():
             self.log_warn(f"layout: no plugin made a window {label!r}; its entry in panels is skipped")
+        if self._config.remote_port > 0:
+            self._start_remote(self._config.remote_port)
+
+    def _start_remote(self, port: int) -> None:
+        """Serve the remote panel on `port` of this PC; it presses and sets only while everything is simulated.
+
+        Raises:
+            RuntimeError: The port is taken.
+        """
+        remote = RemoteGui(self._viz.server, self._world.simulation_problem)
+        try:
+            self._remote = RemoteServer(remote, port, self.log_info)
+        except OSError as error:
+            raise RuntimeError(f"Port {port} is taken ({error}): is another monitor running? Stop it, or pick another "
+                               f"port with remote_port:=<port>.") from error
+        self.log_warn(f"REMOTE PANEL ON at http://127.0.0.1:{port}: a script on this PC can press every button; "
+                      f"it is refused unless every robot, tool and the mocap relay is simulated (remote_port)")
 
     @contextmanager
     def _timed(self, what: str):
@@ -696,6 +716,8 @@ class HuskyMonitor(Node):
         for loaded in reversed(self._loaded.values()):
             loaded.ctx._close()
             self._close(loaded)
+        if self._remote is not None:
+            self._remote.stop()
         if self._viz is not None:
             self._viz.stop()
         self._clearances.close()

@@ -1,0 +1,9 @@
+#!/bin/bash
+# Teleport Cindy's base to the shown drive part's target (from the guide's text), then God on.
+cd "$(dirname "$0")"; source env.sh
+t=$(./sr text "Assembly guide" | grep -m1 "^target x")
+read x y yaw < <(echo "$t" | sed -E 's/target x ([-+0-9.]+) m y ([-+0-9.]+) m yaw ([-+0-9.]+).*/\1 \2 \3/')
+[ -n "$yaw" ] || { echo "no target in the guide text: $t"; exit 1; }
+python3 simctl.py base 0806 $x $y $yaw | tail -1; echo "to $x $y $yaw"
+timeout 1.5 tail -f /dev/null; ./sr text "Assembly guide" | grep -E "^live|^result" | tr '\n' ' '; echo
+./sr press "Assembly guide / Mode" God

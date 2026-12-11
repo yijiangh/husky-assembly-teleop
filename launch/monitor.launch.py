@@ -39,6 +39,7 @@ PARAMETERS = (
     ("lab", "str", "The lab file obstacles loads: a name in data/lab/ or a .json path; empty for main"),
     ("viser_port", "int", "Port of the desktop page; empty for 8080"),
     ("phone_port", "int", "Port of the phone page; empty for viser_port + 1"),
+    ("remote_port", "int", "Port of the remote panel, for a simulation run by a script; empty for none"),
 )
 #: Seconds the monitor gets to shut down after Ctrl-C before launch sends SIGTERM (launch's default is 5): every
 #: plugin's tasks get 2 s to clean up, one plugin after another.

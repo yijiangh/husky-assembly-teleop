@@ -261,6 +261,7 @@ are always quoted, also for one item, and their items separated by spaces (comma
 | `lab` | `main` | The lab file `obstacles` loads: a name in `data/lab/`, or a path to a .json file. |
 | `viser_port` | `8080` | Port of the desktop page. Fixed: the monitor refuses to start if it is taken. |
 | `phone_port` | `viser_port + 1` | Port of the phone page. Fixed too. |
+| `remote_port` | `0` (none) | Port of the remote panel, on this PC only: a script presses the monitor's buttons, in a full simulation only ([doc/lab/simulation_manual.md](doc/lab/simulation_manual.md#the-monitor-run-by-a-script)). |
 
 # Plugins
 

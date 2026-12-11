@@ -5,6 +5,9 @@
 #
 # Usage: monitor.sh [viser_port]    default $FAKE_LAB_PORT, else 8080 (the phone page is the port + 1)
 #
+# FAKE_LAB_REMOTE=<port> also starts the remote panel on that port of this PC, so a script can press the monitor's
+# buttons (scripts/sim_remote.py); unset or 0 for none.
+#
 # ! Workaround for a bug, test only: compas_fab's stdout redirect closes stdout for a moment around every model it
 #   loads; in the monitor, other threads open files at the same time, and the planner then fails with
 #   "OSError(16, 'Device or resource busy')". compas_fab skips that redirect when pytest is imported, so this starts
@@ -33,5 +36,5 @@ lab_exec_clean --display FAKE_LAB_ "$here" '
         "Drive root $HUSKY_DRIVE_ROOT"
     echo "fake lab: open http://localhost:$1 (phone page: port $(($1 + 1))); log: $2"
     lab_monitor -p process_directory:="$FAKE_LAB_PROCESS" -p drive_root:="$HUSKY_DRIVE_ROOT" \
-        -p viser_port:="$1" 2>&1 | tee -i "$2"
+        -p viser_port:="$1" -p remote_port:="${FAKE_LAB_REMOTE:-0}" 2>&1 | tee -i "$2"
 ' "$port" "$log"

@@ -42,6 +42,7 @@ from husky_assembly_teleop.shared.assembly_planning.steps import first_step
 from husky_assembly_teleop.shared.process_contract import Carry, Selection, offset_drive, offset_target
 from husky_assembly_teleop.shared.runs.runs import DONE
 from husky_assembly_teleop.world.checks import BAD, Check
+from husky_assembly_teleop.world.measured import WorldState
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.urdf import UR_JOINT_NAMES
@@ -629,8 +630,8 @@ def test_the_gate_counts_every_part_of_every_robot():
     arm = SimpleNamespace(simulation=simulated, config=SimpleNamespace(end_effector_namespace="/a/gripper"))
     robot = SimpleNamespace(base=SimpleNamespace(simulation=simulated), arms={"ur_arm": arm},
                             simulated=SimpleNamespace(get=lambda part: simulated))
-    ctx = SimpleNamespace(world=SimpleNamespace(mocap_relay=SimpleNamespace(state=SimpleNamespace(simulated=True)),
-                                                robots={"a200-0804": robot}))
+    ctx = SimpleNamespace(world=WorldState(mocap_relay=SimpleNamespace(state=SimpleNamespace(simulated=True)),
+                                           robots={"a200-0804": robot}))
     assert simulation_problem(ctx) == ""
     robot.simulated = SimpleNamespace(get=lambda part: None)
     assert simulation_problem(ctx) == "a200-0804 ur_arm's tool is real"

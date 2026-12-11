@@ -174,25 +174,8 @@ CLASS_OPTIONS = (ANY, *LOADING_CLASSES)
 
 
 def simulation_problem(ctx: PluginContext) -> str:
-    """Why God may not run: a robot's base, arm or tool is real, or the relay reads Motive; "" when all is simulated.
-
-    Each part counts as simulated only while its announcements keep coming (`simulated_parts`).
-    """
-    relay = ctx.world.mocap_relay
-    if relay is None:
-        return "no mocap relay runs"
-    if not relay.state.simulated:
-        return "the mocap relay reads Motive, not a simulation"
-    for serial, robot in ctx.world.robots.items():
-        if robot.base.simulation is None:
-            return f"{serial}'s base is real"
-        for name, arm in robot.arms.items():
-            if arm.simulation is None:
-                return f"{serial} {name} is real"
-            tool = arm.config.end_effector_namespace
-            if tool and robot.simulated.get(tool) is None:
-                return f"{serial} {name}'s tool is real"
-    return ""
+    """Why God may not run: a robot's base, arm or tool is real, or the relay reads Motive; "" when all is simulated."""
+    return ctx.world.simulation_problem()
 
 
 @register

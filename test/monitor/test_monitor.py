@@ -76,6 +76,7 @@ class FakeVisualization:
         """Nothing drawn, no stop requested."""
         self.ports, self.paused, self.stop_requested = (8080, 8081), False, False
         self.draws, self.broken, self.views, self.stopped, self.layout = 0, {}, {}, False, layout
+        self.server = object()
 
     def view_for(self, name: str, *_settings: object) -> FakeView:
         """A fresh view per plugin."""
@@ -148,7 +149,7 @@ class FakeClearances:
         """Nothing to close."""
 
 
-def build(monkeypatch, *plugins: HuskyPlugin, robots=()) -> HuskyMonitor:
+def build(monkeypatch, *plugins: HuskyPlugin, robots=(), remote_port: int = 0) -> HuskyMonitor:
     """A monitor with these plugins (dependency order), built by its own `_build` without ROS or viser.
 
     Each robot in `robots` needs only `soft_stop()`.
@@ -162,11 +163,13 @@ def build(monkeypatch, *plugins: HuskyPlugin, robots=()) -> HuskyMonitor:
     monitor.get_logger, monitor.now, monitor.clock = (lambda: log), (lambda: clock[0]), clock
     monitor._ros_logger, monitor.console_log = log, ConsoleLog()
     monitor._config = SimpleNamespace(robots=(), enabled_plugins=(), viser_port=0, phone_port=0,
-                                      max_plugin_errors=MAX_ERRORS, shutdown_grace=0.5, tick_period=0.001,
+                                      remote_port=remote_port, max_plugin_errors=MAX_ERRORS, shutdown_grace=0.5,
+                                      tick_period=0.001,
                                       layout=Path("/nonexistent/husky_monitor/layout.json"))
     monitor._world, monitor._loaded, monitor._object_connections, monitor._tick_index = WorldState(), {}, {}, 0
     monitor._executor = SimpleNamespace(shutdown=lambda: None)
     monitor._kinematics, monitor._scene, monitor._snapshot, monitor._viz = None, Scene(), Scene(), None
+    monitor._remote = None
     monitor._timer, monitor._stop_reasons, monitor._undecodable, monitor._shut_down = FakeTimer(), {}, set(), False
     monitor._pump_ros = lambda: 0
     monitor._startup_started, monitor._startup_times = 0.0, {}
@@ -190,6 +193,40 @@ def test_a_plugin_reaches_what_it_uses_only_when_that_is_loaded(monkeypatch):
         ctx.require("absent")
     with pytest.raises(KeyError, match="did not declare"):
         monitor._loaded["other"].ctx.require("user")
+
+
+def test_the_remote_panel_starts_only_with_a_port_gated_by_the_full_simulation(monkeypatch):
+    """No port: none. A port: served with the world's gate, a warning says so, and it stops before the servers."""
+    started, order = [], []
+
+    class Served:
+        def __init__(self, remote, port, log):
+            started.append((remote._gate, port))
+
+        def stop(self) -> None:
+            order.append("remote")
+
+    monkeypatch.setattr(monitor_module, "RemoteServer", Served)
+    monkeypatch.setattr(monitor_module, "RemoteGui", lambda server, gate: SimpleNamespace(_gate=gate))
+    assert build(monkeypatch)._remote is None and not started
+
+    monitor = build(monkeypatch, remote_port=8098)
+    assert started == [(monitor._world.simulation_problem, 8098)]
+    assert "REMOTE PANEL ON at http://127.0.0.1:8098" in monitor.get_logger().text("warning")
+    monitor._viz.stop = lambda: order.append("servers")
+    monitor._release()
+    assert order == ["remote", "servers"]
+
+
+def test_a_taken_remote_port_fails_the_start_saying_which_parameter(monkeypatch):
+    """As the pages' ports: no monitor without the remote panel it was asked for."""
+    def taken(remote, port, log):
+        raise OSError(98, "Address already in use")
+
+    monkeypatch.setattr(monitor_module, "RemoteServer", taken)
+    monkeypatch.setattr(monitor_module, "RemoteGui", lambda server, gate: None)
+    with pytest.raises(RuntimeError, match="Port 8098 is taken .* remote_port:=<port>"):
+        build(monkeypatch, remote_port=8098)
 
 
 def ticks(monitor: HuskyMonitor, count: int = 1) -> None:

@@ -1,0 +1,6 @@
+#!/bin/bash
+# Guide Done, and its second press ("Skip?" / "Done?") when it asks.
+cd "$(dirname "$0")"
+./sr press "Assembly guide / Done" >/dev/null 2>&1 || { ./sr press "Assembly guide / Skip?" 2>/dev/null || ./sr press "Assembly guide / Done?"; exit; }
+timeout 0.7 tail -f /dev/null
+./sr press "Assembly guide / Skip?" 2>/dev/null || ./sr press "Assembly guide / Done?" 2>/dev/null || echo "done (one press)"
