@@ -20,6 +20,8 @@ needed to run the new monitor.
 | [fake_lab_test_manual.md](lab/fake_lab_test_manual.md) | The same test against three simulated robots, a fake Motive and the relay on one PC, isolated on Zenoh; known issues; `scripts/fake_lab/tmux.sh`. |
 | [real_lab_short_manual.md](lab/real_lab_short_manual.md) | The real-lab test, short: what runs where, the plain commands to start it (`scripts/lab_tmux.sh real` types them into tmux panes), the steps of the first three bars. |
 | [fake_lab_short_manual.md](lab/fake_lab_short_manual.md) | The fake-lab test, short: the plain commands on a laptop in its own domain, a scratch Drive, what differs from the lab. |
+| [insertion_demo_manual.md](lab/insertion_demo_manual.md) | The demo-hall setup: Cindy alone over an Ethernet cable, no mocap (`husky_fixed_base`), one bar in and out on demand with the `insertion_demo` plugin; `scripts/insertion_demo/tmux.sh`. |
+| [insertion_demo_sim_manual.md](lab/insertion_demo_sim_manual.md) | The demo's dry run: the same scripts and buttons against a simulated Cindy on one laptop, step by step with what to expect, the interruptions included; `scripts/insertion_demo/sim_tmux.sh`. |
 | [arm_sync_test_manual.md](lab/arm_sync_test_manual.md) | Cindy's two arms through the arm relay, on the real robot before `yh/dual_arm_sync` lands: starts, holds, speed sliders, stops and restarts with empty tools, then one bar. Builds on the short manual. |
 | [lab_tools_test_manual.md](lab/lab_tools_test_manual.md) | The operator's tools (the tool0 jog, the live plots, the relay's base offset, Check tool0, Rhino bar lines, the Exec plots, the compliant parts and more), tested in simulation and on a robot. |
 | [simulation_manual.md](lab/simulation_manual.md) | Simulated robots and mocap: one robot, several, realistic mocap, base experiments, every argument, what is not simulated. |
@@ -37,6 +39,7 @@ needed to run the new monitor.
 | [experiment_design_guide.md](experiments/experiment_design_guide.md), [experiment_report_guide.md](experiments/experiment_report_guide.md) | JG's Experiment Design Guide: how to plan, build and analyse an experiment, and how its generated reports are written. |
 | [base_exp_manual.md](experiments/base_exp_manual.md) | Base controller experiments: goal and hypotheses, the three experiments (robot model, model over conditions, controllers), how to run them and where the results are. |
 | [base_planner_manual.md](experiments/base_planner_manual.md) | Base planner experiments: goals, tasks, how attempts are recorded, collected and analysed. |
+| [cdfm_planner_sim_manual.md](experiments/cdfm_planner_sim_manual.md) | The CDFM planner in the fake lab with the Transfer workaround off: a bar loaded at the station, driven in and carried (draft: B20 only). |
 
 ## design/: how the code is built
 

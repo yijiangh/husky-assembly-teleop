@@ -86,7 +86,8 @@ The events: `session` (a monitor opened the run, new or continued), `settings` (
 changes), `take_settings` (another run's settings taken: from which, sim or real, what was taken, what not and why),
 `save_base` (a base offset kept: the action, robot, offset, live base and arm joints), `mark_done` / `reopen`, and per part
 `prompt`, `confirm`, `cancel`, `soft_stop`, `error`, `exec` (with the record file it wrote), `servo`, the planning
-events `plan`, `check_goal` and `check_tool0` with their numbers, and `manual_grip`: a gripper moved by hand at the run's
+events `plan`, `plan_failed` (a plan that found nothing: the planner, its tries and seconds, the reason), `check_goal`
+and `check_tool0` with their numbers, and `manual_grip`: a gripper moved by hand at the run's
 current step, refused or not, `source` saying which buttons: `exec` (the Exec panel's Open and Close, on their second
 press: the fingers before and after, how it ended, an `as_built` of phase `manual` either side) or `control` (the
 Control tab's Open, Close, Go and Reactivate: the fingers before, sent or refused; how it ended is not known). Once the

@@ -11,6 +11,7 @@ from planning_fixtures import ALICE, BELLE, CINDY, design_scene, movement, purge
 
 from husky_assembly_teleop.shared.assembly_planning import servo_route, tamp_route
 from husky_assembly_teleop.shared.assembly_planning.ik import ssik_unavailable
+from husky_assembly_teleop.shared.assembly_planning.joints import arm_joint_names
 from husky_assembly_teleop.shared.assembly_planning.servo_route import TWO_ROWS, plan_servo_step
 from husky_assembly_teleop.shared.motion_planner_contract import ServoAsk
 from scaffolding_assembly_core.geometry import Pose
@@ -161,8 +162,8 @@ def test_no_line_falls_back_to_one_sampling_search(purged, configs, mirrors, mon
 
     def sampling(_planner, state, **options):
         calls.append(options)
-        rows = [[float(state.robot_configuration[name]) for name in options["goal_conf"]],
-                [float(options["goal_conf"][name]) for name in options["goal_conf"]]]
+        goal = dict(zip((*arm_joint_names("left_ur_arm"), *arm_joint_names("right_ur_arm")), options["goal_conf"]))
+        rows = [[float(state.robot_configuration[name]) for name in goal], [float(goal[name]) for name in goal]]
         return rows, {}
 
     monkeypatch.setattr(servo_route, "plan_constrained_dual_arm_linear", lambda *_args, **_options: None)
