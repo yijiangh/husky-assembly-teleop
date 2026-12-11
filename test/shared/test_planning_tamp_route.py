@@ -29,7 +29,7 @@ from husky_assembly_teleop.shared.assembly_planning.route_search import FreeSear
 from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
-from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _off_station
+from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR, _mate_note, _off_station
 from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
 from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
@@ -569,6 +569,19 @@ def test_the_saved_carrys_station_is_compared_where_the_build_stands():
     assert _off_station(carry, Pose((0.5, -2.0, 0.0))) == [], "the build as authored"
 
 
+def test_a_goal_touching_the_pending_mate_names_the_parts_that_overlap():
+    """The pairs tamp reports go into the reason in process ids, three at most; any other failure adds nothing."""
+    terms = lambda pairs: [tuple(side.replace("a200-0806", "cindy") for side in pair) for pair in pairs]  # noqa: E731
+    info = {"failure_reason": "goal_touches_pending_mate",
+            "strict_contacts": {"allowances_removed": 4, "goal_hits": [["bars/B20/joint_1", "bars/B12/joint_3"]]}}
+    assert _mate_note(info, terms) == ": at the goal bars/B20/joint_1 with bars/B12/joint_3 overlap"
+    info["strict_contacts"]["goal_hits"] = [["robots/a200-0806/tool", f"bars/B{index}"] for index in range(5)]
+    assert _mate_note(info, terms) == (": at the goal robots/cindy/tool with bars/B0; robots/cindy/tool with bars/B1; "
+                                       "robots/cindy/tool with bars/B2 and 2 more overlap")
+    assert _mate_note({"failure_reason": "birrt_failed", "strict_contacts": {"allowances_removed": 4}}, terms) == ""
+    assert _mate_note({"failure_reason": "birrt_failed"}, terms) == ""
+
+
 @pytest.mark.slow
 def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch, tmp_path):
     """The bar's saved carry is the roadmap plan's seed, on several workers with a local scene folder.
@@ -682,6 +695,44 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
 
 
 @pytest.mark.slow
+def test_a_goal_refused_for_the_pending_mate_is_backed_off_along_the_insert(purged, configs, mirrors, monkeypatch):
+    """After tamp refuses the goal because the mate's halves overlap there, the next try ends 1 mm before it."""
+    calls = []
+
+    def plan(_planner, state, **options):
+        calls.append(options)
+        if len(calls) == 1:
+            return None, {"failure_reason": "goal_touches_pending_mate",
+                          "strict_contacts": {"goal_hits": [["bars/B20", "bars/B12"]]}}
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    this = step(purged, "B20_J_transfer")
+    route = plan_movement(_cindys(mirrors), purged, this, design_scene(purged, "B20_J_transfer"), configs,
+                          search=FreeSearch(), log=lambda _line: None)
+    assert route.ok and route.attempts == 2 and calls[0]["goal_conf"] != calls[1]["goal_conf"]
+    assert any("1 mm before its target on the insert's line" in warning for warning in route.warnings)
+    # * As the guide plans: with the goal it checked first. The backed-off goal is solved all the same.
+    checked, first = dict(zip(HELD_JOINTS, calls[0]["goal_conf"])), list(calls[1]["goal_conf"])
+    calls.clear()
+    given = plan_movement(_cindys(mirrors), purged, this, design_scene(purged, "B20_J_transfer"), configs,
+                          search=FreeSearch(), goal_joints=checked, log=lambda _line: None)
+    assert given.ok and given.attempts == 2 and list(calls[0]["goal_conf"]) == list(checked.values())
+    assert calls[1]["goal_conf"] == pytest.approx(first, abs=1e-6)
+    spec = classify(purged.process, this.action, this.movement)
+    ids = [each.id for each in this.action.movements]
+    insert = classify(purged.process, this.action, this.action.movements[ids.index(this.movement.id) + 1])
+    ends = {part.flange: part.target for part in insert.arms}
+    for part in spec.arms:
+        # * Each flange's goal sits 1 mm from its target, on the far side from the insert's end; the path ends on it.
+        back = np.subtract(route.goals[part.flange].position, part.target.position)
+        line = np.subtract(part.target.position, ends[part.flange].position)
+        assert np.linalg.norm(back) == pytest.approx(tamp_route.MATE_BACK_OFF, abs=1e-9)
+        assert np.dot(back, line) == pytest.approx(np.linalg.norm(back) * np.linalg.norm(line), rel=1e-6)
+        assert route.end_error[part.flange][0] < 2e-4
+
+
+@pytest.mark.slow
 def test_the_prm_planner_gets_no_margins(purged, configs, mirrors, monkeypatch, tmp_path):
     """The roadmap checks contact only: it is not handed the search's margins."""
     _roadmap(purged, tmp_path)
@@ -701,6 +752,10 @@ def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors,
     assert [call["random_seed"] for call in calls] == [0, 9973, 2 * 9973]
     assert not any("backend" in call or "prm_options" in call or "seed_path" in call for call in calls)
     assert route.result.reason.endswith("(tamp: birrt_failed) (3 tries of 120 s)")
+    hits = {"allowances_removed": 2, "goal_hits": [["bars/B20", "bars/B12"]]}
+    route, _calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(),
+                                   (None, {"failure_reason": "goal_touches_pending_mate", "strict_contacts": hits}))
+    assert "(tamp: goal_touches_pending_mate: at the goal bars/B20 with bars/B12 overlap)" in route.result.reason
 
 
 @pytest.mark.slow
