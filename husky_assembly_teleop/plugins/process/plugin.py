@@ -40,7 +40,8 @@ jump, or scroll it a page with ▲ ▼ until the selection changes. The selected
 kind, the selected one ringed: click one to select it.
 Each row shows the mark the run gives its action (`request_marks`: pending, done, done with its end assumed). After a
 Live IK or a plan, the action's later movements are drawn with the joints found, on the live base they were found at,
-and the panel turns to the target of the movement they are for (`request_carry`); the drawing only.
+and the panel turns to the target of the movement they are for (`request_carry`); the drawing only. With the
+workaround off, an action whose bar has a saved carry is drawn with it under those (`request_saved_carry`, the guide's).
 
 Process folders are given relative to the Drive root (`drive.py`), e.g. "data_design_study/<process>", or absolute;
 the Folder list holds the ones found two levels below the root when the monitor starts (`process_folders`), and the
@@ -60,7 +61,7 @@ from dataclasses import replace
 from html import escape
 from pathlib import Path
 
-from typing import TYPE_CHECKING, Mapping
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 from async_timeout import timeout
 import numpy as np
@@ -285,10 +286,11 @@ class ProcessPlugin(HuskyPlugin):
         self.scene_shows: tuple[str, str] | None = None
         # What `selection` last returned, kept while nothing in it changes.
         self._selection: Selection | None = None
-        #: Each action's mark in its row, by action id (`request_marks`); and the joints carried forward
-        #: (`request_carry`). Both cleared when a process loads.
+        #: Each action's mark in its row, by action id (`request_marks`); the joints carried forward
+        #: (`request_carry`); each action's saved carry (`request_saved_carry`). All cleared when a process loads.
         self._marks: dict[str, str] = {}
         self._carry: Carry | None = None
+        self._saved_carries: dict[str, tuple[Carry, ...]] = {}
 
     # --- --- --- --- --- WHAT OTHER PLUGINS READ --- --- --- --- ---
 
@@ -639,6 +641,11 @@ class ProcessPlugin(HuskyPlugin):
             self.at_target = True
         self._stale = True
 
+    def request_saved_carry(self, action_id: str, carries: Sequence[Carry]) -> None:
+        """Draw an action's movements with its bar's saved carry (`ProcessContract.request_saved_carry`)."""
+        self._saved_carries[action_id] = tuple(carries)
+        self._stale = True
+
     def request_show(self, at_target: bool) -> None:
         """Draw the selected movement at its target or its start (`ProcessContract.request_show`)."""
         self._set_at_target(at_target)
@@ -897,7 +904,7 @@ class ProcessPlugin(HuskyPlugin):
         self._placed = process
         self._set_box(IDENTITY)
         self.process, self.index = process, 0
-        self._marks, self._carry = {}, None
+        self._marks, self._carry, self._saved_carries = {}, None, {}
         self._show()
         self._obstacles = process_obstacles(process)
 
@@ -1047,8 +1054,8 @@ class ProcessPlugin(HuskyPlugin):
             return
         try:
             joints = joints_at(self._shown, action.id, movement.id, self.at_target, self._assumed)
-            carry, state = self._carry, movement.start
-            if self._carry_applies(action, movement):
+            state = movement.start
+            for carry in self._carries_at(action, movement):
                 joints[carry.robot] = {**joints.get(carry.robot, {}), **carry.joints}
                 state = _with_base(state, carry.robot, carry.base)
             # * Left out of collision checks, the Rhino obstacles are drawn by the overlay, not the runtime.
@@ -1089,21 +1096,26 @@ class ProcessPlugin(HuskyPlugin):
                             else rgb(OK) if mark == MARK_DONE else rgb(NONE))
     # ! Keep every row one line tall (`_one_line`) and the chip set fixed, so nothing shifts between steps.
 
-    def _carry_applies(self, action: Action, movement: Movement) -> bool:
-        """Whether the carried joints show at this movement of `action`.
+    def _carries_at(self, action: Action, movement: Movement) -> list[Carry]:
+        """The carries drawn at this movement of `action`, in order: its saved carry's, then the one found live."""
+        saved = () if self.transfer_as_free else self._saved_carries.get(action.id, ())
+        return [carry for carry in (*saved, self._carry) if self._carry_applies(carry, action, movement)]
+
+    def _carry_applies(self, carry: Carry | None, action: Action, movement: Movement) -> bool:
+        """Whether a carry's joints show at this movement of `action`.
 
         They do at the carry's movement shown at its target, and at every later movement of the action shown at its
         start, or at its target when that names no joints for the carry's robot: a later movement's own target joints
         stay, on the base they were authored for.
 
         Args:
+            carry: The carry, or None.
             action: The action as shown (`as_run`).
             movement: One of its movements.
 
         Returns:
             bool: Whether to draw the carry's robot at its joints here.
         """
-        carry = self._carry
         if carry is None or carry.action_id != action.id:
             return False
         shown = [each.id for each in action.movements]
@@ -1332,8 +1344,8 @@ class ProcessPlugin(HuskyPlugin):
             carries += (chip("showing target", NONE, "The robots are drawn at this movement's target.") if target
                         else chip("no target: start", BUSY, "No target authored: it ends where the next movement "
                                                             "starts, so its start is drawn."))
-        if self._carry_applies(action, movement):
-            carry = self._carry
+        if drawn := self._carries_at(action, movement):
+            carry = drawn[-1]
             found = "joints and base" if carry.base is not None else "joints"
             title = f"{escape(carry.robot)} drawn at the {found} found for {escape(carry.movement_id)}'s end"
             carries += chip(f"joints from {escape(carry.source)}", BUSY, title)

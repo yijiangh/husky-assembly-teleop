@@ -26,10 +26,15 @@ from husky_assembly_teleop.shared.assembly_planning.movement import Routine, cla
 from husky_assembly_teleop.shared.assembly_planning.process_steps import loaded_process
 from husky_assembly_teleop.shared.assembly_planning.route_result import aims_at_line, line_goal, pose_error
 from husky_assembly_teleop.shared.assembly_planning.route_search import FreeSearch
+from husky_assembly_teleop.shared.assembly_planning.scene_for import scene_for
 from husky_assembly_teleop.shared.assembly_planning.search_tree import GOAL_TREE, START_TREE, SearchTree
 from husky_assembly_teleop.shared.assembly_planning.tamp_route import check_goal, plan_movement
+from husky_assembly_teleop.shared.assembly_planning.tamp_route import TAMP_FLOOR
+from husky_assembly_teleop.shared.planner.plan_margins import ARM_PLAN_MARGINS
 from husky_assembly_teleop.shared.planner.rrt_connect import MAX_ITERATIONS, RESTARTS
+from husky_assembly_teleop.world.clearance import ARM_MOVE, FLOOR_PLAN_DISTANCE
 from husky_assembly_teleop.world.kinematics import stow_joints
+from husky_assembly_teleop.world.lab import floor_id
 from scaffolding_assembly_core.geometry import Pose, box_geometry
 from scaffolding_assembly_core.ids import robot_id
 from scaffolding_assembly_core.kinematics import link_pose
@@ -406,6 +411,17 @@ def test_held_transfers_round_their_corners_and_say_how():
         "; corners not rounded in 41 s (no valid rounding in 6 re-solves): the arms stop at them")
 
 
+def test_held_transfers_are_checked_between_their_waypoints_and_keep_an_arm_plans_margins():
+    """A held path is checked between its waypoints by tamp; its margins are an arm plan's, tamp's floor slab too."""
+    assert tamp_route.HELD["dense_check_step_deg"] == 0.1
+    held, arm = tamp_route.HELD_PLAN_MARGINS, ARM_PLAN_MARGINS
+    assert held.default == arm.default == ARM_MOVE.plan and held.clamps == ()
+    bar, link = "process/bars/B20", f"{CINDY_ID}/left_ur_arm_forearm_link"
+    for floor in (floor_id("obstacles"), TAMP_FLOOR):
+        assert held.usual(floor, bar) == held.usual(link, floor) == FLOOR_PLAN_DISTANCE
+    assert held.usual(link, bar) == arm.default and held.describe() == arm.describe()
+
+
 def test_free_search_gives_tamp_its_three_settings():
     """The time, the iterations and the joint step go to tamp; the tries and the swept check are the route's own."""
     asked = FreeSearch(7.0, 9, 0.05, tries=2, swept_check=False).tamp()
@@ -571,13 +587,110 @@ def test_a_saved_carry_seeds_the_prm_plan(purged, configs, mirrors, monkeypatch,
 
 
 @pytest.mark.slow
+def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, mirrors, monkeypatch, tmp_path):
+    """With a saved carry the goal's IK is solved next to the carry's end, and tamp gets the carry to use again."""
+    start = design_scene(purged, "B20_J_transfer").robots[CINDY_ID].joints
+    action, transfer = movement(purged, "B20_J_transfer")
+    end = {name: value + 0.01 for name, value in transfer.target.robots[action.robot].joints.items()}
+    path = _saved_carry(purged, tmp_path, [start, end])
+    references, solve = [], tamp_route.solve_ik
+
+    def solve_ik(*args, reference=None, **options):
+        references.append(reference)
+        return solve(*args, reference=reference, **options)
+
+    monkeypatch.setattr(tamp_route, "solve_ik", solve_ik)
+    route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(roadmap_root=str(tmp_path)))
+    assert route.ok and not any("backend" in call or "prm_options" in call for call in calls)
+    assert [references[0][name] for name in HELD_JOINTS] == pytest.approx(path[-1])
+    assert np.allclose(calls[0]["seed_path"], path), "the saved carry's rows, for tamp to solve again and repair"
+
+
+def test_a_found_paths_note_says_how_the_saved_carry_served():
+    """Used again, repaired between two of its rows, or not used with tamp's reason; nothing without a carry."""
+    assert tamp_route._seed_note({}) == ""
+    assert tamp_route._seed_note({"seed_reuse": {"outcome": "reused"}}) == (
+        ", the saved carry solved again for this base")
+    repaired = {"seed_reuse": {"outcome": "repaired", "cut": [120, 135], "rows": 166}}
+    assert tamp_route._seed_note(repaired) == ", the saved carry repaired between its rows 120 and 135 of 166"
+    unused = {"seed_reuse": {"outcome": "none", "why": "the repair found no way across the cut in its time"}}
+    assert tamp_route._seed_note(unused) == (
+        ", searched anew (saved carry not used: the repair found no way across the cut in its time)")
+
+
+@pytest.mark.slow
+def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, configs, mirrors, monkeypatch):
+    """The search is given an arm plan's margins, clamped at its ends, for the world tamp plans in.
+
+    A pair closer at the start or the goal keeps less, so neither end is refused; a tool keeps half a millimetre from
+    its own arm; the bar against the tools that hold it is no pair at all.
+    """
+    mirror, kept = _cindys(mirrors), {}
+
+    def plan(_planner, state, **options):
+        goal = options["goal_conf"]
+        start = [float(state.robot_configuration[name]) for name in HELD_JOINTS]
+        # As tamp asks: with the world it searches in, here the monitor's own, and its twelve joint names.
+        kept.update(options["search_margins"](mirror, list(HELD_JOINTS)), start=start, goal=goal,
+                    dense=options["dense_check_step_deg"])
+        return [start, [float(value) for value in goal]], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    # * A margin wide enough that B20's ends have pairs inside it (5 cm: each wrist and its tool).
+    wider = 0.05
+    monkeypatch.setattr(tamp_route, "HELD_PLAN_MARGINS", replace(tamp_route.HELD_PLAN_MARGINS, default=wider))
+    lines = []
+    route = plan_movement(mirror, purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"),
+                          configs, log=lines.append)
+    assert route.ok and kept["dense"] == 0.1 and kept["margin"] == wider and "self_margin" not in kept
+    scene = scene_for(purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"), configs).scene
+    mirror.sync(scene)
+    wide = mirror.search_check(HELD_JOINTS, wider)
+    close = {frozenset(pair): distance for end in ("start", "goal")
+             for pair, distance in wide.distances(kept[end]).items()}
+    # Every pair closer than the margin at an end is clamped below what it has there, never refused; a tool against
+    # a link of its own arm keeps half a millimetre, at an end or on the way.
+    own = {pair for pair in close if any(part.startswith("tools/") for part in pair)
+           and len({part.rsplit("/", 1)[-1][:len("right_ur")] for part in pair}) == 1}
+    assert own and len(close) > len(own)
+    assert all(kept["pair_margins"][pair] < distance or distance == 0.0 for pair, distance in close.items())
+    assert all(kept["pair_margins"][pair] == tamp_route.OWN_ARM_MARGIN for pair in own)
+    assert all(0.0 < kept["pair_margins"][pair] for pair, distance in close.items() if pair not in own and distance)
+    for side in ("left", "right"):
+        tool, link = f"tools/a200-{CINDY}/{side}_ur_arm", f"{CINDY_ID}/{side}_ur_arm_forearm_link"
+        assert kept["pair_margins"][frozenset((tool, link))] == tamp_route.OWN_ARM_MARGIN
+    check = mirror.search_check(HELD_JOINTS, kept["margin"], pair_margins=kept["pair_margins"])
+    assert check(kept["start"]) is None and check(kept["goal"]) is None
+    # The same ends are refused without the clamps.
+    assert wide(kept["start"]) is not None or wide(kept["goal"]) is not None
+    # The held bar and the tools that hold it are never measured against each other.
+    bar = "process/bars/B20"
+    pairs = {frozenset(names) for *_parts, names, _margin in check._pairs}
+    assert any(bar in pair for pair in pairs)
+    assert not any(bar in pair and any(part.startswith("tools/") for part in pair) for pair in pairs)
+    assert any("keeps only" in line and tamp_route.OWN_ARM_NOTE in line for line in lines)
+    mirror.sync(scene)
+
+
+@pytest.mark.slow
+def test_the_prm_planner_gets_no_margins(purged, configs, mirrors, monkeypatch, tmp_path):
+    """The roadmap checks contact only: it is not handed the search's margins."""
+    _roadmap(purged, tmp_path)
+    route, calls = _held_transfer(purged, configs, mirrors, monkeypatch,
+                                  FreeSearch(cdfm_planner="prm", roadmap_root=str(tmp_path)))
+    assert route.ok and "search_margins" not in calls[0]
+    route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch())
+    assert route.ok and callable(calls[0]["search_margins"])
+
+
+@pytest.mark.slow
 def test_the_birrt_planner_searches_three_seeded_tries(purged, configs, mirrors, monkeypatch):
     """The default planner: three tries of tamp's search, no backend asked, seeded apart; the reason names them."""
     route, calls = _held_transfer(purged, configs, mirrors, monkeypatch, FreeSearch(),
                                   (None, {"failure_reason": "birrt_failed"}))
     assert not route.ok and route.planner == "tamp.plan_constrained_dual_arm" and route.attempts == 3
     assert [call["random_seed"] for call in calls] == [0, 9973, 2 * 9973]
-    assert not any("backend" in call or "prm_options" in call for call in calls)
+    assert not any("backend" in call or "prm_options" in call or "seed_path" in call for call in calls)
     assert route.result.reason.endswith("(tamp: birrt_failed) (3 tries of 120 s)")
 
 

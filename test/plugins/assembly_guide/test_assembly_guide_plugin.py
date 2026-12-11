@@ -19,7 +19,8 @@ from robot_lab import FakeRun, RobotLab
 from husky_assembly_teleop.shared.process_scene.live_scene import SceneNotShown
 from husky_assembly_teleop.plugins.assembly_guide import plugin as guide_module
 from husky_assembly_teleop.plugins.assembly_guide.parts import DRIVE, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, \
-    PARK, RETREAT
+    PARK, RETREAT, WIGGLE
+from husky_assembly_teleop.shared.base_wiggle.store import Holding
 from husky_assembly_teleop.world.checks import INFO, WARN
 from husky_assembly_teleop.plugins.assembly_guide.plugin import AUTO, AUTO_PLAN_TRIES, GOD, OFF, PREPARE_ZERO, REDO, \
     SAVE_BASE, AssemblyGuidePlugin, simulation_problem
@@ -38,7 +39,7 @@ from husky_assembly_teleop.plugins.arm_planner.planner import ArmPath
 from husky_assembly_teleop.shared.planner.plan import Plan
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
-from husky_assembly_teleop.shared.process_contract import Selection, offset_drive, offset_target
+from husky_assembly_teleop.shared.process_contract import Carry, Selection, offset_drive, offset_target
 from husky_assembly_teleop.shared.runs.runs import DONE
 from husky_assembly_teleop.world.checks import BAD, Check
 from scaffolding_assembly_core.geometry import Pose
@@ -65,13 +66,17 @@ class Process:
         """Select `movement`."""
         self.authored, self.shown = loaded.process, as_run(loaded.process, True)
         self.movements = list(self.authored.movements())
-        self.base_offsets, self.saves = {}, []
+        self.base_offsets, self.saves, self.saved_carries = {}, [], []
         self.at_target = False
         self.request_select(next(index for index, (_a, m) in enumerate(self.movements) if m.id == movement))
 
     def request_show(self, at_target: bool) -> None:
         """Draw at the target or the start."""
         self.at_target = at_target
+
+    def request_saved_carry(self, action_id, carries) -> None:
+        """Keep what the panel is asked to draw."""
+        self.saved_carries.append((action_id, tuple(carries)))
 
     def drive_target(self, action_id, rhino):
         """The contract's rule, on the base offsets (`ProcessContract.base_offsets`)."""
@@ -2050,9 +2055,10 @@ class Replan:
 
     made: list = []
 
-    def __init__(self, _root, _process, action, station, loading_class):
+    def __init__(self, _root, _process, action, station, loading_class, planner="prm"):
         """Not started."""
         self.bar, self.action, self.station, self.loading_class = action.split("_")[0], action, station, loading_class
+        self.planner = planner
         self.target, self.log_file, self.last, self.seconds = Path("carry.json"), Path("replan.log"), "", 120.0
         self.running, self.code, self.result = False, None, None
         Replan.made.append(self)
@@ -2088,7 +2094,7 @@ def carried(monkeypatch) -> tuple[Guide, dict]:
     """
     saved = {"B20_J": "horizontal"}
 
-    def read(_root, _process, action):
+    def read(_root, _process, action, _planner="prm"):
         if action not in saved:
             raise Refused(f"no saved carry for {action}")
         return SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), None, (0.0,) * 7, saved[action])
@@ -2126,9 +2132,35 @@ def test_loading_pose_shows_only_for_an_action_that_carries_its_bar(monkeypatch)
     asyncio.run(shown())
 
 
+def test_the_process_panel_draws_the_shown_action_with_its_saved_carry(monkeypatch):
+    """Its first row from the travel to load's end, its last from the transfer's; given again only once read again."""
+    lab, _saved = carried(monkeypatch)
+    rows = {"B20_J": ((0.1,), (0.15,), (0.2,))}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), ("joint",), rows[action], None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+
+    async def walk():
+        await lab.ticks()
+        assert lab.process.saved_carries == [("B20_J", (
+            Carry("B20_J", "B20_J_load", "robots/cindy", {"joint": 0.1}, "saved carry"),
+            Carry("B20_J", "B20_J_transfer", "robots/cindy", {"joint": 0.2}, "saved carry")))], "once"
+        del rows["B20_J"]
+        lab.guide._saved_carry(lab.ctx, "B20_J", again=True)
+        await lab.ticks()
+        assert lab.process.saved_carries[1:] == [("B20_J", ())], "none any more: drawn as authored"
+
+    asyncio.run(walk())
+
+
 def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_the_carry_found(monkeypatch):
-    """The second press starts the planning for the class picked; a carry found is read again and said; Stop ends it."""
+    """The second press plans for the class picked, with the run's planner; a carry found is read again and said."""
     lab, saved = carried(monkeypatch)
+    lab.run.request_settings(plan_cdfm_planner="birrt")
 
     async def walk():
         await lab.ticks()
@@ -2138,11 +2170,13 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert not Replan.made[-1].running and lab.guide._replan is None, "the first press only asks"
         assert lab.guide._carry_plan.label == "Plan carry again?"
         assert "replaces carry.json" in lab.guide.refusal(lab.ctx.t).detail
+        assert "with the BiRRT: up to 3 min" in lab.guide.refusal(lab.ctx.t).detail
         lab.ctx.t += 0.5
         lab.guide.plan_carry(lab.ctx)
         await lab.ticks()
         job = lab.guide._replan
         assert job.running and (job.action, job.loading_class, job.station) == ("B20_J", "back", (3.0, 0.5, 0.0))
+        assert job.planner == "birrt"
         assert lab.guide._carry_plan.disabled and not lab.guide._carry_stop.disabled
         assert "planning B20" in lab.guide._carry_line.content and "2:00" in lab.guide._carry_line.content
         # * While it plans, another press is refused.
@@ -2155,6 +2189,90 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert "class back" in lab.guide._carry_line.content and lab.guide._carry_stop.disabled
         assert [fields["data"]["event"] for _event, fields in lab.run.records][-2:] == [
             "carry_replan_started", "carry_replan_saved"]
+
+    asyncio.run(walk())
+
+
+async def at_once(function, *args, **kwargs):
+    """`run_in_thread` in place: the turn's check answers within the tick, however busy the machine."""
+    return function(*args, **kwargs)
+
+
+class Wiggles:
+    """The wiggle plugin: a wiggle ends at once with `outcome`; one done holds from then on."""
+
+    def __init__(self, outcome: str = "done → 20261207_180000_wiggle_sim"):
+        """No wiggle yet."""
+        self.outcome, self.calls, self.measured = outcome, [], False
+
+    def holding(self, _ctx, _serial):
+        """It holds once a wiggle was done."""
+        wiggle = SimpleNamespace(estimate=SimpleNamespace(text="turning centre -5.0 cm"))
+        return Holding(wiggle, "") if self.measured else Holding(None, "no wiggle stored")
+
+    async def wiggle(self, _ctx, serial, unknown_robots=()):
+        """End at once with the outcome given."""
+        self.calls.append(serial)
+        self.measured = self.outcome.startswith("done")
+        return SimpleNamespace(outcome=self.outcome, estimate=SimpleNamespace(text="turning centre -5.0 cm"))
+
+
+def test_the_wiggle_comes_after_the_travel_to_load_and_turns_on_go_once_its_turn_is_clear(monkeypatch):
+    """Before the bar goes on: a turn not clear fails at Prepare, nothing sent; clear, Go wiggles, and it is done."""
+    lab, _saved = carried(monkeypatch)
+    wiggles = lab.ctx.plugins["base_wiggle"] = Wiggles()
+    blocked = ["the turn comes within 25 cm of wall"]
+    monkeypatch.setattr(guide_module, "sweep_problem", lambda *_args: blocked[0] if blocked else "")
+    monkeypatch.setattr(lab.ctx, "run_in_thread", at_once)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        index = next(index for index, part in enumerate(guide.parts) if part.action == "B20_J" and part.kind == WIGGLE)
+        assert guide.parts[index - 1].routine is Routine.FREE_TO_LOAD and guide.parts[index + 1].kind == HAND
+        guide._done.update(range(guide._action_span("B20_J")[0], index))  # * the drive and the travel to load
+        guide._show(lab.ctx, index, select=False)
+        await lab.ticks()
+        assert "no wiggle stored" in guide.kinds[WIGGLE].live(lab.ctx, guide.part)[0].detail
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        outcome = guide.procedure.outcome
+        assert outcome.level == BAD and "no wiggle here: the turn comes within 25 cm of wall" in outcome.detail
+        assert wiggles.calls == [] and not guide.is_done(lab.ctx, guide.part, index)
+        blocked.clear()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert guide.procedure.prompt.startswith("Wiggle cindy (0806)") and wiggles.calls == []
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert wiggles.calls == [CINDY] and guide.procedure.outcome.label == "done"
+        assert guide.is_done(lab.ctx, guide.part, index)
+        assert guide.kinds[WIGGLE].live(lab.ctx, guide.part)[0].label == "wiggled"
+
+    asyncio.run(walk())
+
+
+def test_a_wiggle_that_measures_nothing_fails_its_part(monkeypatch):
+    """A wiggle stopped short fails the part with its outcome: the drive with the bar would have no turning centre."""
+    lab, _saved = carried(monkeypatch)
+    lab.ctx.plugins["base_wiggle"] = Wiggles("aborted: mocap lost")
+    monkeypatch.setattr(guide_module, "sweep_problem", lambda *_args: "")
+    monkeypatch.setattr(lab.ctx, "run_in_thread", at_once)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        index = next(index for index, part in enumerate(guide.parts) if part.kind == WIGGLE)
+        guide._done.update(range(guide._action_span("B20_J")[0], index))
+        guide._show(lab.ctx, index, select=False)
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        outcome = guide.procedure.outcome
+        assert outcome.level == BAD and "the wiggle ended aborted: mocap lost" in outcome.detail
+        assert not guide.is_done(lab.ctx, guide.part, index)
 
     asyncio.run(walk())
 

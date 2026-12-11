@@ -30,7 +30,7 @@ from ...ui.second_press import SecondPress, show_waiting
 from ...ui.style import CURRENT, NONE, SECTION_CTRL, block, section, values, wrapped
 from ...world.checks import GOOD, PENDING, Check
 from .parts import (DRIVE, DRIVE_ARRIVED, DRIVE_YAW_ARRIVED, GRIPPER, HAND, INSERT, MARK, MOVE, PARK, REFUSED,
-                    RETREAT, SERVO, GuidePart, floor_pose)
+                    RETREAT, SERVO, WIGGLE, GuidePart, floor_pose)
 
 if TYPE_CHECKING:
     from ...plugin_api.context import PluginContext
@@ -220,6 +220,38 @@ class ParkKind(DriveKind):
         stowed = self.guide.stowed(ctx, part)
         return [Check("stowed", GOOD, "Every arm is at its stow joints") if stowed else
                 Check("not stowed", PENDING, "The arms are away from their stow joints"), *super().live(ctx, part)]
+
+
+class WiggleKind(Kind):
+    """The wiggle at the loading station: a turn on the spot in the loading posture, through `base_wiggle`."""
+
+    name = WIGGLE
+    goal = "Measure the turning centre in the loading posture, for the drive with the bar."
+    todo = ("Prepare: checks the turn where the robot stands, then asks.",
+            "Go: the robot turns ±45° on the spot and back, arms still (about 14 s); the drive with the bar plans "
+            "with what it measures.",
+            "Done: next part. Every drive with a bar gets a fresh wiggle, even while an earlier one holds.",
+            "To fix by hand: the Base wiggle panel › Start twice; then Done.")
+    look_for = ("Nothing within reach of the turning robot and its arms.", E_STOP)
+
+    def build(self, ctx: PluginContext, gui: viser.GuiApi) -> None:
+        """The last wiggle's measure."""
+        self._measured = gui.add_html("")
+
+    def show(self, ctx: PluginContext, part: GuidePart) -> None:
+        """What the robot's last wiggle measured."""
+        holding = self.guide.wiggle_holding(ctx, part)
+        estimate = holding.wiggle.estimate if holding is not None and holding.wiggle is not None else None
+        self._measured.content = block(values(escape(f"last wiggle  {estimate.text if estimate else '—'}")))
+
+    def live(self, ctx: PluginContext, part: GuidePart) -> list[Check]:
+        """Whether a wiggle holds for the arms as they are."""
+        holding = self.guide.wiggle_holding(ctx, part)
+        if holding is None:
+            return []
+        if holding.holds:
+            return [Check("wiggled", GOOD, "A wiggle in this arm pose holds: the drive with the bar uses it")]
+        return [Check("no wiggle", PENDING, f"No wiggle holds: {holding.problem}")]
 
 
 class MoveKind(Kind):
@@ -639,5 +671,5 @@ class RefusedKind(Kind):
 
 
 #: Every kind, in the order their folders are built.
-KINDS = (DriveKind, ParkKind, MoveKind, HandKind, ServoKind, InsertKind, RetreatKind, GripperKind, MarkKind,
-         RefusedKind)
+KINDS = (DriveKind, ParkKind, WiggleKind, MoveKind, HandKind, ServoKind, InsertKind, RetreatKind, GripperKind,
+         MarkKind, RefusedKind)

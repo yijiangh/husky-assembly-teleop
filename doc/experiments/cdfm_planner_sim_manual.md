@@ -70,7 +70,7 @@ The `mkdir` gives the as-built record its folder in the scratch Drive. Without i
 - [ ] Assembly › folder **Advanced planning** (scroll down, open it) › list [CDFM planner]: reads `prm`, the default;
       [Roadmap root]: empty (the Drive's `data_experiment/cdfm_planner_benchmark`, here the scratch copy of 1)
   - A run that saved `birrt` keeps it: choose `prm`.
-  - The guide plans with these settings too. `birrt` is the other planner; it does not use the saved carry's path.
+  - The guide plans with these settings too. `birrt` is the other planner; it uses the saved carry again, solved for where the robot stands and repaired where it fails here, and searches from nothing only when that gives no path.
 - [ ] tab **Assembly guide**: in the second row of tabs at the top of the side panel, under **Assembly**
       (`Assembly guide`, `Control`, `Doc`). Every button of part 4 is in this tab, none in Assembly.
   - **Expect:** `B20_J · part ... of 13`, and under THE ACTION'S PARTS the thirteen parts of the table in 0, the first

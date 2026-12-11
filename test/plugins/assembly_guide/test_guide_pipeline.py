@@ -93,6 +93,9 @@ class Process:
         """Keep it."""
         self.carries.append(carry)
 
+    def request_saved_carry(self, action_id, carries):
+        """Nothing to draw."""
+
     def request_show(self, at_target):
         """Nothing to draw."""
 

@@ -22,6 +22,7 @@ from dataclasses import replace
 from functools import partial
 from html import escape
 from pathlib import Path
+from typing import Collection
 
 import viser
 
@@ -203,6 +204,18 @@ class BaseWigglePlugin(HuskyPlugin):
         return folder
 
     # --- --- --- --- --- CONTRACT --- --- --- --- ---
+
+    async def wiggle(self, ctx: PluginContext, serial: str, unknown_robots: Collection[str] = ()) -> WiggleRun:
+        """Check the turn, run the default wiggle and store it, for another plugin (`BaseWiggleContract`)."""
+        run = WiggleRun(serial, WiggleSettings())
+        try:
+            if problem := await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, serial, run.settings):
+                run.outcome = f"not sent: {problem}"
+                return run
+            await run_wiggle(ctx, run, unknown_robots)
+        finally:
+            self._keep(ctx, run)
+        return run
 
     def holding(self, ctx: PluginContext, serial: str) -> Holding:
         """Whether robot `serial`'s newest wiggle holds now, for its arms as the scene has them (`store.holding`)."""

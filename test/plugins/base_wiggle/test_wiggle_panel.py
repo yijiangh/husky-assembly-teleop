@@ -157,6 +157,24 @@ def test_the_contract_says_whether_the_wiggle_holds_for_the_arms_now(wiggle_lab,
     assert contract.holding(lab.ctx, SERIAL).problem == "left_ur_arm not measured now"
 
 
+def test_another_plugin_wiggles_through_the_contract_and_the_run_is_stored(wiggle_lab, tmp_path, monkeypatch):
+    """`wiggle` checks the turn first: not clear, nothing is sent; clear, it runs and is stored and saved as Start's."""
+    lab = wiggle_lab(centre=-0.05)
+    plugin, _start = open_panel(lab, tmp_path, monkeypatch, TOO_CLOSE, "")
+    contract: BaseWiggleContract = plugin
+
+    async def scenario():
+        refused = await contract.wiggle(lab.ctx, SERIAL)
+        sent = len(twists(lab))
+        return refused, sent, await contract.wiggle(lab.ctx, SERIAL)
+
+    refused, sent_after_refusal, done = asyncio.run(scenario())
+    assert refused.outcome == f"not sent: {TOO_CLOSE}" and sent_after_refusal == 0
+    assert done.outcome.startswith("done →") and done.estimate.turning_centre == pytest.approx(-0.05, abs=0.005)
+    assert [record.outcome for record in plugin._store.of(SERIAL)] == ["done"] and len(saved(tmp_path)) == 1
+    assert lab.robot.lease_slot.lease is None
+
+
 @pytest.mark.safety
 def test_a_newer_wiggle_of_a_simulated_base_leaves_the_real_ones_holding(wiggle_lab, tmp_path, monkeypatch):
     """Sim and real wiggles share the Drive: the real base's newest real wiggle still holds; a sim base gets its own."""

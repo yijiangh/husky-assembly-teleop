@@ -24,6 +24,7 @@ from typing import TYPE_CHECKING, Callable, Mapping
 import numpy as np
 from husky_assembly_tamp.motion_planner.api import (_arm_joint_names, plan_constrained_dual_arm,
                                                     plan_constrained_dual_arm_linear, plan_dual_arm_linear_independent)
+from husky_assembly_tamp.motion_planner.floor import FLOOR as TAMP_FLOOR
 
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -32,7 +33,10 @@ from scaffolding_assembly_core.mirrors.compas_fab import CompasFabMirror
 from scaffolding_assembly_core.process.solutions import MovementResult
 from scaffolding_assembly_core.scene import Scene
 
+from ...world.clearance import FLOOR_PLAN_DISTANCE
 from ...world.kinematics import stow_joints
+from ...world.lab import is_floor
+from ..planner.plan_margins import ARM_PLAN_MARGINS, MarginRule, PlanMargins, mirror_parts, tool_arms
 from .process_steps import LoadedProcess, Step
 from .carry_plan import SavedCarry, read_carry, roadmap_folder
 from .collision import collisions, world_frame_fk
@@ -52,10 +56,19 @@ if TYPE_CHECKING:
 #: straightness), so the arms run through them instead of stopping at each. Most paths take one re-solve (5-15 s); one
 #: that needs more than `max_rounds` comes back unrounded.
 ROUND_CORNERS = {"max_rounds": 6}
-#: tamp's search with the bar held: the bar's step (m, rad), seconds per try; try k is seeded SEED_STEP * k.
+#: tamp's search with the bar held: the bar's step (m, rad), seconds per try, and the largest joint step, degrees,
+#: between the points its finished path is checked at between its waypoints; try k is seeded SEED_STEP * k.
 HELD = {"stage": 3, "position_res": 0.01, "rotation_res": 0.025, "max_time": 120.0, "derive_start": False,
-        "round_corners": ROUND_CORNERS}
+        "round_corners": ROUND_CORNERS, "dense_check_step_deg": 0.1}
 SEED_STEP = 9973
+#: What a searched held transfer keeps from everything, as an arm plan does (ARM_PLAN_MARGINS): the floor is the
+#: lab's and the slab tamp plans with under the robot.
+HELD_PLAN_MARGINS = replace(ARM_PLAN_MARGINS, rules=(
+    MarginRule("the floor", lambda part: is_floor(part) or part == TAMP_FLOOR, FLOOR_PLAN_DISTANCE),))
+#: What a tool keeps from the links of its own arm on a searched held transfer, metres (`Route.held_margins`), and
+#: how a found path's line says it.
+OWN_ARM_MARGIN = 0.0005
+OWN_ARM_NOTE = f"a tool keeps {OWN_ARM_MARGIN * 1e3:g} mm from its own arm"
 #: The Drive's benchmark folder, whose `prm/` holds the roadmaps the "prm" planner follows (`Route.roadmap_dir`).
 PRM_BENCH = Path("data_experiment/cdfm_planner_benchmark")
 #: ! tamp's roadmap options that keep it from writing scenes and queries into the roadmap folder: it is on the shared
@@ -258,6 +271,19 @@ def _roadmap_note(info: Mapping) -> str:
     return f"; route edges: {edges}" + (f"; the best route left breaks the holding by {gap:.0f} mm" if gap else "")
 
 
+def _seed_note(info: Mapping) -> str:
+    """How the bar's saved carry served a found path, for its note; "" when tamp was given none."""
+    report = info.get("seed_reuse")
+    if not report:
+        return ""
+    if report.get("outcome") == "reused":
+        return ", the saved carry solved again for this base"
+    if report.get("outcome") == "repaired":
+        first, last = report.get("cut", (0, 0))
+        return f", the saved carry repaired between its rows {first} and {last} of {report.get('rows')}"
+    return f", searched anew (saved carry not used: {report.get('why', 'no reason')})"
+
+
 def _round_note(info: Mapping) -> str:
     """What the corner rounding did to a found path, for its note; "" when it did not run."""
     profile = info.get("round_profile")
@@ -307,6 +333,8 @@ class Route(RouteSearch):
         """
         super().__init__(*args, search=search or FreeSearch(), tree=tree)
         self.goal_poses, self.linear_step, self.ik_skip = goal_poses, linear_step, ik_skip
+        #: What the last held search kept from each pair (`held_margins`), in tamp's ids; None before one ran.
+        self.margins: PlanMargins | None = None
         self._carry: SavedCarry | None | object = _UNREAD
 
     def planned(self, plan: Callable[[], RouteResult]) -> RouteResult:
@@ -419,8 +447,9 @@ class Route(RouteSearch):
             path, info = self.held_search(goal, SEED_STEP * attempt, targets, backend=self.search.cdfm_planner,
                                           carry=carry)
             if path is not None:
-                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s{_round_note(info)}",
-                          tries)
+                kept = f"; {self.margins.note()}; {OWN_ARM_NOTE}" if self.margins is not None else ""
+                self.note(f"path of {len(path)} waypoints in {time.monotonic() - started:.1f} s"
+                          f"{_seed_note(info)}{_round_note(info)}{kept}", tries)
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_roadmap_note(info)})")
@@ -573,8 +602,8 @@ class Route(RouteSearch):
             targets: Arm -> world pose of its tool0 instead of the process's targets: a servo pass's, solved near the
                 live joints instead of the authored goal, and only on their branch (`SERVO_MAX_MOVE`).
             near: Joints to solve the process's targets next to, and to unwrap next to, instead of the authored goal
-                and the start. A held transfer on the roadmap takes its saved carry's end posture by itself, the
-                one its insert was checked from: the seed ends there.
+                and the start. A held transfer takes its saved carry's end posture by itself, the one its
+                insert was checked from and on the loading posture's IK solutions, so a search can join the two.
 
         Returns:
             dict[str, float]: Goal values by joint name, one per name in `names`.
@@ -625,30 +654,62 @@ class Route(RouteSearch):
         return roadmap_folder(self.search.roadmap_root, self.process, self.spec.bar)
 
     def saved_carry(self) -> SavedCarry | None:
-        """The held bar's saved carry, the seed of its roadmap plan; None when it is not a roadmap plan or has none.
+        """The held bar's saved carry: its end is the goal's posture, its path the roadmap's seed; None without one.
 
         Read once per route, with a line why there is none. Warns when the arms are not at its loading posture: the
-        plan then starts beside the seed, not on it.
+        plan then starts beside the carry's start, not on it.
         """
         if self._carry is not _UNREAD:
             return self._carry
         self._carry = None
-        if self.spec.routine is not Routine.TRANSFER_HELD or self.search.cdfm_planner != "prm":
+        if self.spec.routine is not Routine.TRANSFER_HELD:
             return None
         try:
             carry = read_carry(self.search.roadmap_root, self.process, self.spec.action)
         except Refused as refused:
-            self.log(f"the roadmap alone, without a seed: {refused}")
+            self.log(f"no saved carry, the goal is solved next to the authored one: {refused}")
             return None
         if tuple(self.names) != carry.joint_names:
-            self.log(f"the roadmap alone, without a seed: {carry.file} is for other joints")
+            self.log(f"no saved carry, the goal is solved next to the authored one: {carry.file} is for other joints")
             return None
+        carry = carry.near(self.start, *turn_limits(self.robot.model.urdf, carry.joint_names))
         off = max(abs(self.start[name] - value) for name, value in carry.start.items())
         if off > LOADING_POSTURE_NEAR:
             self.warnings.append(f"the arms are {math.degrees(off):.1f}° (largest joint) from the saved carry's "
                                  f"loading posture")
         self._carry = carry
         return carry
+
+    def held_margins(self, goal: Mapping[str, float]) -> Callable[[object, list[str]], dict]:
+        """The margins tamp's held search plans with: HELD_PLAN_MARGINS, clamped where the start or the goal is closer.
+
+        tamp asks once the world it searches in stands (its floor slab added, the pending mate's contacts no longer
+        allowed), so a pair is clamped by the distance it has there; what was kept is in `margins`. A tool against
+        the links of its own arm keeps OWN_ARM_MARGIN only.
+
+        Args:
+            goal: Goal values by joint name, one per name in `names`.
+
+        Returns:
+            Callable[[object, list[str]], dict]: tamp's `search_margins`: its world and joint names -> the search
+                check's margins.
+        """
+        ends = [[float(end[name]) for name in self.names] for end in (self.start, goal)]
+
+        def margins(world: object, names: list[str]) -> dict:
+            order = [self.names.index(name) for name in names]
+            kept = HELD_PLAN_MARGINS.clamped_at(world, names, *([end[i] for i in order] for end in ends))
+            # * A tool against its own arm keeps OWN_ARM_MARGIN only (a clearance checks it for contact only): the
+            #   bar's pose sets the wrists, and a wrist link sits a millimetre or two from its tool in many held
+            #   postures. Less still where an end is closer.
+            self.margins = replace(kept, clamps=tuple(clamp for clamp in kept.clamps if not clamp.contact_only))
+            own = {frozenset((tool, part)): OWN_ARM_MARGIN for tool, arm in tool_arms(world).items()
+                   for part in mirror_parts(world) if part.startswith(arm)}
+            own.update({frozenset((clamp.first, clamp.second)): min(clamp.kept, OWN_ARM_MARGIN)
+                        for clamp in kept.clamps if clamp.contact_only})
+            return {"margin": kept.default, "pair_margins": {**self.margins.pair_margins(world), **own}}
+
+        return margins
 
     def held_search(self, goal: Mapping[str, float], seed: int, targets: Mapping[ArmPart, Pose | None],
                     backend: str = "birrt", carry: SavedCarry | None = None) -> tuple[list | None, dict]:
@@ -657,12 +718,16 @@ class Route(RouteSearch):
         The servo's fallback (servo_route.py) always searches: birrt. A path whose right flange ends over
         `GRASP_MISMATCH` from its target warns: the grasp differs from the authored one.
 
+        The search keeps HELD_PLAN_MARGINS on its way, between its waypoints too (`held_margins`); the roadmap checks
+        contact only.
+
         Args:
             goal: Goal values by joint name, one per name in `names`.
             seed: The try's random seed (the roadmap ignores it).
             targets: Each moving flange's target pose, None where it has none.
             backend: "birrt" searches; "prm" follows the bar's roadmap (`roadmap_dir`), without a time limit.
-            carry: With "prm", the bar's saved carry: its path seeds the plan, which then runs on several workers.
+            carry: The bar's saved carry. With "birrt" tamp uses it again, solved for this base and repaired where it
+                fails, before it searches; with "prm" its path seeds the plan, which then runs on several workers.
 
         Returns:
             tuple[list | None, dict]: The path (None when none was found) and tamp's info.
@@ -671,6 +736,12 @@ class Route(RouteSearch):
             Refused: With "prm", no roadmap root or file, or a roadmap that does not fit this bar and scene.
         """
         bar, roadmap = self.planning.ids(self.spec.bar), {}
+        self.margins = None
+        if backend != "prm":
+            roadmap = {"search_margins": self.held_margins(goal)}
+        # * The search starts from the bar's saved carry: tamp solves it again for where the robot stands and repairs
+        #   what fails here (`seed_reuse`), and searches from nothing only when that gives no path.
+        seeded = {"seed_path": [list(row) for row in carry.rows]} if backend == "birrt" and carry is not None else {}
         if backend == "prm":
             folder = self.roadmap_dir()
             if not (folder / "roadmap.json.gz").is_file():
@@ -696,11 +767,11 @@ class Route(RouteSearch):
                 #   reading `goal_conf` as values in that order, and a dict there raises.
                 path, info = plan_constrained_dual_arm(planner, self.mirror.state, active_bar_id=bar,
                                                        goal_conf=[float(goal[name]) for name in self.names],
-                                                       random_seed=seed, **HELD, **roadmap)
+                                                       random_seed=seed, **HELD, **roadmap, **seeded)
         except ValueError as mismatch:
             # * The roadmap's RoadmapMismatch and "bar not attached to left tool0" are ValueErrors; the search's is a
             #   bug, reported as such by `planned`.
-            if not roadmap:
+            if backend != "prm":
                 raise
             raise Refused(f"{self.planner}: {mismatch}") from mismatch
         finally:

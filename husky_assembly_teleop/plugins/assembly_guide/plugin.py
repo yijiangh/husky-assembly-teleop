@@ -34,7 +34,10 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
   God end on a failure, a refusal, Cancel, a soft stop of any robot, another plugin's lease, a part picked in the
   process panel, the parts built again (a setting, the process), or a Mark done with doubts; the guide line says why.
 - An action that carries its bar from a loading station shows Loading pose: the class of the bar's saved carry, and
-  Plan carry again, which plans it again for a class the operator picks (`CarryReplan`) while the guide goes on.
+  Plan carry again, which plans it again for a class the operator picks with the run's CDFM planner (`CarryReplan`)
+  while the guide goes on.
+- The process panel draws the shown action's travel to load and transfer with its bar's saved carry, as they run: the
+  loading posture from the travel to load's end, the posture before insert from the transfer's (`request_saved_carry`).
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
   and what the robot holds at the part's start rides on the preview robot: a carried bar, with how well the two tools
   keep its grasp along the path.
@@ -66,12 +69,13 @@ from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, turn_limits, unwrap_to_nearest
 from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
 from ...shared.arm_planner_contract import ArmPlanRequest
+from ...shared.process_contract import Carry
 from ...shared.process_scene.live_scene import showing
 from ...shared.assembly_planning.route_result import arm_path_route, goal_line, pose_error
 from ...shared.assembly_planning.step_plan import live_goal_poses, timed_route
-from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, CarryReplan, SavedCarry,
-                                                    read_carry)
-from ...shared.assembly_planning.route_search import Refused
+from ...shared.assembly_planning.carry_plan import (ANY_CLASS, LOADING_CLASSES, PLANNER_TEXTS, CarryReplan,
+                                                    SavedCarry, read_carry)
+from ...shared.assembly_planning.route_search import FreeSearch, Refused
 from ...shared.assembly_planning.tamp_route import IK_GOALS, run_search
 from ...shared.assembly_tab.ik_choice import (GIVE_UP, GRASP_HINT, MOVE_GRASP, NEXT_SOLUTION, IkChoice, fallback_time,
                                               fallback_warning, offers_choice)
@@ -80,6 +84,8 @@ from ...shared.assembly_tab.held_preview import held_bodies, held_drift
 from ...shared.assembly_tab.layout import GUIDE_PLOTS_X, plots_window
 from ...shared.assembly_tab.plan_plots import PlanPlots
 from ...shared.base_planner_contract import BasePlanRequest
+from ...shared.base_wiggle.run import sweep_problem
+from ...shared.base_wiggle.wiggle import WiggleSettings
 from ...shared.execution.basis import STALE_BASE, basis_of, stale_reason
 from ...shared.execution.moving import moving_reason, robot_moving
 from ...shared.execution.operator import PROMPT_ARM_S
@@ -101,12 +107,14 @@ from ...world.checks import BAD, GOOD, INFO, PENDING, WARN, Check
 from ...world.lab import station_of
 from .kinds import KINDS, HandKind, Kind, description
 from .parts import (ARM_ARRIVED, DRIVE, EXECUTED, GRIPPER, HAND, INSERT, MARK, MOVE, NOTHING_TO_MOVE, PARK, REFUSED,
-                    RETREAT, SERVO, GuidePart, arm_arrived, base_arrived, floor_pose, schedule_parts)
+                    RETREAT, SERVO, WIGGLE, GuidePart, arm_arrived, base_arrived, floor_pose, schedule_parts)
 
 if TYPE_CHECKING:
     from ...shared.arm_planner_contract import ArmPlannerContract
     from ...shared.assembly_run_contract import AssemblyRunContract
     from ...shared.base_planner_contract import BasePlannerContract
+    from ...shared.base_wiggle.store import Holding
+    from ...shared.base_wiggle_contract import BaseWiggleContract
     from ...shared.motion_planner_contract import MotionPlannerContract
     from ...shared.movement_exec_contract import MovementExecContract
     from ...shared.planner.timed_path import TimedPath
@@ -194,7 +202,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
     name = "assembly_guide"
     icon = viser.Icon.COMPASS
     tab_path = ("Assembly guide",)
-    requires = ("process", "assembly_run", "base_planner", "arm_planner", "motion_planner", "movement_exec")
+    requires = ("process", "assembly_run", "base_planner", "arm_planner", "motion_planner", "movement_exec",
+                "base_wiggle")
     experimental = True
 
     def setup(self, ctx: PluginContext) -> None:
@@ -232,6 +241,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._replan_end: Check | None = None
         self._replan_press = SecondPress()
         self._followed: tuple[str, str] | None = None
+        #: The action and the saved carry (by identity) last given to the process panel to draw.
+        self._drawn_carry: tuple[str, SavedCarry | str | None] | None = None
         self._asked: tuple[str, str, float] | None = None
         #: The part the process was last asked to draw at its start or target.
         self._show_asked_for: GuidePart | None = None
@@ -380,11 +391,12 @@ class AssemblyGuidePlugin(HuskyPlugin):
                     self, "loading_class", ANY_CLASS if value == ANY else str(value)), operator_only=True))
                 self._carry_plan = gui.add_button(
                     PLAN_CARRY, color=rgb(TEAL), icon=viser.Icon.REFRESH,
-                    hint="Plan the shown action's carry again on the bar's roadmap, from a loading pose of the Class "
-                         "the base can drive in with from the station, and keep it as the bar's saved carry. Takes "
-                         "minutes (15 or more when the roadmap does not connect) on half the cores, so run it "
-                         "while no robot moves; the guide goes on meanwhile. Nothing moves. Then show the travel to "
-                         f"load, {REDO}, and Prepare. " + self._replan_press.hint)
+                    hint="Plan the shown action's carry again with the run's CDFM planner, from a loading pose of "
+                         "the Class the base can drive in with from the station, and keep it as the bar's saved "
+                         f"carry: {PLANNER_TEXTS['prm']} (15 or more when the roadmap does not connect), or "
+                         f"{PLANNER_TEXTS['birrt']}. Run it while no robot moves; the guide goes on meanwhile. "
+                         f"Nothing moves. Then show the travel to load, {REDO}, and Prepare. "
+                         + self._replan_press.hint)
                 self._carry_stop = gui.add_button(STOP_CARRY, color=rgb(FAIL), icon=viser.Icon.PLAYER_STOP,
                                                   disabled=True,
                                                   hint="End the planning; the saved carry stays as it was")
@@ -572,7 +584,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * Its result is where the robot stands: one parked already has nothing to do (unless redone).
             return index not in self._reopened and self.at_end(ctx, part)
         # * A flagged drive is to do again, even when later parts ran.
-        return part.kind == DRIVE and index not in self._flagged and self._later_ran(ctx, index)
+        return part.kind in (DRIVE, WIGGLE) and index not in self._flagged and self._later_ran(ctx, index)
 
     def _later_ran(self, ctx: PluginContext, index: int) -> bool:
         """Whether the executor finished a later part of the same action: the drive before it happened then.
@@ -648,15 +660,26 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return None
         goal = spec.goal_joints or {}
         if spec.routine is Routine.FREE_TO_LOAD and not goal:
-            loading = self._loading_goal(ctx, part.action)
+            loading = self._loading_goal(ctx, part)
             goal = loading if isinstance(loading, dict) else {}
         names = [name for arm in spec.arms for name in arm.joints]
         return {name: goal[name] for name in names} if names and all(name in goal for name in names) else None
 
-    def _loading_goal(self, ctx: PluginContext, action: str, again: bool = False) -> dict[str, float] | str:
-        """The loading posture of an action's bar, the first row of its saved carry; or why there is none."""
-        carry = self._saved_carry(ctx, action, again)
+    def _loading_goal(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> dict[str, float] | str:
+        """The loading posture of a part's bar, its saved carry's first row (`_near_carry`); or why there is none."""
+        carry = self._near_carry(ctx, part, again)
         return carry.start if isinstance(carry, SavedCarry) else carry
+
+    def _near_carry(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> SavedCarry | str:
+        """A part's saved carry, turned to start nearest its arms now (`SavedCarry.near`); or why there is none."""
+        carry = self._saved_carry(ctx, part.action, again)
+        if not isinstance(carry, SavedCarry):
+            return carry
+        serial = self.serial_for(part)
+        robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
+        if robot is None or not set(carry.joint_names) <= set(robot.joints):
+            return carry
+        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names))
 
     def _saved_carry(self, ctx: PluginContext, action: str, again: bool = False) -> SavedCarry | str:
         """The saved carry of an action's bar, or why there is none.
@@ -666,14 +689,16 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if again or action not in self._loading:
             run = self._run(ctx)
             try:
-                self._loading[action] = read_carry(self._roadmap_root(ctx), run.view.process.process, action)
+                search = self._search(ctx)
+                self._loading[action] = read_carry(search.roadmap_root, run.view.process.process, action,
+                                                   search.cdfm_planner)
             except Refused as refused:
                 self._loading[action] = str(refused)
         return self._loading[action]
 
-    def _roadmap_root(self, ctx: PluginContext) -> str:
-        """The folder holding the roadmaps and saved carries, from the run's Advanced planning settings."""
-        return run_search(self._run(ctx).view.settings, ctx.config.drive_root).roadmap_root
+    def _search(self, ctx: PluginContext) -> FreeSearch:
+        """The run's Advanced planning settings: the held transfer's planner, the roadmaps and saved carries' folder."""
+        return run_search(self._run(ctx).view.settings, ctx.config.drive_root)
 
     # --- --- --- --- --- THE SAVED CARRY, PLANNED AGAIN --- --- --- --- ---
 
@@ -691,20 +716,24 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._refuse(ctx, PLAN_CARRY, f"no loading station of {self._who(serial)} in the lab file")
             return
         try:
-            replan = CarryReplan(self._roadmap_root(ctx), self._run(ctx).view.process.process, part.action, station,
-                                 self.loading_class)
+            search = self._search(ctx)
+            replan = CarryReplan(search.roadmap_root, self._run(ctx).view.process.process, part.action, station,
+                                 self.loading_class, planner=search.cdfm_planner)
             asked = f"{part.action} {self.loading_class}"
             if not self._replan_press.press(ctx.now(), asked):
-                self._refuse(ctx, PLAN_CARRY, f"plans {replan.bar}'s carry again ({self._class_text()}): minutes, "
-                                              f"on half the cores; a carry found replaces {replan.target}", ask=True)
+                self._refuse(ctx, PLAN_CARRY, f"plans {replan.bar}'s carry again ({self._class_text()}) "
+                                              f"{PLANNER_TEXTS[replan.planner]}; a carry found replaces "
+                                              f"{replan.target}", ask=True)
                 return
             replan.start()
         except Refused as refused:
             self._refuse(ctx, PLAN_CARRY, str(refused))
             return
         self._replan, self._replan_end = replan, None
-        ctx.log_info(f"guide: planning {replan.bar}'s carry again ({self._class_text()}); log: {replan.log_file}")
-        self._record(ctx, "carry_replan_started", part, loading_class=self.loading_class, log=str(replan.log_file))
+        ctx.log_info(f"guide: planning {replan.bar}'s carry again ({self._class_text()}) "
+                     f"{PLANNER_TEXTS[replan.planner]}; log: {replan.log_file}")
+        self._record(ctx, "carry_replan_started", part, loading_class=self.loading_class, planner=replan.planner,
+                     log=str(replan.log_file))
 
     def stop_carry(self, ctx: PluginContext) -> None:
         """Stop planning's press: end the carry being planned; `_follow_replan` says so once it ended."""
@@ -1291,6 +1320,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
                         raise
                     self._not_parked(ctx, index, str(error))
                     return
+            elif part.kind == WIGGLE:
+                await self._wiggle(ctx, part)
+                self._done.add(index)
             elif part.kind == MARK:
                 await self._mark(ctx, part)
             elif part.kind == REFUSED:
@@ -1405,6 +1437,36 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return
         if not self.at_end(ctx, part):
             raise RuntimeError(f"{self._drive_failure(ctx, planner, part, serial)}: Prepare again")
+
+    async def _wiggle(self, ctx: PluginContext, part: GuidePart) -> None:
+        """Turn the robot on the spot in its loading posture after Go, so the drive with the bar plans with its measure.
+
+        Always a fresh one, even while an earlier wiggle holds: every drive with a bar gets its own.
+        """
+        serial = self._acting(part)
+        wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        self.procedure.doing = "checking the turn"
+        if problem := await ctx.run_in_thread(sweep_problem, ctx.scene.snapshot, serial, WiggleSettings()):
+            raise RuntimeError(f"no wiggle here: {problem}")
+        unknown = await self._ask(ctx, None, f"Wiggle {self._who(serial)}, {part.label}: it turns ±45° on the spot and "
+                                             f"back, arms still, to measure its turning centre for the drive with the "
+                                             f"bar. Check nothing stands within reach; e-stop in hand, then Go.",
+                                  "wiggle", [robot_id(serial)], waits=bool(simulation_problem(ctx)))
+        self.procedure.doing = "wiggling"
+        run = await wiggles.wiggle(ctx, serial, unknown)
+        if not run.outcome.startswith("done"):
+            raise RuntimeError(f"the wiggle ended {run.outcome}")
+        if not (holding := wiggles.holding(ctx, serial)).holds:
+            raise RuntimeError(f"the wiggle measured nothing to drive with: {holding.problem}")
+        ctx.log_info(f"guide: {part.label}: {run.estimate.text}")
+
+    def wiggle_holding(self, ctx: PluginContext, part: GuidePart) -> Holding | None:
+        """Whether the acting robot's last wiggle holds for its arms now; None without the robot."""
+        serial = self.serial_for(part)
+        if serial is None or serial not in ctx.world.robots:
+            return None
+        wiggles: BaseWiggleContract = ctx.require("base_wiggle")
+        return wiggles.holding(ctx, serial)
 
     def _drive_failure(self, ctx: PluginContext, planner: BasePlannerContract, part: GuidePart, serial: str) -> str:
         """Why a drive did not end at its goal: how the run ended, else why the robot is not live, else how far off."""
@@ -1784,7 +1846,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         authored = spec.ik_reference or {}
         if part.routine is Routine.FREE_TO_LOAD and not authored:
             # * The process leaves the loading posture open: it is the first row of the bar's saved carry.
-            authored = self._loading_goal(ctx, part.action, again=True)
+            authored = self._loading_goal(ctx, part, again=True)
             if isinstance(authored, str):
                 raise RuntimeError(f"no loading posture: {authored}")
         reference = {name: authored[name] for name in names if name in authored}
@@ -1984,6 +2046,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self.kinds[part.kind].show(ctx, part)
             set_changed(self._description, content=description(self.kinds[part.kind], part))
         self._draw_carry(ctx, now)
+        self._draw_saved_carry(ctx)
         self._notes.content = self._notes_html(ctx, now)
         self._list.content = self._list_html(ctx)
         self._draw_ghost(ctx)
@@ -2053,12 +2116,34 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * The time goes in the line below: a chip whose text keeps changing loses its tooltip.
             minutes, seconds = divmod(int(replan.seconds), 60)
             chips += check_chip(Check(f"planning {replan.bar}", PENDING,
-                                      f"{self._class_text(replan.loading_class)}; log: {replan.log_file}"))
+                                      f"{self._class_text(replan.loading_class)}, {PLANNER_TEXTS[replan.planner]}; "
+                                      f"log: {replan.log_file}"))
             last = f"{minutes}:{seconds:02d}  {replan.last}"
         elif self._replan_end is not None:
             chips += check_chip(self._replan_end)
             last = self._replan_end.detail
         set_changed(self._carry_line, content=chip_row("carry", chips) + note(escape(last)))
+
+    def _draw_saved_carry(self, ctx: PluginContext) -> None:
+        """Have the process panel draw the shown action with its bar's saved carry, given again once it was read again.
+
+        The loading posture from the travel to load's end, the posture before insert from the held transfer's; for an
+        action without both, nothing.
+        """
+        part = self.part
+        moves = {each.routine: each for each in self.parts if part is not None and each.action == part.action}
+        load, transfer = moves.get(Routine.FREE_TO_LOAD), moves.get(Routine.TRANSFER_HELD)
+        if load is None or transfer is None:
+            return
+        saved = self._saved_carry(ctx, part.action)
+        if self._drawn_carry is not None and self._drawn_carry[0] == part.action and self._drawn_carry[1] is saved:
+            return
+        self._drawn_carry = (part.action, saved)
+        carry = self._near_carry(ctx, load)
+        robot = self._run(ctx).view.process.process.actions[part.action].robot
+        self._process(ctx).request_saved_carry(part.action, () if isinstance(carry, str) else (
+            Carry(part.action, load.movement, robot, carry.start, "saved carry"),
+            Carry(part.action, transfer.movement, robot, carry.end, "saved carry")))
 
     def _guide_chips(self, ctx: PluginContext) -> str:
         """The guide's own line: a press that did nothing, the mode, what runs and where, the last outcome."""
@@ -2125,7 +2210,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if parks := self.undone_before(ctx, index, parks=True):
             checks.append(Check("not parked", WARN, "May stand in the way (parks are optional): " +
                                 ", ".join(self.parts[each].label for each in parks), str(len(parks))))
-        if part.kind not in (DRIVE, PARK, MARK, REFUSED) and (active := self._executor(ctx).active):
+        if part.kind not in (DRIVE, PARK, WIGGLE, MARK, REFUSED) and (active := self._executor(ctx).active):
             checks.append(Check("executor", WARN, f"The executor runs {active}"))
         if stale := self._stale(ctx, part):
             checks.append(Check("plan stale", BAD, f"{stale}: Go would be refused; Prepare again plans it anew"))
@@ -2189,6 +2274,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
             elif part.kind in (DRIVE, PARK):
                 checks.append(Check("not there", PENDING, "The robot is away from its parked pose and stow"
                                     if part.kind == PARK else "The base is away from the target"))
+        if part.kind == WIGGLE:
+            checks.append(Check("done", GOOD, "Done by the guide") if index in self._done else
+                          Check("wiggled", GOOD, "Later parts of its action ran in this run")
+                          if self._later_ran(ctx, index) else Check("not wiggled", PENDING, "Go wiggles"))
         return checks
 
     def _overview_html(self, ctx: PluginContext) -> str:
