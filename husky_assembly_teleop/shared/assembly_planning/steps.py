@@ -6,6 +6,8 @@ The steps an operator walks through in one action: each runs one movement, with 
 - With the transfer workaround the free transfer runs first, with empty tools. The operator and tool movements
   authored before it (place, grasp) are done after its motion, in a pause at the insert start, and the travel to
   load before them is skipped. `as_run` gives the process in that order, for display.
+- Without the workaround, a scaffolding grasp directly after the bar placed by hand is done with it, in one step: the
+  operator places the bar in the tools and clamps it, then confirms once.
 
 Pure: any thread.
 """
@@ -34,7 +36,8 @@ class OperatorStep:
         primary: The movement the step loads and runs.
         with_motion: Tool movements carried out while the primary moves (the ungrasp during the retreat).
         after_motion: Movements done after the primary's motion, in this order, in a pause before the next step
-            (with the transfer workaround: place and grasp the bar in the empty tools at the insert start).
+            (with the transfer workaround: place and grasp the bar in the empty tools at the insert start; without
+            it: the scaffolding grasp after the bar placed by hand).
         skipped: Movements not run at all, carried by this step (with the workaround: the travel to load).
     """
 
@@ -83,6 +86,12 @@ def operator_steps(process: Process, action: Action, transfer_as_free: bool = Fa
             if first > 0 and specs[first - 1].routine is Routine.FREE_TO_LOAD and first - 1 not in folded:
                 skipped[index] = (first - 1,)
             folded.update(after_motion[index], skipped.get(index, ()))
+    # * Placing the bar and clamping it is one thing to do by hand: a clamp the workaround did not take goes with it.
+    for index, spec in enumerate(specs[:-1]):
+        if spec.routine is Routine.OPERATOR and not {index, index + 1} & folded \
+                and _is_clamp(process, specs[index + 1]):
+            after_motion[index] = (index + 1,)
+            folded.add(index + 1)
     return [OperatorStep(index, with_motion.get(index, ()), after_motion.get(index, ()), skipped.get(index, ()))
             for index in range(len(specs)) if index not in folded]
 
@@ -151,6 +160,17 @@ def _is_ungrasp(spec: MovementSpec) -> bool:
     return spec.routine is Routine.TOOL_ONLY and bool(spec.grips) and set(spec.grips.values()) == {"open"}
 
 
+def _is_clamp(process: Process, spec: MovementSpec) -> bool:
+    """Whether a movement only closes scaffolding tools, which the operator does with the tools' own buttons."""
+    return (spec.routine is Routine.TOOL_ONLY and bool(spec.grips) and set(spec.grips.values()) == {"closed"}
+            and all(process.tools[tool].kind == "scaffolding_v3" for tool in spec.grips))
+
+
+def _pauses(step: OperatorStep) -> bool:
+    """Whether a step is the workaround's transfer: what it does after its motion was authored before it."""
+    return any(index < step.primary for index in step.after_motion)
+
+
 def _as_run(process: Process, action: Action) -> Action:
     """One action in run order with the workaround (`as_run`); the action itself when the workaround changes nothing."""
     try:
@@ -159,13 +179,13 @@ def _as_run(process: Process, action: Action) -> Action:
         return action
     # ! Only the workaround pauses or skips: anything else, e.g. a release's ungrasp run with its retreat, stays as
     #   authored.
-    if not any(step.after_motion or step.skipped for step in steps):
+    if not any(_pauses(step) or step.skipped for step in steps):
         return action
     movements = action.movements
     shown: list[Movement] = []
     for step in steps:
-        if not step.after_motion:
-            shown += [movements[index] for index in (step.primary, *step.with_motion)]
+        if not _pauses(step):
+            shown += [movements[index] for index in step.indices]
             continue
         # * The transfer becomes the transit; each movement of the pause starts where the one before it ends.
         transit = _transit(action, movements[step.primary], movements[0].start)
