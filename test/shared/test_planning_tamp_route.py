@@ -660,10 +660,9 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
     # * A margin wide enough that B20's ends have pairs inside it (5 cm: each wrist and its tool).
     wider = 0.05
-    monkeypatch.setattr(tamp_route, "HELD_PLAN_MARGINS", replace(tamp_route.HELD_PLAN_MARGINS, default=wider))
     lines = []
     route = plan_movement(mirror, purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"),
-                          configs, log=lines.append)
+                          configs, search=FreeSearch(held_margin=wider), log=lines.append)
     assert route.ok and kept["dense"] == 0.1 and kept["margin"] == wider and "self_margin" not in kept
     scene = scene_for(purged, step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer"), configs).scene
     mirror.sync(scene)
@@ -692,6 +691,28 @@ def test_the_birrt_search_gets_the_plan_margins_clamped_at_its_ends(purged, conf
     assert not any(bar in pair and any(part.startswith("tools/") for part in pair) for pair in pairs)
     assert any("keeps only" in line and tamp_route.OWN_ARM_NOTE in line for line in lines)
     mirror.sync(scene)
+
+
+@pytest.mark.slow
+def test_the_runs_held_margin_is_the_searchs_default_and_named_in_the_line(purged, configs, mirrors, monkeypatch):
+    """A held margin off the usual 10 mm is what tamp's search and reuse check keep by default; the line says it."""
+    mirror, kept, lines = _cindys(mirrors), {}, []
+
+    def plan(_planner, state, **options):
+        kept.update(options["search_margins"](mirror, list(HELD_JOINTS)))
+        return [[float(state.robot_configuration[name]) for name in HELD_JOINTS], list(options["goal_conf"])], {}
+
+    monkeypatch.setattr(tamp_route, "plan_constrained_dual_arm", plan)
+    this, scene = step(purged, "B20_J_transfer"), design_scene(purged, "B20_J_transfer")
+    route = plan_movement(mirror, purged, this, scene, configs, search=FreeSearch(held_margin=0.008),
+                          log=lines.append)
+    assert route.ok and kept["margin"] == 0.008
+    assert any("the run's held margin is 8 mm (usual 10)" in line for line in lines)
+    # A tool's margin from its own arm is as before.
+    assert tamp_route.OWN_ARM_MARGIN in kept["pair_margins"].values()
+    lines.clear()
+    assert plan_movement(mirror, purged, this, scene, configs, search=FreeSearch(), log=lines.append).ok
+    assert kept["margin"] == 0.01 and not any("held margin" in line for line in lines)
 
 
 @pytest.mark.slow

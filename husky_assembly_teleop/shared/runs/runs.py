@@ -94,6 +94,9 @@ PLAN_TIME_RANGE = (5.0, 600.0)
 PLAN_ITERATIONS_RANGE = (1, 1000)
 PLAN_RESOLUTION_RANGE = (0.01, 0.5)
 PLAN_TRIES_RANGE = (1, 10)
+#: What a searched held transfer keeps from everything, mm (`RunSettings.plan_held_margin_mm`): the planners' usual
+#: 10 mm, or less where the way is narrow.
+PLAN_HELD_MARGIN_RANGE = (5.0, 10.0)
 #: The held transfer's planners (`RunSettings.plan_cdfm_planner`): tamp's search, or its precomputed roadmap.
 CDFM_PLANNERS = ("birrt", "prm")
 
@@ -133,6 +136,8 @@ class RunSettings:
         plan_joint_resolution: The joint step of its collision checks, radians (PLAN_RESOLUTION_RANGE).
         plan_tries: Tries of a free or one-arm search before giving up (PLAN_TRIES_RANGE).
         plan_swept_check: Check a found path between its waypoints before taking it.
+        plan_held_margin_mm: What a searched held transfer keeps from everything, mm (PLAN_HELD_MARGIN_RANGE); the
+            floor and a tool's own arm keep their own margins.
         plan_cdfm_planner: The held transfer's planner (CDFM_PLANNERS): "birrt", the default, searches; "prm" follows a
             roadmap precomputed for the process and the bar.
         plan_roadmap_root: The folder holding the `prm/<process folder name>__<bar>/` roadmaps for "prm"; empty:
@@ -168,6 +173,7 @@ class RunSettings:
     plan_joint_resolution: float = 0.1
     plan_tries: int = 3
     plan_swept_check: bool = True
+    plan_held_margin_mm: float = 10.0
     plan_cdfm_planner: str = "birrt"
     plan_roadmap_root: str = ""
     placement: tuple[float, ...] = (0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0)
