@@ -298,15 +298,15 @@ def _mate_note(info: Mapping, terms: Callable[[Sequence], list[tuple[str, str]]]
 
 
 def _seed_note(info: Mapping) -> str:
-    """How the bar's saved carry served a found path, for its note; "" when tamp was given none."""
+    """How the bar's saved carry served a plan, for its note or its failure; "" when tamp was given none."""
     report = info.get("seed_reuse")
     if not report:
         return ""
     if report.get("outcome") == "reused":
         return ", the saved carry solved again for this base"
     if report.get("outcome") == "repaired":
-        first, last = report.get("cut", (0, 0))
-        return f", the saved carry repaired between its rows {first} and {last} of {report.get('rows')}"
+        cuts = " and ".join(f"{first} to {last}" for first, last in report.get("cuts", ()))
+        return f", the saved carry repaired at its rows {cuts} of {report.get('rows')}"
     return f", searched anew (saved carry not used: {report.get('why', 'no reason')})"
 
 
@@ -483,6 +483,7 @@ class Route(RouteSearch):
                 return self.solved(path, targets)
             failures.append(f"no path in {time.monotonic() - started:.0f} s "
                             f"(tamp: {info.get('failure_reason', 'no reason')}{_mate_note(info, self.terms)}"
+                            f"{_seed_note(info)}"
                             f"{_roadmap_note(info)})")
             self.note(failures[-1], tries)
             if info.get("failure_reason") == "goal_touches_pending_mate" and attempt + 1 < tries:

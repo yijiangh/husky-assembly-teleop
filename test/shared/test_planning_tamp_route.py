@@ -631,15 +631,15 @@ def test_a_saved_carry_gives_the_birrt_search_its_goal_posture(purged, configs, 
 
 
 def test_a_found_paths_note_says_how_the_saved_carry_served():
-    """Used again, repaired between two of its rows, or not used with tamp's reason; nothing without a carry."""
+    """Used again, repaired at the rows it failed at, or not used with tamp's reason; nothing without a carry."""
     assert tamp_route._seed_note({}) == ""
     assert tamp_route._seed_note({"seed_reuse": {"outcome": "reused"}}) == (
         ", the saved carry solved again for this base")
-    repaired = {"seed_reuse": {"outcome": "repaired", "cut": [120, 135], "rows": 166}}
-    assert tamp_route._seed_note(repaired) == ", the saved carry repaired between its rows 120 and 135 of 166"
-    unused = {"seed_reuse": {"outcome": "none", "why": "the repair found no way across the cut in its time"}}
+    repaired = {"seed_reuse": {"outcome": "repaired", "cuts": [[49, 60], [498, 523]], "rows": 844}}
+    assert tamp_route._seed_note(repaired) == ", the saved carry repaired at its rows 49 to 60 and 498 to 523 of 844"
+    unused = {"seed_reuse": {"outcome": "none", "why": "the repair found no way across rows 49 to 60 of 844 in 30 s"}}
     assert tamp_route._seed_note(unused) == (
-        ", searched anew (saved carry not used: the repair found no way across the cut in its time)")
+        ", searched anew (saved carry not used: the repair found no way across rows 49 to 60 of 844 in 30 s)")
 
 
 @pytest.mark.slow
