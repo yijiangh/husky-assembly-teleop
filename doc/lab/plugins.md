@@ -124,14 +124,15 @@ follows its plan a little off does not trip it:
 
 - **A plan that keeps less.** Arm and base plans follow one rule: everything keeps the usual distance (1 cm for an
   arm, 5 cm between an arm and the floor, the **Margin** for a base), and only what the start or target is already
-  closer to keeps as much as it has there (the plan's line names it: "keeps only 0.3 cm between right_ur_arm_wrist_1_link
-  and the right_ur_arm tool", "keeps only 3.5 cm from bars/B25"); a base plan through a narrow passage (Lattice's
+  closer to keeps as much as it has there (the plan's line names it: "keeps only 0.3 cm between left_ur_arm_forearm_link
+  and right_ur_arm_upper_arm_link", "keeps only 3.5 cm from bars/B25"); a base plan through a narrow passage (Lattice's
   **Narrow margin**) also keeps less from each thing it passes there. Only those parts get a smaller clearance: half of
   what the plan keeps between them (1.75 cm for that bar), each pair (arm) or thing
   (base) on its own, while everything else keeps the usual 5 mm or 5 cm. An amber **small clearance** chip names the
   closest such part and says that everything else keeps the usual one, before you commit (calibration says it in Go's
-  prompt); a pair keeping 1 cm or more (an arm 3 cm from the floor) changes nothing, and a tool against its own arm
-  is checked for contact only anyway (the chip says so). A base plan also keeps the
+  prompt); a pair keeping 1 cm or more (an arm 3 cm from the floor) changes nothing. A tool keeps
+  0.5 mm from the links of its own arm in every arm plan, free or holding a bar: only that arm's joints set that
+  distance, and the clearance checks it for contact only (the chip says so where an end is closer still). A base plan also keeps the
   **Margin** you set, which you may lower below 10 cm to get through a tight spot: then everything's clearance is half
   of it (4 cm for an 8 cm Margin), with the same chip. The assembly planner checks contact only, except a
   transfer with the bar searched by birrt, which keeps an arm plan's distances; Exec's clearance trips on contact only

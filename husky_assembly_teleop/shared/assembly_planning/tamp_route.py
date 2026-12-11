@@ -38,7 +38,7 @@ from scaffolding_assembly_core.scene import Scene
 from ...world.clearance import FLOOR_PLAN_DISTANCE
 from ...world.kinematics import stow_joints
 from ...world.lab import is_floor
-from ..planner.plan_margins import ARM_PLAN_MARGINS, MarginRule, PlanMargins, mirror_parts, tool_arms
+from ..planner.plan_margins import ARM_PLAN_MARGINS, OWN_ARM_NOTE, MarginRule, PlanMargins
 from .process_steps import LoadedProcess, Step
 from .carry_plan import SavedCarry, read_carry, roadmap_folder, station_in
 from .collision import collisions, world_frame_fk
@@ -67,10 +67,6 @@ SEED_STEP = 9973
 #: lab's and the slab tamp plans with under the robot.
 HELD_PLAN_MARGINS = replace(ARM_PLAN_MARGINS, rules=(
     MarginRule("the floor", lambda part: is_floor(part) or part == TAMP_FLOOR, FLOOR_PLAN_DISTANCE),))
-#: What a tool keeps from the links of its own arm on a searched held transfer, metres (`Route.held_margins`), and
-#: how a found path's line says it.
-OWN_ARM_MARGIN = 0.0005
-OWN_ARM_NOTE = f"a tool keeps {OWN_ARM_MARGIN * 1e3:g} mm from its own arm"
 #: The Drive's benchmark folder, whose `prm/` holds the roadmaps the "prm" planner follows (`Route.roadmap_dir`).
 PRM_BENCH = Path("data_experiment/cdfm_planner_benchmark")
 #: ! tamp's roadmap options that keep it from writing scenes and queries into the roadmap folder: it is on the shared
@@ -764,7 +760,7 @@ class Route(RouteSearch):
 
         tamp asks once the world it searches in stands (its floor slab added, the pending mate's contacts no longer
         allowed), so a pair is clamped by the distance it has there; what was kept is in `margins`. A tool against
-        the links of its own arm keeps OWN_ARM_MARGIN only.
+        the links of its own arm keeps `PlanMargins.own_arm`, as in every arm plan.
 
         Args:
             goal: Goal values by joint name, one per name in `names`.
@@ -779,15 +775,9 @@ class Route(RouteSearch):
             order = [self.names.index(name) for name in names]
             usual = replace(HELD_PLAN_MARGINS, default=self.search.held_margin)
             kept = usual.clamped_at(world, names, *([end[i] for i in order] for end in ends))
-            # * A tool against its own arm keeps OWN_ARM_MARGIN only (a clearance checks it for contact only): the
-            #   bar's pose sets the wrists, and a wrist link sits a millimetre or two from its tool in many held
-            #   postures. Less still where an end is closer.
+            # * The line names the clamps of other pairs only: a tool that close to its own arm is contact only.
             self.margins = replace(kept, clamps=tuple(clamp for clamp in kept.clamps if not clamp.contact_only))
-            own = {frozenset((tool, part)): OWN_ARM_MARGIN for tool, arm in tool_arms(world).items()
-                   for part in mirror_parts(world) if part.startswith(arm)}
-            own.update({frozenset((clamp.first, clamp.second)): min(clamp.kept, OWN_ARM_MARGIN)
-                        for clamp in kept.clamps if clamp.contact_only})
-            return {"margin": kept.default, "pair_margins": {**self.margins.pair_margins(world), **own}}
+            return {"margin": kept.default, "pair_margins": kept.pair_margins(world)}
 
         return margins
 
