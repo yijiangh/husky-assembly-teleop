@@ -25,7 +25,7 @@ from ...shared.assembly_planning.collision import collision_hit, collisions
 from ...shared.assembly_planning.joints import LIFT_JOINT, arm_joint_names, within_lift_range
 from ...shared.planner.timed_path import TimedPath
 from ...shared.planner.plan_margins import ARM_PLAN_MARGINS, PlanMargins, part_name
-from ...shared.planner.planner_search import PlanResult
+from ...shared.planner.planner_search import PlanningAborted, PlanResult
 from ...shared.planner.rrt_connect import MAX_ITERATIONS, connect
 from ...robot_interface.arm import UR_JOINT_LIMITS
 from ...shared.execution.retime import Retimed, retime
@@ -268,7 +268,7 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
         scene: The scene the mirror was synced to, for a hit's scene.
         arm_names: Which arms, e.g. ("left_ur_arm", "right_ur_arm").
         goal: Six joint values per arm, radians, UR driver order, the arms after each other.
-        abort: Set from the main thread to end the search early.
+        abort: Set from the main thread to end the search early, and the rounding and fine check of a found path.
         time_limit: Give up after this long, seconds; None: TIME_LIMIT. Above TIME_LIMIT the search may also try
             that many times more often (`MAX_ITERATIONS`), so more time finds more.
 
@@ -312,8 +312,14 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
     # * Every check counted by the pair that blocked it (None: free), for a failed search's `search_note`.
     seen: Counter[tuple[str, str] | None] = Counter()
 
+    def checked(q: tuple[float, ...]) -> tuple[str, str] | None:
+        """`check`, which ends the search and the steps after a found path once cancelled."""
+        if abort.is_set():
+            raise PlanningAborted()
+        return check(q)
+
     def collides(q: tuple[float, ...]) -> bool:
-        pair = check(q)
+        pair = checked(q)
         seen[None if pair is None else tuple(sorted(pair))] += 1
         return pair is not None
 
@@ -329,10 +335,13 @@ def plan_arms(mirror: CompasFabMirror, scene: Scene, arm_names: Sequence[str], g
                 f"{part_name(broken[1])} between the search's checks")
             detail = "" if reason == "cancelled" else search_note(seen, names, start, goal)
             return PlanResult(None, reason, time.time() - started, detail=detail)
-        shape, _sharp = round_corners(corners.states, collides)
-        path = replace(ArmPath.along(names, shape), margins=margins)
-        # * Its waypoints, and the samples sent, which cut across its curves (within CORNER_CUT).
-        broken = fine_hit(path.waypoints, check) or fine_hit(path.points, check)
+        try:
+            shape, _sharp = round_corners(corners.states, collides)
+            path = replace(ArmPath.along(names, shape), margins=margins)
+            # * Its waypoints, and the samples sent, which cut across its curves (within CORNER_CUT).
+            broken = fine_hit(path.waypoints, checked) or fine_hit(path.points, checked)
+        except PlanningAborted:
+            return PlanResult(None, "cancelled", time.time() - started)
         if broken is None:
             return PlanResult(path, seconds=time.time() - started, direct=corners.direct)
         straight = straight and not corners.direct

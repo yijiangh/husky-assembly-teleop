@@ -579,6 +579,21 @@ def test_a_failed_search_says_what_blocked_it(world, config):
                                   "ur_arm_elbow_joint +0°")
 
 
+def test_a_cancel_after_the_search_found_a_path_ends_its_fine_check(world, config, monkeypatch):
+    """The flag set once the search has its corners: the path's fine check stops at once, the plan is "cancelled"."""
+    start, goal = start_and_goal(config)
+    mirror, scene = synced(world, snapshot(config, start))
+    abort = threading.Event()
+
+    def connect(*_args, **_kwargs):
+        abort.set()
+        return Corners([tuple(start), tuple(goal)])
+
+    monkeypatch.setattr(planner_module, "connect", connect)
+    result = plan_arms(mirror, scene, (ARM,), goal, abort)
+    assert result.path is None and result.reason == "cancelled"
+
+
 def test_a_longer_time_limit_also_allows_more_tries(world, config, monkeypatch):
     """Twice the default time: the search may run twice as long and try twice as often (else the tries end it first)."""
     start, goal = start_and_goal(config)

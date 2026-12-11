@@ -218,6 +218,37 @@ def test_a_callers_timeout_stops_the_search(monkeypatch):
     assert stopped == [True]
 
 
+def test_a_caller_cancelling_its_plan_frees_the_worker_for_the_next_request(monkeypatch):
+    """A caller cancelling the future it waits on (the guide's Cancel) ends the running search, and the next one runs.
+
+    The search sees its abort flag, and the log says that the planner is free.
+    """
+    started, lines = threading.Event(), []
+
+    def search(_pool, request, abort, _log):
+        if request.label == "next":
+            return SOLVED
+        started.set()
+        return RouteResult(MovementResult("failed", "cancelled" if abort.wait(5.0) else "ran out its time"), None)
+
+    monkeypatch.setattr(motion, "run_plan", search)
+
+    async def scenario():
+        plugin = planner()
+        plugin._log = lines.append
+        held = plugin.request_plan(request("held"))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
+        held.cancel()
+        answer = await plugin.request_plan(request("next"))
+        plugin.teardown(None)
+        return answer
+
+    assert asyncio.run(scenario()) is SOLVED
+    assert len(lines) == 2 and lines[0].startswith("held: cancelled after ")
+    assert lines[0].endswith("the planner is free")
+    assert lines[1].startswith("next: free_home solved")
+
+
 def test_what_the_worker_prints_goes_to_the_tamp_log(monkeypatch, capfd):
     """Python's and C's stdout on the worker reach `_log_tamp` line by line; fd 1 is as before once the work is done.
 

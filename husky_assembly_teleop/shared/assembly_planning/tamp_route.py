@@ -6,7 +6,9 @@ solved at the live base, and every searched path checked between its waypoints. 
 
 - ! Worker thread only, on the thread that created the mirror; the mirror plans for the movement's robot.
 - ! tamp and compas_fab borrow the mirror (`lend`) and leave it anywhere: it is synced again after each borrow, after
-  IK, and before every check. tamp can't be cancelled: `abort` is checked between tries.
+  IK, and before every check.
+- `abort` ends tamp's searches within one collision check, in the steps after a found path too (tamp's `cancel.py`);
+  everything else stops before its next try. A cancelled plan fails with "cancelled", never solved.
 - Any error gives a failed result with its text: a path is never accepted unchecked.
 - The searches, checks and results are `route_search.RouteSearch`'s; this module picks them by routine.
 """
@@ -145,7 +147,8 @@ def plan_movement(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, sn
             flange (`RouteResult.goals` of an earlier plan).
         linear_step: A retreat's largest step between waypoints, metres; None: tamp's default (5 mm).
         search: The free searches' settings (`MotionPlanRequest.search`); None: the defaults.
-        abort: Set from another thread to stop between tries.
+        abort: Set from another thread to stop: tamp's searches end within a collision check, the rest before the
+            next try; the result is failed, "cancelled".
         log: Gets a line per try and check, and the IK and linear fallback lines.
         tree: Records the free search's trees while it runs, for drawing; None records nothing.
         ik_skip: The goal by IK passes over this many nearer collision-free solutions (`solve_ik`).
@@ -458,7 +461,7 @@ class Route(RouteSearch):
             RouteResult: Solved.
 
         Raises:
-            Refused: Why it is not, as the failed result's reason.
+            Refused: Why it is not, as the failed result's reason; "cancelled" once `abort` is set.
         """
         prm = self.search.cdfm_planner == "prm"
         self.planner = "tamp.plan_constrained_dual_arm" + ("/prm" if prm else "")
@@ -473,6 +476,7 @@ class Route(RouteSearch):
             started = time.monotonic()
             path, info = self.held_search(goal, SEED_STEP * attempt, targets, backend=self.search.cdfm_planner,
                                           carry=carry)
+            self.stop_if_cancelled()
             if path is not None:
                 kept = f"; {self.margins.note()}; {OWN_ARM_NOTE}" if self.margins is not None else ""
                 if self.margins is not None and self.margins.default != HELD_PLAN_MARGINS.default:
@@ -797,6 +801,8 @@ class Route(RouteSearch):
         The search keeps HELD_PLAN_MARGINS on its way, between its waypoints too (`held_margins`); the roadmap checks
         contact only.
 
+        ! Only the search ("birrt") ends early once `abort` is set; the roadmap runs to its end.
+
         Args:
             goal: Goal values by joint name, one per name in `names`.
             seed: The try's random seed (the roadmap ignores it).
@@ -843,7 +849,8 @@ class Route(RouteSearch):
                 #   reading `goal_conf` as values in that order, and a dict there raises.
                 path, info = plan_constrained_dual_arm(planner, self.mirror.state, active_bar_id=bar,
                                                        goal_conf=[float(goal[name]) for name in self.names],
-                                                       random_seed=seed, **HELD, **roadmap, **seeded)
+                                                       random_seed=seed, abort=self.abort, **HELD, **roadmap,
+                                                       **seeded)
         except ValueError as mismatch:
             # * The roadmap's RoadmapMismatch and "bar not attached to left tool0" are ValueErrors; the search's is a
             #   bug, reported as such by `planned`.

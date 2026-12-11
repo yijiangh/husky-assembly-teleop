@@ -140,4 +140,4 @@ class MotionPlannerContract(Protocol):
         """Plan one servo pass, `request.servo`, from the snapshot's live joints (`plan_servo_step`)."""
 
     def request_cancel(self) -> None:
-        """Cancel every request: queued ones answer "cancelled" unrun, the running one stops at its next try."""
+        """Cancel every request: queued ones answer "cancelled" unrun, the running one stops within about a second."""
