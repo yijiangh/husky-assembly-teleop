@@ -274,7 +274,7 @@ class BaseWigglePlugin(HuskyPlugin):
             return f"none{where}"
         newest = wiggles[-1]
         found = newest.estimate
-        measured = (f"turning centre {100 * found.turning_centre:.1f} cm, xICR {100 * found.x_icr:.1f} cm"
+        measured = (f"turning centre {100 * found.turning_centre:.1f} cm, steering {found.steering_efficiency:.2f}"
                     if newest.measured else "no turning centre")
         if newest.measured and found.problem:
             measured += f", in doubt: {found.problem}"

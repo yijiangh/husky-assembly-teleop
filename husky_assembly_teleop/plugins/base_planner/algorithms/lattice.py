@@ -188,6 +188,8 @@ class Settings:
             the follower model's centre.
         follower_wiggle: (xICR m, steering efficiency) a wiggle measured, put into the follower model: the follower
             drives with them (the path goes out with that model); None for the model as it is.
+        true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the
+            model's. The follower knows none: the path as followed is checked with it.
     """
 
     x_icr_spread: float = XICR_SPREAD
@@ -199,6 +201,7 @@ class Settings:
     narrow_margin: float = NARROW_MARGIN
     true_x_icr: float | None = None
     follower_wiggle: tuple[float, float] | None = None
+    true_y_icr: float | None = None
 
 
 class Lattice(Algorithm):
@@ -410,7 +413,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         traces.clear()
         failed_at = None
         for icr in simulated:
-            trace, why = followed(poses, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)
+            trace, why = followed(poses, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, settings.true_y_icr)
             traces.append((icr, trace))
             if failed_at is not None:
                 continue

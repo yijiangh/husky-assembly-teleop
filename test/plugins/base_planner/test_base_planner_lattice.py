@@ -343,7 +343,7 @@ def test_a_path_refused_as_followed_is_the_reason_and_the_drawing(world, robots,
     The reason names Cindy and the xICR, the detail has both searches, the way drawn is the follower's trace up to
     where it hits her, and Collisions gets the robot there.
     """
-    def straight(poses, icr, model, linear, angular):
+    def straight(poses, icr, model, linear, angular, _y_icr=None):
         return np.linspace(poses[0], poses[-1], 400), ""
 
     monkeypatch.setattr(lattice, "followed", straight)
@@ -592,3 +592,21 @@ def test_a_path_that_hits_as_followed_shows_the_robot_where_it_hits(world, robot
     assert hit is not None and hit.where == "the path as followed" and hit.robot == alice
     at = hit.scene.robots[alice].base.position
     assert 0.0 < at[0] < 4.0 and abs(at[1]) < 1e-6 and any("0806" in other for _, other in hit.pairs)
+
+
+def test_a_loaded_robots_path_turns_about_its_x_icr(world, robots, alice):  # noqa: F811
+    """A wiggle's turning centre 23 cm ahead at steering efficiency 1.65: the path sent swings base_footprint about it.
+
+    Not about the point 38 cm ahead (23 cm x 1.65), where a loaded Cindy's paths turned on 8 Dec 2026.
+    """
+    world.sync(_snapshot(robots))
+    settings = Settings(follower_model="cindy_tiles", follower_wiggle=(-0.23, 1.65), lead=0.0)
+    result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), threading.Event(), settings)
+    assert result.path is not None
+    points = np.array(result.path.points)
+    turning = np.abs(np.diff(points[:, 2])) > 1e-3
+    assert turning.sum() >= 3
+    for lever, still in ((0.23, True), (0.23 * 1.65, False)):
+        centres = points[:, :2] + lever * np.column_stack([np.cos(points[:, 2]), np.sin(points[:, 2])])
+        moved = np.linalg.norm(np.diff(centres, axis=0), axis=1)[turning]
+        assert (moved.max() < 1e-6) == still

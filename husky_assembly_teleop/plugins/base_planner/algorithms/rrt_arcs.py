@@ -67,6 +67,7 @@ class Settings:
     margin: float = COLLISION_MARGIN
     true_x_icr: float | None = None
     follower_wiggle: tuple[float, float] | None = None
+    true_y_icr: float | None = None  # the robot's true yICR, metres; checked in the path as followed (`search`)
 
 
 class RrtArcs(Algorithm):

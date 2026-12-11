@@ -86,7 +86,6 @@ def test_a_wiggle_follows_its_schedule_and_measures_the_turning_centre(wiggle_la
     found = run.estimate
     assert found.turning_centre == pytest.approx(-0.1, abs=0.005) and not found.problem
     assert found.steering_efficiency == pytest.approx(0.9, abs=0.05)
-    assert found.x_icr == pytest.approx(-0.09, abs=0.01)
     assert run.arms["left_ur_arm"]["left_ur_arm_shoulder_pan_joint"] == -1.54
     assert lab.robot.lease_slot.lease is None, "its own lease given back"
 
