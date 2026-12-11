@@ -6,9 +6,10 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
 - A robot with its arms out of stow uses its newest wiggle, if that holds (`BaseWiggleContract`): a follower that
-  takes a model with a path drives with the wiggle's xICR and steering efficiency (planned so, sent with the path);
-  else it keeps its own model and the path is checked around the wiggle's turning centre. Without base_wiggle
-  loaded, the model's.
+  takes a model with a path drives with the wiggle's turning centre as xICR and its steering efficiency (planned so,
+  sent with the path); else it keeps its own model and the path is checked around the wiggle's turning centre.
+  Either way the path as followed is checked with the wiggle's left offset as yICR. Without base_wiggle loaded, the
+  model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's

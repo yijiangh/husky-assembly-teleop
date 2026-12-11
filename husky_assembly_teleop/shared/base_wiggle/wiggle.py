@@ -132,7 +132,7 @@ class WiggleEstimate:
 
     @property
     def text(self) -> str:
-        """One line for a panel: "turning centre -1.9 cm (left -2.1, right -1.7), xICR -1.8 cm, left offset ..."."""
+        """One line for a panel: "turning centre -1.9 cm (left -2.1, right -1.7), steering efficiency 0.95, ..."."""
         line = (f"turning centre {_cm(self.turning_centre)} cm (left {_cm(self.left)}, right {_cm(self.right)}), "
                 f"steering efficiency {self.steering_efficiency:.2f}, left offset {_cm(self.left_offset)} cm")
         return f"{line}; {self.problem}" if self.problem else line
