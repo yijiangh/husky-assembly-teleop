@@ -1036,6 +1036,37 @@ def test_a_transfer_that_finds_no_path_plans_the_same_goal_again_in_auto_only(mo
         assert len({request.goals for request in planner.requests}) == 1
 
 
+def test_a_transfer_without_a_path_tries_a_long_turn_the_other_way_round(monkeypatch):
+    """Cindy's transfer, a pan 170° from its goal: Auto's second search goes -190° to it, the third as the first."""
+    pan = "right_ur_arm_shoulder_pan_joint"
+    names = [name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm)]
+
+    def pans(turned: float) -> tuple[list[float], float]:
+        """The pan's goal in each search Auto asks for when IK turns it by `turned`, and the pan now."""
+        lab = Guide(monkeypatch, "B21_J_transfer")
+        lab.guide.mode = AUTO
+        planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=False, turned={pan: turned})
+
+        async def plan():
+            await lab.ticks()
+            part = next(each for each in lab.guide.parts if each.movement == "B21_J_transfer" and each.kind != DRIVE)
+            loaded = lab.run.view.process
+            step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+            return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+        now = lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[pan]
+        return [request.goals[names.index(pan)] for request in planner.requests], now
+
+    # * First where the goal has the pan; then IK answers it 170° from the arm now, on the side with room for both.
+    (authored, *_), now = pans(0.0)
+    long_turn = np.radians(170.0) * (1.0 if now > 0.0 else -1.0)
+    goals, _ = pans(now + long_turn - authored)
+    other = now + long_turn - np.sign(long_turn) * 2 * np.pi
+    assert goals == pytest.approx([now + long_turn, other, now + long_turn])
+
+
 def test_a_transfer_goal_turns_each_joint_to_the_value_nearest_the_arms_now(monkeypatch):
     """Cindy's B21_J transfer, IK a whole turn off on one wrist: the search gets it a turn back, as motion planner."""
     wrist = "left_ur_arm_wrist_3_joint"
@@ -1247,6 +1278,44 @@ def test_both_arms_go_home_in_one_arm_planner_search(monkeypatch):
     assert (request.arm, [arm for arm, _goal in request.also]) == ("left_ur_arm", ["right_ur_arm"])
     assert len(request.goals) == 12 and planner.solved == [], "home is a joint goal: no IK"
     assert len(route.result.trajectory.joint_names) == 12 and route.planner == "arm_planner.rrt_connect"
+
+
+def test_a_way_home_without_a_path_tries_the_long_turn_the_other_way_round_on_the_next_prepare(monkeypatch):
+    """Cindy's B20_R way home, her left pan 186° from it: in Mode Off the second Prepare searches a whole turn off."""
+    pan = "left_ur_arm_shoulder_pan_joint"
+
+    def lab_at(finds: bool, from_home: float | None = None):
+        """A guide at the way home and its planning call; Cindy's left pan `from_home` radians from the goal's."""
+        lab = Guide(monkeypatch, "B20_R_home")
+        planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=finds)
+
+        async def plan():
+            await lab.ticks()
+            part = next(each for each in lab.guide.parts if each.label == "B20_R_home: home")
+            loaded = lab.run.view.process
+            step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+            if from_home is not None:
+                lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[pan] = home + from_home
+            return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+        return planner, plan
+
+    home = 0.0
+    planner, plan = lab_at(finds=True)
+    asyncio.run(plan())
+    home = planner.requests[0].goals[0]
+    planner, plan = lab_at(finds=False, from_home=np.radians(186.0))
+    for _press in range(3):
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+    planner.finds = True
+    route, _basis, _path, _warned = asyncio.run(plan())
+    pans = [request.goals[0] for request in planner.requests]
+    assert pans == pytest.approx([home, home + 2 * np.pi, home, home + 2 * np.pi]), "the left arm's pan is first"
+    assert route.goal_joints[pan] == pytest.approx(home + 2 * np.pi), "the route ends where it was planned to"
+    # * A path found starts over: the next plan goes to the process's joints first.
+    asyncio.run(plan())
+    assert planner.requests[-1].goals[0] == pytest.approx(home)
 
 
 def test_the_arm_planner_waits_until_the_live_scene_shows_the_part(monkeypatch):

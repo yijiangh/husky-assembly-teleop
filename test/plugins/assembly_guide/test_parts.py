@@ -93,6 +93,10 @@ def test_a_part_is_at_its_end_within_the_followers_tolerance_and_a_degree_per_jo
     assert arm_arrived([value + math.radians(0.9) for value in goal], goal)
     assert not arm_arrived([value + math.radians(1.1) for value in goal], goal)
     assert not arm_arrived(None, goal)
+    # * Home and stow: a joint a whole turn off is the same posture.
+    wound = [goal[0] + math.tau, *goal[1:]]
+    assert not arm_arrived(wound, goal) and arm_arrived(wound, goal, whole_turns=True)
+    assert not arm_arrived([goal[0] + math.pi, *goal[1:]], goal, whole_turns=True)
     half = math.radians(179.0) / 2
     pose = Pose((1.05, 2.0, 0.0), (0.0, 0.0, math.sin(half), math.cos(half)))
     assert base_arrived(pose, (1.0, 2.0, math.radians(-179.0)))

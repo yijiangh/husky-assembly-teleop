@@ -16,6 +16,8 @@ TURN_SLACK = 1e-9
 LIMIT_TOLERANCE = 1e-6
 #: Whole turns tried either side of the nearest equivalent value.
 _TURNS = (0, -1, 1, -2, 2)
+#: A goal joint turning further than this from its start has another way round worth a try, radians (`other_turn`).
+LONG_TURN = np.radians(150.0)
 #: The shoulder lift, and the values it reaches without the upper arm pointing down into the platform (+90°, the same
 #: as -270°), radians: an upright arm never turns its lift through either end.
 LIFT_JOINT = "shoulder_lift_joint"
@@ -72,6 +74,27 @@ def unwrap_to_nearest(goal: Sequence[float], start: Sequence[float], lower: Sequ
         if in_range:
             nearest[index] = min(in_range, key=lambda value: abs(value - start[index]))
     return nearest
+
+
+def other_turn(goal: Sequence[float], start: Sequence[float], lower: Sequence[float],
+               upper: Sequence[float]) -> np.ndarray | None:
+    """`goal` with each joint that turns over LONG_TURN from its start going the other way round (same flange pose).
+
+    Args:
+        goal: Goal joint values, radians, as `unwrap_to_nearest` gave them.
+        start: Start joint values, same order.
+        lower: Lower limits, same order (`turn_limits`).
+        upper: Upper limits, same order.
+
+    Returns:
+        np.ndarray | None: The goal, such joints one whole turn towards the start's far side where that is within
+            the limits; None when no joint changes.
+    """
+    goal, start = np.asarray(goal, dtype=float), np.asarray(start, dtype=float)
+    other = goal - np.sign(goal - start) * 2.0 * np.pi
+    change = (np.abs(goal - start) > LONG_TURN) & (other >= np.asarray(lower) - TURN_SLACK) \
+        & (other <= np.asarray(upper) + TURN_SLACK)
+    return np.where(change, other, goal) if change.any() else None
 
 
 def joint_limits(urdf: Path, names: Sequence[str]) -> tuple[np.ndarray, np.ndarray]:
