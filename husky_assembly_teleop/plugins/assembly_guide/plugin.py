@@ -40,9 +40,10 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
   Station row picks one by name for the shown action, Save base on the drive to the loading station keeps where the
   robot stands (`save_station`); the process plugin holds the pick, the run keeps it. With none picked the guide
   chooses (`stations.py`): the nearest to the drive with the bar's target with room to wiggle, checked when the drive
-  to the station is shown and again before it is planned, the nearest unchecked until then. Its choice is kept like a
-  pick once that drive is sent, at its end or done, or a later part of the action starts: nothing moves the station
-  under a bar being loaded. The Loading pose folder's station line says which station, and who chose.
+  to the station is shown and again before it is planned, the nearest unchecked until then. Its choice, once checked,
+  is kept like a pick once that drive is sent, at its end or done, or a later part of the action starts: nothing moves
+  the station under a bar being loaded. A station changed makes its drive and the parts up to the wiggle to do again.
+  The Loading pose folder's station line says which station, and who chose.
 - The process panel draws the shown action's travel to load and transfer with its bar's saved carry, as they run: the
   loading posture from the travel to load's end, the posture before insert from the transfer's (`request_saved_carry`).
 - A previewed arm move also shows in the Guide plots window (its joints over the Preview time, with a line at it),
@@ -933,8 +934,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
     def _follow_stations(self, ctx: PluginContext) -> None:
         """Keep each drive to a loading station on its action's station in force; not while a procedure runs.
 
-        A drive whose station changed is to do again: its result was for the station there was. The shown action's
-        open choice is told to the process plugin, for the base planner's Load: Station.
+        A drive whose station changed is to do again, with the parts after it up to the wiggle (`_station_changed`):
+        their results were for the station there was. The shown action's open choice is told to the process plugin,
+        for the base planner's Load: Station.
         """
         process = self._process(ctx)
         for action, index in self._station_parts.items():
@@ -942,12 +944,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
             if pose is None:
                 continue
             if self._stations_seen.get(action, pose) != pose:
-                self._done.discard(index)
-                self._skipped.discard(index)
-                self._reopened.discard(index)
-                self._flagged.pop(index, None)
-                self._flagged_by.pop(index, None)
-                self._outcomes.pop(index, None)
+                self._station_changed(ctx, index)
             self._stations_seen[action] = pose
             if self.parts[index].base != pose:
                 self.parts[index] = replace(self.parts[index], base=pose)
@@ -958,6 +955,32 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 (choice := self.station_choice(ctx, shown)) is not None and \
                 process.open_stations.get(shown) != choice.pick:
             process.request_open_station(shown, choice.pick)
+
+    def _station_changed(self, ctx: PluginContext, index: int) -> None:
+        """Make the drive to a station that changed and its action's parts up to the wiggle to do again, as Redo does.
+
+        Only when one of them is done; the executor forgets the travel to load it finished there.
+        """
+        action = self.parts[index].action
+        wiggle = next((each for each in range(index, len(self.parts))
+                       if self.parts[each].action == action and self.parts[each].kind == WIGGLE), index)
+        span = range(index, wiggle + 1)
+        done = [each for each in span if self.is_done(ctx, self.parts[each], each)]
+        if not done:
+            return
+        keys = set().union(*(self.parts[each].done_keys for each in span))
+        if keys:
+            self._executor(ctx).request_forget(action, keys)
+        self._done.difference_update(span)
+        self._skipped.difference_update(span)
+        self._flagged = {each: flag for each, flag in self._flagged.items() if each not in span}
+        self._flagged_by = {each: by for each, by in self._flagged_by.items() if each not in span}
+        self._forget_results(span)
+        self._reopened |= {each for each in span
+                           if self.parts[each].kind in (DRIVE, MOVE) and self.at_end(ctx, self.parts[each])}
+        ctx.log_info(f"guide: {action}'s loading station changed: {self.parts[index].label} and the parts after it up "
+                     f"to the wiggle are to do again")
+        self._record(ctx, "station changed", self.parts[index], redone=[self.parts[each].label for each in done])
 
     def _follow_choice(self, ctx: PluginContext) -> None:
         """Check the stations' room once the drive to a station with none picked is shown; not again while it stays."""
@@ -1043,9 +1066,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
     def _keep_choice(self, ctx: PluginContext, action: str) -> None:
         """Make the guide's choice the action's own station, kept by the run: its drive was sent, or the bar is on.
 
-        Nothing for an action with a station of its own, or that loads at none.
+        Nothing for an action with a station of its own, that loads at none, or whose choice is not checked yet.
         """
-        if not self._station_open(ctx, action) or (choice := self.station_choice(ctx, action)) is None:
+        if not self._station_open(ctx, action) or (choice := self.station_choice(ctx, action)) is None \
+                or not choice.checked:
             return
         said = self._process(ctx).request_set_station(action, choice.pick)
         if said.startswith("not set"):
@@ -1758,8 +1782,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                    "Prepare again" if self.at_station(part) else
                                    "the base target (a base offset kept or reset) changed while the drive waited for "
                                    "Go: Prepare again")
-            # * Sent: the guide's choice is the action's own from here on, whatever the scene does.
-            self._keep_choice(ctx, part.action)
+            if self.at_station(part):
+                # * Sent: the guide's choice is the action's own from here on, whatever the scene does. ! Only this
+                #   drive's: a park before it drives elsewhere, its station not checked yet (B50, 10 Dec).
+                self._keep_choice(ctx, part.action)
         sent_here = await self._commit(ctx, planner, plan, unknown, serial, "the drive")
         if not sent_here and not self.at_end(ctx, part):
             # * The panel's drive of this plan ended elsewhere (stopped, or replanned there): plan again from here.

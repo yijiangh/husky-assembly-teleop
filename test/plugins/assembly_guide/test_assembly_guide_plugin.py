@@ -2637,7 +2637,7 @@ def test_save_base_on_the_station_drive_keeps_where_the_robot_stands_as_the_acti
 
 
 def test_a_station_saved_or_reset_keeps_what_the_other_parts_left_and_makes_its_drive_to_do_again(monkeypatch):
-    """Only the drive whose station moved loses its result; reset, it goes to the lab file's station again."""
+    """A moved station redoes its drive and the parts up to the wiggle; reset, the drive goes to the lab file's."""
     lab, _saved = carried(monkeypatch)
 
     async def walk():
@@ -2645,13 +2645,15 @@ def test_a_station_saved_or_reset_keeps_what_the_other_parts_left_and_makes_its_
         guide = lab.guide
         _show_station_drive(lab)
         index = guide.index
-        guide._done.update((index, index + 2))
+        other = next(each for each, part in enumerate(guide.parts) if part.action != "B20_J")
+        assert guide.parts[index + 2].kind == WIGGLE
+        guide._done.update((other, index, index + 2))
         lab.bases[CINDY] = Pose((2.0, -1.0, 0.0))
         guide.save_base(lab.ctx)
         lab.ctx.t += 1.0
         guide.save_base(lab.ctx)
         await lab.ticks()
-        assert guide._done == {index + 2}, "the wiggle's result stays, the drive's went with its old station"
+        assert guide._done == {other}, "another action's part stays; the drive and the wiggle went with the old station"
         assert guide.part.base == (2.0, -1.0, 0.0) and guide.at_end(lab.ctx, guide.part)
         assert lab.process.request_reset_station("B20_J") == "B20_J: the guide chooses its loading station again"
         await lab.ticks()
@@ -2880,6 +2882,81 @@ def test_done_at_the_station_keeps_the_guides_choice_without_a_drive(monkeypatch
         lab.guide.done(lab.ctx)
         await lab.ticks()
         assert lab.process.stations == {"B20_J": StationPick(*FOUR["S8"], "S8", "guide: nearest with room")}
+
+    asyncio.run(walk())
+
+
+def test_a_park_before_the_station_drive_keeps_no_station_and_the_drive_goes_to_the_one_checked(monkeypatch):
+    """B50, 10 Dec: Alice's park drive, sent before Cindy's drive to the station, made the unchecked nearest her own.
+
+    Now the park keeps nothing; the station drive's Prepare checks, and only its Go keeps the station checked.
+    """
+    lab, _saved = carried(monkeypatch, FOUR)
+    lab.guide.park_idle = True
+    lab.ctx.plugins["arm_planner"] = StowPlanner(lab.robots)
+    lab.rooms["S8"] = NO_ROOM_AT_S8
+    alice = robot_config("a200-0804")
+    lab.alice.arms["ur_arm"].state.joint_positions.update(
+        {f"ur_arm_{name}": float(value) for name, value in zip(UR_JOINT_NAMES, alice.arms[0].stow_joints)})
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        park = next(index for index, each in enumerate(guide.parts)
+                    if each.action == "B20_J" and each.kind == PARK and each.robot == "a200-0804")
+        guide._show(lab.ctx, park, select=False)
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert guide.procedure.prompt.startswith("Drive alice (0804), park alice (0804)")
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert guide.is_done(lab.ctx, guide.parts[park], park) and lab.base_planner.requests[-1].goal == tuple(
+            alice.park_pose)
+        assert lab.process.stations == {} and lab.room_checks == [], "the park's drive keeps no station"
+        assert not any(event["event"] == "station chosen" for event in guide_events(lab))
+        # * The station drive's Prepare, at once in the tick it is shown (Auto, God): it checks before it plans.
+        _show_station_drive(lab)
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert lab.room_checks and lab.base_planner.requests[-1].goal == FOUR["S5"], "S8 has no room"
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.process.stations == {"B20_J": StationPick(*FOUR["S5"], "S5", "guide: nearest with room")}
+
+    asyncio.run(walk())
+
+
+def test_a_station_changed_after_its_travel_to_load_makes_the_drive_and_the_parts_up_to_the_wiggle_to_do_again(
+        monkeypatch):
+    """B50, 10 Dec: driven to S8, loaded, no room to wiggle; Station › Auto chose S5: drive, travel, wiggle again."""
+    lab, _saved = carried(monkeypatch, FOUR)
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        _show_station_drive(lab)
+        index = guide.index
+        await lab.ticks()
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        assert lab.process.stations["B20_J"].name == "S8"
+        load, wiggle = guide.parts[index + 1], guide.parts[index + 2]
+        assert load.routine is Routine.FREE_TO_LOAD and wiggle.kind == WIGGLE
+        lab.executor.done.setdefault("B20_J", set()).update(load.done_keys)
+        guide._outcomes[index + 2] = Check("failed", BAD, "no wiggle here: the turn comes within 25 cm of bars/B34")
+        assert guide.is_done(lab.ctx, guide.part, index) and guide.is_done(lab.ctx, load, index + 1)
+        assert guide.next_to_do(lab.ctx, index) == index + 2
+        lab.rooms["S8"] = NO_ROOM_AT_S8
+        guide.pick_station(lab.ctx, "Auto")
+        await lab.ticks()
+        assert guide.station(lab.ctx, "B20_J") == FOUR["S5"]
+        assert not guide.is_done(lab.ctx, guide.part, index) and not guide.is_done(lab.ctx, load, index + 1)
+        assert lab.executor.forgot[-1] == ("B20_J", load.done_keys) and index + 2 not in guide._outcomes
+        assert guide.next_to_do(lab.ctx, index) == index, "God goes on from the drive, not the old wiggle failure"
+        assert any("loading station changed" in line for line in lab.ctx.lines("info"))
 
     asyncio.run(walk())
 
