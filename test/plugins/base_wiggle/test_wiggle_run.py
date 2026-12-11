@@ -16,7 +16,9 @@ from husky_assembly_teleop.shared.base_wiggle import run as run_module
 from husky_assembly_teleop.shared.base_wiggle.run import RAMP_DOWN, WiggleRun, checked_angle, run_wiggle
 from husky_assembly_teleop.shared.base_wiggle.wiggle import WiggleSettings, command_at
 from husky_assembly_teleop.world.clearance import BASE_DRIVE, Clearance, ClearanceRefused
+from husky_assembly_teleop.world.lab import floor_id
 from scaffolding_assembly_core.ids import robot_id
+from scaffolding_assembly_core.scene import Scene
 
 pytestmark = pytest.mark.safety
 
@@ -103,7 +105,7 @@ def test_a_robot_turning_15_percent_fast_is_not_aborted(wiggle_lab):
 
 def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
     """The poses the sweep checks reach `checked_angle` each way from the start heading, the abort's limit."""
-    checked = []
+    checked, synced = [], []
 
     class World:
         def sync(self, scene):
@@ -111,6 +113,7 @@ def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
 
         def path_hit(self, own, poses, margin):
             checked.append(poses)
+            synced.append((self.scene, margin))
 
         def close(self):
             pass
@@ -119,9 +122,17 @@ def test_the_sweep_checks_exactly_the_headings_the_run_may_reach(monkeypatch):
     monkeypatch.setattr(run_module, "clearance_problem", lambda robot: "")
     monkeypatch.setattr(run_module, "with_stand_ins", lambda scene, own: SimpleNamespace(scene=scene))
     robot = SimpleNamespace(base=SimpleNamespace(position=(0.0, 0.0, 0.0), orientation=(0.0, 0.0, 0.0, 1.0)))
-    snapshot = SimpleNamespace(robots={robot_id(SERIAL): robot})
+    floor = SimpleNamespace(id=floor_id("obstacles"), label="floor")
+    # * A process body's scene id has the process plugin's prefix; its label is its id in the process.
+    ground = SimpleNamespace(id="process/ground/WG0", label="ground/WG0")
+    snapshot = Scene(tick=0, time=0.0, bodies={floor.id: floor, ground.id: ground}, world_poses={},
+                     robots={robot_id(SERIAL): robot})
     settings = WiggleSettings(angle=math.radians(60.0))
     assert run_module.sweep_problem(snapshot, SERIAL, settings) == ""
+    # * Twice: without the floor and the process's ground at the full margin, then with them at the stop.
+    assert [(list(scene.bodies), round(margin, 3)) for scene, margin in synced] == [
+        ([], round(BASE_DRIVE.stop + 2 * run_module.MAX_CENTRE * math.sin(checked_angle(settings) / 2), 3)),
+        ([floor.id, ground.id], BASE_DRIVE.stop)]
     yaw = checked[0][:, 2]
     assert yaw.max() == pytest.approx(checked_angle(settings)) and yaw.min() == pytest.approx(-checked_angle(settings))
 
