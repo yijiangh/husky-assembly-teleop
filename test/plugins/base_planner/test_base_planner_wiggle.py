@@ -65,10 +65,12 @@ HOLDS = Holding(wiggle(), "", math.radians(0.4))
 MOVED = Holding(wiggle(), "the arms moved since the last wiggle (right elbow 12° off)", math.radians(12.0))
 
 
-def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=(), panel=None) -> SimpleNamespace:
+def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settings=(), panel=None,
+                     detail: str = "") -> SimpleNamespace:
     """Plan a short drive for Cindy with the lattice stubbed to find TURN; `holding` from a fake base_wiggle plugin.
 
-    `settings` go with the request; `panel` are the settings the panel shows (None: no panel).
+    `settings` go with the request; `panel` are the settings the panel shows (None: no panel); `detail` comes with the
+    lattice's path.
 
     Returns:
         SimpleNamespace: planner, the settings the lattice got, what `narrowed` got (model xICR, true_x_icr; the
@@ -80,7 +82,7 @@ def search_for_cindy(lab: RobotLab, holding: Holding | None, monkeypatch, settin
         lab.ctx.plugins["base_wiggle"] = SimpleNamespace(
             holding=lambda ctx, serial: asked.append(serial) or holding)
     lattice = planner._algorithms[0]
-    lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN)
+    lattice.plan = lambda *args: seen.append(args[5]) or PlanResult(TURN, detail=detail)
 
     def narrowed_recorder(_world, own, path, margin, kept, model, spread, abort=None, true_x_icr=None,
                           true_y_icr=None):
@@ -212,6 +214,13 @@ def test_a_requests_own_settings_win_over_the_panels(monkeypatch):
                              panel=panel)
     assert (found.settings.lead, found.settings.x_icr_spread) == (0.2, 0.05)
     assert "; planned with lead 0.20 m" in found.message and "xICR ±" not in found.message
+
+
+def test_a_path_found_with_a_longer_lead_says_so_in_its_line(monkeypatch):
+    """The lattice's note on a path found with a setting it changed (its 1 m drive in) goes into the plan's line."""
+    note = "planned with lead 1.00 m (refused as followed at 0.50 m)"
+    assert f"; {note}" in search_for_cindy(RobotLab(), None, monkeypatch, detail=note).message
+    assert "planned with" not in search_for_cindy(RobotLab(), None, monkeypatch).message
 
 
 @pytest.mark.safety

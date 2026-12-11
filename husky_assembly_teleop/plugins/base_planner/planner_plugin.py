@@ -273,8 +273,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             shift = f"; {moved[0]}" if moved else ""
             wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}"
                        if wiggle is not None and wiggle.holds else "")
+            found_with = f"; {result.detail}" if result.detail else ""
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
-                    f"{stand_ins}{shift}{wiggled}{changed}{close_note(path, settings.margin)}"), \
+                    f"{stand_ins}{shift}{wiggled}{changed}{found_with}{close_note(path, settings.margin)}"), \
                 bool(guessed or others or path.close or moved)
 
         return Search(label=f"plan {serial}", message=f"planning for {short_serial(serial)}…{guess}", work=work,

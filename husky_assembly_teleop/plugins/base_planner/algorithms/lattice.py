@@ -292,10 +292,13 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
                 until = deadline if skip else (time.time() + deadline) / 2.0
                 again = _plan_one(world, own, start, goal, abort, retry, debug, until, backwards, [], skip=skip)
                 if again.path is not None:
-                    result = again
+                    # * The plan's line names the longer lead, as it names a setting off its default.
+                    result = again if skip else replace(again, detail=f"planned with lead {LONG_LEAD:.2f} m (refused "
+                                                                      f"as followed at {settings.lead:.2f} m)")
                     break
         if result.path is not None or abort.is_set():
-            return PlanResult(result.path, result.reason, time.time() - started, hit=result.hit, direct=result.direct)
+            return PlanResult(result.path, result.reason, time.time() - started, hit=result.hit, direct=result.direct,
+                              detail=result.detail if result.path is not None else "")
         details.append(f"{side}: {result.detail or result.reason}")
         if stuck and stuck[0].distance < closer[0]:
             closer = (stuck[0].distance, result)

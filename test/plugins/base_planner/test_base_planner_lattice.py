@@ -325,6 +325,9 @@ def test_a_drive_in_refused_as_followed_is_searched_again(world, robots, alice, 
     result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, -2.0, 1.0), threading.Event())
     again = [(lattice.LONG_LEAD, ())] + ([] if longer_clear else [(Settings().lead, ("backwards",))])
     assert result.path is found and calls == [(Settings().lead, ()), *again], "the first direction, again"
+    # * The plan's line names the longer lead (`PlanResult.detail`).
+    lead = f"planned with lead {lattice.LONG_LEAD:.2f} m (refused as followed at {Settings().lead:.2f} m)"
+    assert result.detail == (lead if longer_clear else "")
 
 
 def test_with_both_drives_in_left_out_the_search_finishes_at_the_target_itself(world, robots, alice):  # noqa: F811
