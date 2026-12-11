@@ -41,8 +41,9 @@ what you read to recover.
    and 74xx ports are in use first. Start it in its own tmux session with a domain, router port, page port and scratch
    home of its own (`scripts/fake_lab/`: `FAKE_LAB_SESSION`, `FAKE_LAB_DOMAIN`, `FAKE_LAB_PORT`, `FAKE_LAB_HOME`).
    A worktree needs an overlay install (`FAKE_LAB_OVERLAY`) and its submodule folders linked to the right commits.
-2. **A mock Drive.** `scripts/fake_lab/drive.sh` copies the process. The real Drive is read only. Planner data the run
-   needs (saved carries, the BiRRT's `starts.json`) must be copied or planned into the mock Drive too.
+2. **A mock Drive.** `scripts/fake_lab/drive.sh` copies the process and makes the real Drive's `data_experiment/`
+   folders, empty. The real Drive is read only. Planner data the run needs (saved carries, the BiRRT's `starts.json`)
+   must be copied or planned into the mock Drive too.
 3. **The remote panel.** Start the monitor with `FAKE_LAB_REMOTE=<port>`
    ([simulation_manual.md](../lab/simulation_manual.md), "The monitor run by a script"). `scripts/sim_remote.py` lists every control,
    presses buttons, sets values and reads panel text. It refuses unless every robot, tool and the relay is simulated.
