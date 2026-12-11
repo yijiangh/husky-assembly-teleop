@@ -11,6 +11,7 @@ import pytest
 from scipy.spatial.transform import Rotation
 from planning_fixtures import purged_process
 
+from husky_assembly_teleop.shared.assembly_planning import carry_plan
 from husky_assembly_teleop.shared.assembly_planning.carry_plan import (
     ANY_CLASS, CARRY_FILE, CARRY_FORMAT, ROADMAP_FILE, STARTS_FILE, CarryReplan, SavedCarry, read_carry, station_in)
 from husky_assembly_teleop.shared.assembly_planning.route_search import Refused
@@ -247,3 +248,12 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     with pytest.raises(Refused, match=r"no path from a loading pose .* in the time \(carry_no_route\); log: "):
         failed.adopt()
     assert read_carry(str(root), purged.process, "B20_J").loading_class == "back"
+
+
+def test_every_reason_tamps_carry_search_fails_with_has_its_words():
+    """The BiRRT's reasons (`carry_search.failure`): how far the best class got, or how all found paths failed."""
+    carry_search = pytest.importorskip("husky_assembly_tamp.motion_planner.carry_search")
+    reasons = {*carry_search.OUTCOMES.values(), "carry_goal_unholdable", "carry_no_class", "carry_goals_refused",
+               "carry_starts_refused", "carry_loading_not_reachable", "carry_post_failed"}
+    assert reasons <= set(carry_plan.REPLAN_FAILURES)
+    assert "cannot travel to" in carry_plan.REPLAN_FAILURES["carry_loading_not_reachable"]

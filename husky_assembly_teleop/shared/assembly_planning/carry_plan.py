@@ -81,7 +81,11 @@ REPLAN_FAILURES = {
     "carry_no_class": "no class of loading pose was asked for",
     "carry_no_loading_posture": "the arms cannot hold the bar at any loading pose of this class without a collision",
     "carry_no_start_on_goal_solutions": "no loading posture of this class is on the arms' postures at the insert start",
+    "carry_no_room_at_goal": "every loading posture of this class leaves too little room around the arms and the "
+                             "bar at the insert base",
     "carry_starts_refused": "the base cannot drive in with any loading pose asked about",
+    "carry_loading_not_reachable": "every path found starts at a loading posture the empty arms cannot travel to "
+                                   "from home",
     "carry_goals_refused": "the insert or the retreat cannot follow from any end posture found",
     "carry_no_route": "no path from a loading pose to the insert start was found in the time",
     "carry_ends_refused": "every path found was refused after the search",
