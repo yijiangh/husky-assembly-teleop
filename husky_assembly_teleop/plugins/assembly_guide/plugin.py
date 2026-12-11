@@ -60,7 +60,7 @@ import asyncio
 import math
 from dataclasses import replace
 from html import escape
-from typing import TYPE_CHECKING, Collection
+from typing import TYPE_CHECKING, Collection, Sequence
 
 import viser
 
@@ -74,7 +74,7 @@ from ...plugin_api.concurrency import WaitTimeout
 from ...plugin_api.context import PluginContext
 from ...plugin_api.plugin import HuskyPlugin, register
 from ...shared.assembly_planning.joints import arm_joint_names, other_turn, turn_limits, unwrap_to_nearest
-from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify
+from ...shared.assembly_planning.movement import Routine, UnknownMovement, classify, routine_or_none
 from ...shared.arm_planner_contract import ArmPlanRequest
 from ...shared.process_contract import OPERATOR, Carry, StationPick, pick_text, station_text
 from ...shared.process_scene.live_scene import showing
@@ -232,8 +232,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._built: tuple | None = None
         #: Whether building the parts again waits for what runs to end (`follow`): the notes say so meanwhile.
         self._build_waits = False
-        #: Action -> its bar's saved carry, or why there is none (`_saved_carry`).
+        #: Action -> its bar's saved carry, or why there is none (`_saved_carry`); its robot's process home
+        #: (`_home_joints`).
         self._loading: dict[str, SavedCarry | str] = {}
+        self._homes: dict[str, dict[str, float] | None] = {}
         #: The actions that carry their bar from a loading station; the class Plan carry again asks for; the carry
         #: being planned again, or the last one; how that one ended, as a chip.
         self._carrying: frozenset[str] = frozenset()
@@ -314,6 +316,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self.arm_planner_moves = True
         #: Park every robot an action does not use before it (`parts.park_parts`): the "Park idle robots" box.
         self.park_idle = True
+        #: Whether a way home first goes back to its bar's loading posture (`_loading_way`): the "Way home: loading
+        #: posture first" box.
+        self.home_to_loading = True
         #: What the preview shows: ("base", serial) or ("joints", serial, joint names, base pose).
         self._previewing: tuple | None = None
         self._done_press, self._redo_press, self._auto_press = SecondPress(), SecondPress(), SecondPress()
@@ -455,6 +460,14 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                              "they were left")
                 park.on_update(ctx.defer_value("park idle robots", lambda value: setattr(
                     self, "park_idle", bool(value)), operator_only=True))
+                loading = gui.add_checkbox("Way home: loading posture first", True,
+                                           hint="After a retreat, a way home first searches back to the loading "
+                                                "posture its bar was carried in with (the saved carry's first row), "
+                                                "so the robot drives out as it drove in; a search without a path "
+                                                "goes on to the process's home. Without a saved carry, and with "
+                                                "this off: home")
+                loading.on_update(ctx.defer_value("way home to the loading posture", lambda value: setattr(
+                    self, "home_to_loading", bool(value)), operator_only=True))
         # * The previewed arm move's plots in a window of their own at the bottom, minimized until there is one.
         with plots_window(ctx.view, "Guide plots", viser.Icon.CHART_LINE, GUIDE_PLOTS_X) as self._plots_panel:
             self._plots = PlanPlots(ctx.view.gui, grasp=True, timed=True)
@@ -702,15 +715,40 @@ class AssemblyGuidePlugin(HuskyPlugin):
         return carry.start if isinstance(carry, SavedCarry) else carry
 
     def _near_carry(self, ctx: PluginContext, part: GuidePart, again: bool = False) -> SavedCarry | str:
-        """A part's saved carry, turned to start nearest its arms now (`SavedCarry.near`); or why there is none."""
+        """A part's saved carry, turned to start nearest its robot's process home (`_turned`); or why there is none."""
         carry = self._saved_carry(ctx, part.action, again)
-        if not isinstance(carry, SavedCarry):
-            return carry
-        serial = self.serial_for(part)
+        return self._turned(ctx, carry, part.action, self.serial_for(part)) if isinstance(carry, SavedCarry) else carry
+
+    def _turned(self, ctx: PluginContext, carry: SavedCarry, action: str, serial: str | None) -> SavedCarry:
+        """A saved carry turned by whole turns to start nearest the process's home of `action`'s robot (`near`).
+
+        ! Home, not the arms now: the travel to load and a way home's loading posture then agree on the turns, and
+          a wrist never drifts a turn from bar to bar into its tool (B36, 10 Dec). The arms now stand in for joints
+          the process has no home for.
+        """
         robot = ctx.scene.snapshot.robots.get(robot_id(serial)) if serial else None
         if robot is None or not set(carry.joint_names) <= set(robot.joints):
             return carry
-        return carry.near(robot.joints, *turn_limits(robot.model.urdf, carry.joint_names))
+        beside = {**robot.joints, **(self._home_joints(ctx, action) or {})}
+        return carry.near(beside, *turn_limits(robot.model.urdf, carry.joint_names))
+
+    def _home_joints(self, ctx: PluginContext, action: str) -> dict[str, float] | None:
+        """The joints the process's way home of `action`'s robot ends on: its next from `action` on, else its last.
+
+        None without one. Read once per build of the parts.
+        """
+        if action not in self._homes:
+            process = self._run(ctx).view.process.process
+            robot, after, home = process.actions[action].robot, False, None
+            for each, movement in process.movements():
+                after = after or each.id == action
+                if each.robot != robot or routine_or_none(each, movement) is not Routine.FREE_HOME:
+                    continue
+                home = dict(movement.target.joints[robot])
+                if after:
+                    break
+            self._homes[action] = home
+        return self._homes[action]
 
     def _saved_carry(self, ctx: PluginContext, action: str, again: bool = False) -> SavedCarry | str:
         """The saved carry of an action's bar, or why there is none.
@@ -726,6 +764,20 @@ class AssemblyGuidePlugin(HuskyPlugin):
             except Refused as refused:
                 self._loading[action] = str(refused)
         return self._loading[action]
+
+    def _loading_way(self, ctx: PluginContext, part: GuidePart, names: Sequence[str]) -> list[float] | None:
+        """The loading posture a way home may end in instead: the first row of its bar's saved carry.
+
+        On the whole turns the travel to load took (`_turned`). None with the box off, without a saved carry of the
+        bar, or with one for other joints.
+        """
+        actions = self._run(ctx).view.process.process.actions
+        joined = next((each for each in self._carrying if actions[each].bar == actions[part.action].bar), None)
+        carry = self._saved_carry(ctx, joined, again=True) if self.home_to_loading and joined is not None else None
+        if not isinstance(carry, SavedCarry) or not set(names) <= set(carry.start):
+            return None
+        start = self._turned(ctx, carry, joined, self.serial_for(part)).start
+        return [start[name] for name in names]
 
     def _search(self, ctx: PluginContext) -> FreeSearch:
         """The run's Advanced planning settings: the held transfer's planner, the roadmaps and saved carries' folder."""
@@ -848,6 +900,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
                            if (serial := find_robot_serial(ctx.config.robots, robot.serial or ""))}
             self._outcomes.clear()
             self._loading.clear()
+            self._homes.clear()
             self._goal = self._basis = None
             # * Built with any station of the robot: `_follow_stations` puts each drive on its action's.
             self.parts = schedule_parts(loaded, ctx.config.robots, process.transfer_as_free, self.park_idle,
@@ -2097,6 +2150,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         try with the long turns the other way round (`other_turn`); a Prepare after a search without a path goes on
         in that order, so in Mode Off the second press tries the other way. The way home has that other way too: it
         then ends a whole turn off the process's joints, the same posture; a travel to load ends on them exactly.
+        Before both, a way home searches to its bar's loading posture (`_loading_way`), to drive out as it drove in.
         A support approach's goal is the IK solution the pop-up's Next asked for (`ik_skip`); one past the first warns.
 
         Returns:
@@ -2162,10 +2216,18 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 other = other_turn(goal, [robot.joints[name] for name in names], *turn_limits(robot.model.urdf, names))
         else:
             return None
-        ways = [goal] if other is None else [goal, other.tolist()]
+        # * Each way to search, with what the log says of it: the goal, then its long turns the other way round.
+        ways = [(goal, "")]
+        if other is not None:
+            ways.append((other.tolist(), "with the long turns the other way round"))
+        loading = self._loading_way(ctx, part, names) if part.routine is Routine.FREE_HOME else None
+        if loading is not None:
+            # * The posture the robot drove in with is close to where the retreat left the arms, and the way it came
+            #   is the way out (B40, 8 Dec: a 2 s straight move, where home found no path).
+            ways.insert(0, (loading, "to the bar's loading posture, to drive out as it drove in"))
         # * Searches without a path so far, earlier presses included: this one goes on where they stopped.
         failed = self._no_path.get(part.movement, 0)
-        goal = ways[failed % len(ways)]
+        goal, way = ways[failed % len(ways)]
         self.procedure.doing = f"planning {part.label} (arm planner{which})"
         snapshot = ctx.scene.snapshot
 
@@ -2178,10 +2240,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
         tries = 1
         # * A free search is random: Auto and God plan again before they give up, as the operator would.
         while plan.state != "ready" and self.mode != OFF and tries < AUTO_PLAN_TRIES:
-            goal = ways[(failed + tries) % len(ways)]
+            goal, way = ways[(failed + tries) % len(ways)]
             tries += 1
             ctx.log_info(f"guide: no plan for {part.label} ({plan.message}); planning again, try {tries} of "
-                         f"{AUTO_PLAN_TRIES}" + (", the long turns the other way round" if goal is not ways[0] else ""))
+                         f"{AUTO_PLAN_TRIES}" + (f", {way}" if way else ""))
             self.procedure.doing = f"planning {part.label} again ({tries}/{AUTO_PLAN_TRIES}, arm planner)"
             plan = await planner.request_plan(request())
         if plan.state != "ready":
@@ -2194,8 +2256,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
             raise RuntimeError(f"no path (arm planner): {plan.message}")
         self._no_path.pop(part.movement, None)
         warnings = (plan.message,) if plan.warning else ()
-        if goal is not ways[0]:
-            ctx.log_info(f"guide: {part.label} planned with the long turns the other way round")
+        if way:
+            ctx.log_info(f"guide: {part.label} planned {way}")
+            # * Shown in the part's goal line, below the buttons.
+            self.goal_text = f"goal: {way}"
         if skip and part.routine is Routine.SUPPORT_APPROACH:
             # * Another configuration than the process's: the operator checks the preview, and it moves slower.
             self.traj_time = fallback_time(self.traj_time, DEFAULT_TRAJ_TIME[part.routine])

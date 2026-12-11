@@ -130,7 +130,8 @@ class SavedCarry:
         roadmap's seed only. So a carry planned on a turn the monitor does not allow (tamp knows the URDF's
         limits, not the shoulder lift's narrower range, `turn_limits`) comes onto one it does; a joint no turn
         brings within the limits stays as planned, and the plan that reads it says which.
-        ! The travel to load and the held transfer both read the carry through this, so they agree on the turns.
+        ! The travel to load and the held transfer both read the carry through this, so they agree on the turns: the
+          travel turns it next to the robot's process home, the transfer next to the arms the travel left there.
         """
         rows = [list(row) for row in self.rows]
         for column, name in enumerate(self.joint_names):

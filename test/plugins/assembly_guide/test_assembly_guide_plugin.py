@@ -2260,6 +2260,98 @@ def test_loading_pose_shows_only_for_an_action_that_carries_its_bar(monkeypatch)
     asyncio.run(shown())
 
 
+def test_a_way_home_first_searches_back_to_its_bars_loading_posture(monkeypatch):
+    """Cindy's B20_R way home, B20 carried in: Off, the first Prepare searches to the carry's first row, then home."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    rows = {}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), names, (rows[action],), None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+    lab.process.request_select(next(index for index, (_a, movement) in enumerate(lab.process.movements)
+                                    if movement.id == "B20_R_home"))
+    planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=False)
+
+    async def plan():
+        await lab.ticks()
+        part = next(each for each in lab.guide.parts if each.label == "B20_R_home: home")
+        loaded = lab.run.view.process
+        step = loaded.steps[loaded.index_of(part.action, part.step.primary)]
+        return await lab.guide._plan_on_arm_planner(lab.ctx, part, "a200-0806", step)
+
+    async def now():
+        await lab.ticks()
+        joints = lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints
+        return [joints[name] for name in names]
+
+    # * Saved a whole turn off on one wrist: searched to on the turn nearest the arms now.
+    near = [value + 0.2 for value in asyncio.run(now())]
+    rows["B20_J"] = (*near[:5], near[5] + 2 * np.pi, *near[6:])
+    for _press in range(2):
+        with pytest.raises(RuntimeError, match="no path"):
+            asyncio.run(plan())
+    loading, home = (request.goals for request in planner.requests)
+    assert loading == pytest.approx(near) and home != pytest.approx(near), "then the process's home"
+    planner.finds = True
+    route, _basis, _path, _warned = asyncio.run(plan())
+    assert [route.goal_joints[name] for name in names] == pytest.approx(near), "the third press: the loading posture"
+    assert "loading posture" in lab.guide.goal_text
+    # * The box off, or no saved carry: home, as the process has it.
+    for off in ("box", "carry"):
+        lab.guide.home_to_loading = off != "box"
+        rows.pop("B20_J") if off == "carry" else None
+        asyncio.run(plan())
+        assert planner.requests[-1].goals == pytest.approx(home)
+
+
+def test_the_loading_posture_takes_the_whole_turns_nearest_the_process_home_not_the_arms_now(monkeypatch):
+    """B20's travel to load and way home end on the carry's turn nearest Cindy's process home; else the arms'."""
+    lab, _saved = carried(monkeypatch)
+    names = tuple(name for arm in ("left_ur_arm", "right_ur_arm") for name in arm_joint_names(arm))
+    wrist = names.index("right_ur_arm_wrist_3_joint")
+    rows = {}
+
+    def read(_root, _process, action, _planner="prm"):
+        if action not in rows:
+            raise Refused(f"no saved carry for {action}")
+        return SavedCarry(Path("carry.json"), names, (rows[action],), None, (0.0,) * 7, "back")
+
+    monkeypatch.setattr(guide_module, "read_carry", read)
+    planner = lab.ctx.plugins["arm_planner"] = ArmPlanner(finds=True)
+
+    async def goals():
+        """The travel to load's search goal and the way home's loading posture."""
+        await lab.ticks()
+        # * The right wrist a whole turn past the saved one, as after bars loaded from where the last one was.
+        lab.ctx.scene.snapshot.robots[robot_id("a200-0806")].joints[names[wrist]] = rows["B20_J"][wrist] + 2 * np.pi
+        guide, loaded = lab.guide, lab.run.view.process
+        load = next(each for each in guide.parts if each.label == "B20_J_load: travel to load")
+        step = loaded.steps[loaded.index_of(load.action, load.step.primary)]
+        await guide._plan_on_arm_planner(lab.ctx, load, "a200-0806", step)
+        way_home = next(each for each in guide.parts if each.label == "B20_R_home: home")
+        return planner.requests[-1].goals, guide._loading_way(lab.ctx, way_home, names)
+
+    async def home():
+        await lab.ticks()
+        return lab.guide._home_joints(lab.ctx, "B20_J")
+
+    process_home = asyncio.run(home())
+    homed = lab.process.authored.actions["B20_R"].movements[-1].target.joints["robots/cindy"]
+    assert process_home == pytest.approx(dict(homed)), "the joints B20's way home ends on"
+    # * Saved with the right wrist 69° off home; its other turn, 291° off, is within the wrist's ±240° too.
+    rows["B20_J"] = tuple(process_home[name] - (1.2 if index == wrist else 0.0) for index, name in enumerate(names))
+    load, way = asyncio.run(goals())
+    assert load == pytest.approx(rows["B20_J"]) and way == pytest.approx(rows["B20_J"]), "home's turn, both"
+    # * No home for the robot in the process: the turn nearest the arms now.
+    lab.guide._homes["B20_J"] = None
+    load, way = asyncio.run(goals())
+    assert load[wrist] == pytest.approx(rows["B20_J"][wrist] + 2 * np.pi) and way == pytest.approx(load)
+
+
 def test_the_process_panel_draws_the_shown_action_with_its_saved_carry(monkeypatch):
     """Its first row from the travel to load's end, its last from the transfer's; given again only once read again."""
     lab, _saved = carried(monkeypatch)
