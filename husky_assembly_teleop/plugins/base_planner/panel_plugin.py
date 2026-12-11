@@ -28,7 +28,7 @@ from html import escape
 import viser
 from crl_husky.follower_path import FollowerPath
 
-from ...config import short_serial
+from ...config import find_robot_serial, short_serial
 from ...colors import TARGET, WHITE
 from ...drive import drive_folder
 from ...plugin_api.context import PluginContext
@@ -36,7 +36,7 @@ from ...plugin_api.plugin import register
 from ...shared.base_planner_contract import BasePlanRequest
 from ...shared.base_wiggle.store import JOINT_TOLERANCE
 from ...shared.collisions_contract import CollisionsContract
-from ...shared.process_contract import ProcessContract
+from ...shared.process_contract import ProcessContract, pick_text
 from ...shared.planner.planner_panel import PLAN_TAB, PlannerPanel, unknown_robots_chip
 from ...shared.planner.plan import Plan
 from ...ui.base_markers import Markers
@@ -50,6 +50,7 @@ from ...ui.style import (BUSY, FAIL, GAP, NONE, OK, SECTION_CTRL, block, check_c
 from ...robot_interface.base import live_report
 from ...world.clearance import ALL_ARMS, BASE_PLAN_DISTANCE, STOP_DISTANCE
 from ...world.kinematics import STOW_TOLERANCE, from_stow
+from ...world.lab import stations_of
 from ...world.stand_ins import unknown_parts
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -120,12 +121,14 @@ class BasePlannerPanel(PlannerPanel):
             gui.add_html(section("target", TARGET))
             self._target = PlanarPoseInput(ctx, gui, f"{root}/target_gizmo", label="Target",
                                            on_change=self._target_changed)
-            load = gui.add_button_group("Load", ["Robot", "Park", "Step", "Task start", "Task target"],
+            load = gui.add_button_group("Load", ["Robot", "Park", "Station", "Step", "Task start", "Task target"],
                                         hint="Set the target to where the robot is now, to its parked pose, to its "
-                                             "base pose in the step selected in the process plugin, or to the task's "
-                                             "start or target")
+                                             "loading station for the action selected in the process plugin (where its "
+                                             "bar is mounted, as the guide's Station row says), to its base pose in "
+                                             "the step selected in the process plugin, or to the task's start or "
+                                             "target")
             # * Step filled in the target blue: the one pressed at every assembly step, among the outlined ones.
-            gui.add_html(f"<style>{group_buttons(load._impl.uuid, 2)} {{ background: {TARGET} !important; "
+            gui.add_html(f"<style>{group_buttons(load._impl.uuid, 3)} {{ background: {TARGET} !important; "
                          f"color: {WHITE} !important; border-color: {TARGET} !important; }}</style>")
 
             self._add_path_controls(ctx, gui,
@@ -242,9 +245,13 @@ class BasePlannerPanel(PlannerPanel):
     def _load_target(self, ctx: PluginContext, label: str) -> None:
         """Set the target from the robot's current or parked pose, the process plugin's selected step, or the task.
 
+        Station: the loading station in force for the selected action when that action is this robot's: its own
+        (`ProcessContract.stations`), else the guide's open choice (`open_stations`); else the robot's one station
+        from the lab file.
+
         Args:
             ctx: This plugin's context.
-            label: "Robot", "Park", "Step", "Task start" or "Task target".
+            label: "Robot", "Park", "Station", "Step", "Task start" or "Task target".
         """
         self._used.touch()
         if label.startswith("Task"):
@@ -270,6 +277,28 @@ class BasePlannerPanel(PlannerPanel):
             self._target.set(*park)
             self._has_target = True
             self._say(f"target set to the parked pose of {short_serial(self.serial)}")
+            return
+        if label == "Station":
+            named = stations_of(ctx.config.data_directory, ctx.config.lab, self.serial)
+            if not named:
+                self._say(f"{short_serial(self.serial)} has no loading station in the lab file", FAIL)
+                return
+            # * The selected action's station in force, if it is this robot's action: its own (picked, saved or
+            #   the guide's kept choice), else the choice the guide shows for it now.
+            process: ProcessContract = ctx.require("process")
+            selection = process.selection
+            robot = selection.process.robots.get(selection.action.robot) if selection is not None else None
+            pick = None
+            if robot is not None and find_robot_serial(ctx.config.robots, robot.serial or "") == self.serial:
+                pick = process.stations.get(selection.action.id) or process.open_stations.get(selection.action.id)
+            if pick is None and len(named) > 1:
+                self._say(f"{short_serial(self.serial)} has {len(named)} loading stations ({', '.join(named)}): show "
+                          f"an action of it that loads a bar in the guide, whose Station row says which", FAIL)
+                return
+            self._target.set(*(pick.pose if pick is not None else next(iter(named.values()))))
+            self._has_target = True
+            self._say(f"target set to {selection.action.id}'s {pick_text(selection.action.id, pick)}" if pick else
+                      f"target set to the loading station of {short_serial(self.serial)}")
             return
 
         found = self._process_step(ctx)

@@ -21,6 +21,7 @@ import asyncio
 import math
 from contextlib import AbstractContextManager, contextmanager, nullcontext
 from functools import partial
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Callable, Iterator, Sequence
 
@@ -55,7 +56,7 @@ from husky_assembly_teleop.robot_interface.robot_lease import LeaseSlot, leased
 from husky_assembly_teleop.robot_interface.soft_stop import SoftStopLatch
 from husky_assembly_teleop.robot_interface.ur_frames import BASE_LINK_FROM_UR_BASE
 from husky_assembly_teleop.world.clearance import STOP_DISTANCE, Clearance, ClearanceWatch
-from husky_assembly_teleop.world.measured import TrackedObject
+from husky_assembly_teleop.world.measured import TrackedObject, WorldState
 from scaffolding_assembly_core.geometry import Pose, compose, invert
 from scaffolding_assembly_core.kinematics import link_pose
 from scaffolding_assembly_core.scene import Scene
@@ -221,10 +222,12 @@ class FakeContext:
         self.t, self.step = 10.0, step
         #: Whether the plugin was stopped or torn down (`PluginContext.closed`).
         self.closed = False
-        self.config = SimpleNamespace(robots=tuple(robots), drive_root=drive_root)
+        # * No data directory: no lab file, so no robot has a loading station.
+        self.config = SimpleNamespace(robots=tuple(robots), drive_root=drive_root, data_directory=Path("no data"),
+                                      lab="")
         self.plugins = dict(plugins or {})
         self.scene = SimpleNamespace(snapshot=snapshot if snapshot is not None else Scene())
-        self.world = SimpleNamespace(robots={}, tracked_objects={})
+        self.world = WorldState()
         self.gui = FakeGui()
         #: The floating windows made with `view.panel()`, in order.
         self.panels: list[FakePanel] = []

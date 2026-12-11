@@ -113,6 +113,14 @@ class FakeProcess:
     def request_base_offsets(self, offsets) -> None:
         """Never asked for: the run keeps no base offsets."""
 
+    @property
+    def stations(self) -> dict:
+        """None: every bar is loaded at the lab file's station."""
+        return {}
+
+    def request_stations(self, stations) -> None:
+        """Never asked for: the run keeps no loading stations."""
+
     def request_select(self, index: int) -> None:
         """Select at once."""
         self.index = index

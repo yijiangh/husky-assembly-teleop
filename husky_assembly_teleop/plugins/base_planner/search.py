@@ -51,7 +51,8 @@ class BaseSearch:
 
     Attributes:
         result: The path, slowed where it is narrow, or why there is none.
-        goal: The goal planned to (x, y, yaw): the one asked for, or one moved for room (`roomier_goal`).
+        goal: The goal planned to (x, y, yaw): the one asked for, or, with no path to it, one moved for room
+            (`roomier_goal`).
         moved: How the goal moved for room, for the plan's line; "" if it did not.
         stand_ins: One line per other robot not measured and planned around as a stand-in.
         close: The margin kept from each object the start or goal is already closer to, by the object's label.
@@ -88,21 +89,34 @@ def search_base(world: PlanningWorld, snapshot: Scene, serial: str,
     own = robot_id(serial)
     stand_ins = with_stand_ins(snapshot, {own})
     world.sync(stand_ins.scene)
-    # * A target with little room moves a little to where there is more (`roomier_goal`).
-    goal_here, moved = roomier_goal(world, own, goal, settings.margin)
     # * Narrow passages may come as close as the narrow margin (lattice); only what the start or target
     #   is already closer to keeps less (`end_margins`).
     narrow = min(settings.margin, getattr(settings, "narrow_margin", settings.margin))
-    close = end_margins(world.close_objects(own, (start, goal_here), narrow), narrow < settings.margin)
-    labelled = {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
-    with world.keeping(own, narrow, close):
-        result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
-    if result.path is not None:
-        model = planned_model(settings)
-        slowed_path, unfinished = narrowed(world, own, result.path, settings.margin, close, model,
-                                           settings.x_icr_spread, abort, settings.true_x_icr)
-        result = (replace(result, path=slowed_path) if slowed_path is not None
-                  else PlanResult(None, unfinished or "cancelled", result.seconds))
+
+    def planned(goal_here: tuple[float, float, float]) -> tuple[PlanResult, dict[str, float]]:
+        """The path to `goal_here`, slowed where it is narrow, and the margins its ends keep, by label."""
+        # * The target as asked is measured too: what it is close to keeps its smaller margin on the way to a moved
+        #   one, which has the most room around, so every move leaving it has less.
+        close = end_margins(world.close_objects(own, (start, goal, goal_here), narrow), narrow < settings.margin)
+        with world.keeping(own, narrow, close):
+            result = algorithm.plan(world, own, start, goal_here, abort, settings, debug)
+        if result.path is not None:
+            slowed_path, unfinished = narrowed(world, own, result.path, settings.margin, close, planned_model(settings),
+                                               settings.x_icr_spread, abort, settings.true_x_icr)
+            result = (replace(result, path=slowed_path) if slowed_path is not None
+                      else PlanResult(None, unfinished or "cancelled", result.seconds))
+        return result, {world.snapshot.label(object_id): margin for object_id, margin in close.items()}
+
+    goal_here, moved = goal, ""
+    result, labelled = planned(goal)
+    if result.path is None and not abort.is_set():
+        # * No path to the target as asked: one with little room is tried again moved a little to where there is
+        #   more (`roomier_goal`); the first reason stays if that fails too.
+        roomier, how = roomier_goal(world, own, goal, settings.margin)
+        if how:
+            again, close_again = planned(roomier)
+            if again.path is not None:
+                goal_here, moved, result, labelled = roomier, how, again, close_again
     if result.path is None and stand_ins.warnings:
         result = replace(result, reason=f"{result.reason} ({unmeasured(list(stand_ins.warnings))})")
     return BaseSearch(result, goal_here, moved, tuple(stand_ins.warnings), labelled)

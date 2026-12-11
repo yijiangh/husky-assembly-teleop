@@ -26,6 +26,7 @@ import math
 import threading
 import time
 from dataclasses import dataclass, replace
+from typing import Collection
 
 import numpy as np
 from scipy.signal import fftconvolve
@@ -269,8 +270,18 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
         side = "back from the target" if backwards else "from the start"
         debug.note(f"search {side}")
         stuck: list[_Stuck] = []
-        result = _plan_one(world, own, start, goal, abort, settings, debug,
-                           started + TIME_LIMIT * (k + 1) - FINISH_RESERVE, backwards, stuck)
+        deadline, followed_in = started + TIME_LIMIT * (k + 1) - FINISH_RESERVE, []
+        result = _plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, stuck,
+                           followed_in=followed_in)
+        if result.path is None and followed_in and not abort.is_set():
+            # * The path found drove in from one side and the follower, as simulated, hits something on it: the other
+            #   finish may well be clear, the other drive in or the target itself without one (B21 beside B20).
+            #   Searched again without that drive in, in the time left.
+            debug.note(f"search {side} again, without the drive in {followed_in[0]}: refused as followed")
+            again = _plan_one(world, own, start, goal, abort, settings, debug, deadline, backwards, [],
+                              skip=tuple(followed_in))
+            if again.path is not None:
+                result = again
         if result.path is not None or abort.is_set():
             return PlanResult(result.path, result.reason, time.time() - started, hit=result.hit, direct=result.direct)
         details.append(f"{side}: {result.detail or result.reason}")
@@ -284,11 +295,16 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
 
 
 def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Event, settings: Settings, debug: Debug,
-              deadline: float, backwards: bool, stuck: list | None = None) -> PlanResult[BasePath]:
+              deadline: float, backwards: bool, stuck: list | None = None, skip: Collection[str] = (),
+              followed_in: list | None = None) -> PlanResult[BasePath]:
     """`plan` in one direction, searching until `deadline`.
 
     - `backwards`: the search runs from the starts of the drives in back to `start`; the path found is reversed, then
       driven in onto `goal` as usual.
+    - `skip`: drives in left out, "forwards" or "backwards"; with none left the search finishes at the target itself,
+      as when neither drive in has room.
+    - `followed_in`: gets the drive in ("forwards" or "backwards") of a path refused as followed: `plan` then searches
+      again without it, to the other drive in, or to the target itself.
     - A search that gets stuck appends where to `stuck` (`_Stuck`) and fails with its `_headline` as the reason, the
       full story as the detail, the way it got closest, and the robot at a move that hit there.
     - A path the follower, as simulated, drives into something appends a `_Stuck` 0 m away and fails with what it hit,
@@ -485,12 +501,15 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     # * facing the start listed first. In a narrow place the drive in starts `lead` before where the robot has room
     # * again, so it lines up there, not in the narrow place; with no such room, a drive in of just `lead` that keeps
     # * the margin. Either is shortened until its start has room to turn onto it.
-    arrives, refused = [], []
+    arrives, refused, names = [], [], []
     heading = np.array([math.cos(goal[2]), math.sin(goal[2])])
     if settings.lead > 0.0:
         behind = 1.0 if np.dot(heading, np.subtract(goal[:2], start[:2])) >= 0.0 else -1.0
         for side in (behind, -behind):
             name, back = "forwards" if side > 0 else "backwards", -side * heading
+            if name in skip:
+                refused.append(f"{name}: left out, its path as followed was refused")
+                continue
             reach, why = room_along(back)
             pose = None
             if reach is not None:
@@ -503,6 +522,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
                         refused.append(f"{name} short: {why}")
             if pose is not None:
                 arrives.append(pose)
+                names.append(name)
     tail = [goal] if arrives else []
     arrives = arrives or [goal]
     for arrive in arrives:
@@ -641,6 +661,11 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         if abort.is_set():
             return failed("cancelled")
         tried("path as followed")
+    if followed_in is not None and tail:
+        # * The drive in the path took: the finish it passes closest to (it passes through it).
+        used = min(range(len(arrives_c)), key=lambda index: min(
+            math.hypot(corner[0] - arrives_c[index][0], corner[1] - arrives_c[index][1]) for corner in corners))
+        followed_in.append(names[used])
     # * The search got there, the follower drives off its path: drawn up to where it hits, the robot there.
     pose, icr, what, clearance = failure
     detail = f"the path as followed {what} with xICR {icr:+.3f} m at ({pose[0]:.2f}, {pose[1]:.2f})"

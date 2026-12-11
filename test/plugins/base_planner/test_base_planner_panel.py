@@ -1,6 +1,8 @@
 """The base planner's panel: its request, Plan and Commit through the planner's API, and the target checks."""
 
 import asyncio
+import json
+import math
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -14,7 +16,7 @@ from robot_lab import RobotLab
 from husky_assembly_teleop.colors import CURRENT, rgb
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import FLOOR_KEEP, NO_TASK, BasePlannerPanel
 from husky_assembly_teleop.plugins.base_planner.planner_plugin import BasePlannerPlugin, Run
-from husky_assembly_teleop.shared.process_contract import offset_drive, offset_target
+from husky_assembly_teleop.shared.process_contract import StationPick, offset_drive, offset_target
 from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
 from husky_assembly_teleop.ui.ghost import KIND_COLORS
 from husky_assembly_teleop.ui.style import FAIL, NONE
@@ -282,6 +284,44 @@ def test_park_loads_the_robots_parked_pose(park):
     ctx = SimpleNamespace(config=SimpleNamespace(robots=[SimpleNamespace(serial=SERIAL, park_pose=park)]))
     panel._load_target(ctx, "Park")
     assert targets == ([park] if park else []) and said == [park is None]
+
+
+@pytest.mark.parametrize("stations", [{SERIAL[-4:]: [3.0, 0.5, 270.0]}, {}])
+def test_station_loads_the_robots_loading_station(tmp_path, stations):
+    """Load → Station targets the robot's loading station from the lab file, or says the lab has none for it."""
+    (tmp_path / "lab.json").write_text(json.dumps({"format": "husky_lab", "stations": stations}))
+    panel, targets, said = BasePlannerPanel(), [], []
+    panel.serial, panel._used = SERIAL, SimpleNamespace(touch=lambda: None)
+    panel._target = SimpleNamespace(set=lambda *pose: targets.append(pose))
+    panel._say = lambda message, color=NONE: said.append(color == FAIL)
+    process = SimpleNamespace(selection=None, stations={}, open_stations={})
+    robots = [SimpleNamespace(serial=SERIAL)]
+    ctx = SimpleNamespace(config=SimpleNamespace(data_directory=tmp_path, lab=str(tmp_path / "lab.json"),
+                                                 robots=robots), require=lambda _name: process)
+    panel._load_target(ctx, "Station")
+    assert targets == ([pytest.approx((3.0, 0.5, math.radians(270.0)))] if stations else [])
+    assert said == [not stations]
+    if not stations:
+        return
+    # * The station in force for the selected action, if it is this robot's: its own (`ProcessContract.stations`),
+    #   else the guide's open choice (`open_stations`); else the robot's one station.
+    process.stations = {"B1_J": StationPick(2.45, -3.4, 2.88, "S8", "operator"), "B2_J": StationPick(1.0, 1.0, 0.0)}
+    process.open_stations = {"B4_J": StationPick(0.1, 0.7, -1.9, "S6", "guide: nearest with room")}
+    for action, robot, target in (("B1_J", "robots/own", (2.45, -3.4, 2.88)),
+                                  ("B2_J", "robots/other", pytest.approx((3.0, 0.5, math.radians(270.0)))),
+                                  ("B3_J", "robots/own", pytest.approx((3.0, 0.5, math.radians(270.0)))),
+                                  ("B4_J", "robots/own", (0.1, 0.7, -1.9))):
+        process.selection = SimpleNamespace(action=SimpleNamespace(id=action, robot=robot), process=SimpleNamespace(
+            robots={"robots/own": SimpleNamespace(serial=SERIAL), "robots/other": SimpleNamespace(serial="a200-0001")}))
+        panel._load_target(ctx, "Station")
+        assert targets[-1] == target
+    # * Several stations and none in force for the selection: it says to look in the guide, and loads nothing.
+    (tmp_path / "two.json").write_text(json.dumps({"format": "husky_lab", "stations": {
+        SERIAL[-4:]: {"S4": [2.4, -0.15, -140.0], "S8": [2.45, -3.4, 165.0]}}}))
+    ctx.config.lab = str(tmp_path / "two.json")
+    process.selection, count = None, len(targets)
+    panel._load_target(ctx, "Station")
+    assert len(targets) == count and said[-1] is True
 
 
 def test_the_preview_slider_follows_only_the_operator():

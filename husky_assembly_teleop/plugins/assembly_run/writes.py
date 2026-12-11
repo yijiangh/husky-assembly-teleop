@@ -20,13 +20,14 @@ from ...shared.runs.as_built import KIND as AS_BUILT_KIND, append_record, as_bui
 from ...shared.assembly_run_contract import exported_end, first_pending, is_live, live_record
 from ...shared.assembly_planning.steps import first_step
 from ...shared.movement_exec_contract import step_running
+from ...shared.process_contract import station_problem
 from ...shared.process_scene.scene_bodies import live_ids
-from ...shared.runs.runs import (BASE_SHIFT_RANGE, BASE_TURN_RANGE, DONE, GRASP_CONTROLLERS, GRASP_ROLL_RANGE,
-                                 GRASP_SLIDE_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE, PLAN_TIME_RANGE,
-                                 PLAN_TRIES_RANGE, PUSH_RANGE, SPIRAL_SECONDS_RANGE, SPIRAL_TURNS_RANGE, SPLIT_RANGE,
-                                 STIFFNESS_RANGE, Progress, RobotRecord, Run, RunError, RunSettings, file_hashes,
-                                 mark_done, new_run, read_run, record_event, record_movement, save_info, save_progress,
-                                 settings_for, stamp, with_current)
+from ...shared.runs.runs import (BASE_SHIFT_RANGE, BASE_TURN_RANGE, CDFM_PLANNERS, DONE, GRASP_CONTROLLERS,
+                                 GRASP_ROLL_RANGE, GRASP_SLIDE_RANGE, PLAN_ITERATIONS_RANGE, PLAN_RESOLUTION_RANGE,
+                                 PLAN_TIME_RANGE, PLAN_TRIES_RANGE, PUSH_RANGE, SPIRAL_SECONDS_RANGE,
+                                 SPIRAL_TURNS_RANGE, SPLIT_RANGE, STIFFNESS_RANGE, Progress, RobotRecord, Run, RunError,
+                                 RunSettings, file_hashes, mark_done, new_run, read_run, record_event, record_movement,
+                                 save_info, save_progress, settings_for, stamp, with_current)
 
 if TYPE_CHECKING:
     from scaffolding_assembly_core.ids import IdMap
@@ -49,6 +50,8 @@ NUMBER_SETTINGS = {"insert_split_mm": ("the insert split", SPLIT_RANGE, "mm"),
                    "plan_max_iterations": ("the search's iterations", PLAN_ITERATIONS_RANGE, "whole iterations"),
                    "plan_joint_resolution": ("the search's joint resolution", PLAN_RESOLUTION_RANGE, "rad"),
                    "plan_tries": ("the search's tries", PLAN_TRIES_RANGE, "whole tries")}
+#: Each text setting with a fixed set of values: what a refusal calls it, and its values.
+CHOICE_SETTINGS = {"plan_cdfm_planner": ("the CDFM planner", CDFM_PLANNERS)}
 #: Each setting's type, its default's: a request is converted to it.
 SETTING_TYPES = {each.name: type(each.default) for each in fields(RunSettings)}
 #: Settings a step running does not refuse: the close asks its question again under them, then keeps what it asked.
@@ -82,6 +85,20 @@ def base_offsets_problem(value: Any) -> str:
                 <= BASE_SHIFT_RANGE[1] and BASE_TURN_RANGE[0] <= turn <= BASE_TURN_RANGE[1]):
             return (f"{action}'s base offset must be within {BASE_SHIFT_RANGE[1]:g} mm and {BASE_TURN_RANGE[1]:g}° "
                     f"of Rhino's, not {forward:g} mm, {left:g} mm, {turn:g}°")
+    return ""
+
+
+def stations_problem(value: Any) -> str:
+    """What is wrong with a loading stations setting ([[action, x m, y m, yaw radians, name, by], ...]), or ""."""
+    try:
+        stations = [(str(action), float(x), float(y), float(yaw)) for action, x, y, yaw, *_who in value]
+        if any(len(each) > 6 for each in value):
+            raise ValueError
+    except (TypeError, ValueError):
+        return f"the loading stations must be [action, x m, y m, yaw radians, name, by] each, not {value!r}"
+    for action, x, y, yaw in stations:
+        if problem := station_problem((x, y, yaw)):
+            return f"{action}'s loading station {problem}"
     return ""
 
 
@@ -262,19 +279,23 @@ class RunWrites:
         self._starting = None
         kept = self._settings
         # ! What moves a robot differently for one run's bars never goes over by itself (Take settings brings it):
-        #   the holds' grasps and the bases are as the process panel shows them without a run, else as authored; the
-        #   retreat stiff.
+        #   the holds' grasps, the bases and the loading stations are as the process panel shows them without a run,
+        #   else as authored and the lab's; the retreat stiff.
         process = ctx.require("process")
         offsets = () if self._run is not None else tuple(
             (hold, slide, roll) for hold, (slide, roll) in sorted(process.grasp_offsets.items()))
         bases = () if self._run is not None else tuple(
             (action, *offset) for action, offset in sorted(process.base_offsets.items()))
-        self._settings = replace(kept, grasp_offsets=offsets, base_offsets=bases, retreat_compliant=False)
+        stations = () if self._run is not None else tuple(
+            (action, *station) for action, station in sorted(process.stations.items()))
+        self._settings = replace(kept, grasp_offsets=offsets, base_offsets=bases, stations=stations,
+                                 retreat_compliant=False)
         if await self._start(ctx, None) is None:
             self._settings = kept
             return
         dropped = [what for what, gone in (("grasp offsets", kept.grasp_offsets != offsets),
                                            ("base offsets", kept.base_offsets != bases),
+                                           ("loading stations", kept.stations != stations),
                                            ("Retreat compliant", kept.retreat_compliant)) if gone]
         if dropped:
             ctx.log_info(f"new run: {' and '.join(dropped)} not taken over from the last run")
@@ -501,13 +522,13 @@ class RunWrites:
         return "" if self._run is not None else self._offered_first() or "no run yet: nothing is done"
 
     def _settings_problem(self, changes: Mapping[str, Any]) -> str:
-        """What is wrong with requested settings, or "": a number out of range or not whole, a choice not offered."""
+        """What is wrong with requested settings, or "": a number out of range or not whole, a bad text or choice."""
         for name, value in changes.items():
             if name not in SETTING_TYPES:
                 return f"there is no setting {name!r}"
-            if name in ("placement", "grasp_offsets", "base_offsets"):
+            if name in ("placement", "grasp_offsets", "base_offsets", "stations"):
                 problem = {"placement": placement_problem, "grasp_offsets": grasp_offsets_problem,
-                           "base_offsets": base_offsets_problem}[name](value)
+                           "base_offsets": base_offsets_problem, "stations": stations_problem}[name](value)
                 if problem:
                     return problem
             elif name in NUMBER_SETTINGS:
@@ -518,6 +539,12 @@ class RunWrites:
             elif name == "grasp_controller":
                 if value not in GRASP_CONTROLLERS:
                     return f"the grasp's controller must be {' or '.join(GRASP_CONTROLLERS)}, not {value!r}"
+            elif SETTING_TYPES[name] is str:
+                if not isinstance(value, str):
+                    return f"{name} must be text, not {value!r}"
+                if name in CHOICE_SETTINGS and value not in CHOICE_SETTINGS[name][1]:
+                    what, choices = CHOICE_SETTINGS[name]
+                    return f"{what} must be one of {', '.join(choices)}, not {value!r}"
             elif not isinstance(value, bool):
                 return f"{name} must be True or False, not {value!r}"
         return ""

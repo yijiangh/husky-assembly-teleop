@@ -30,7 +30,7 @@ from ...ui.second_press import SecondPress, show_waiting
 from ...ui.style import CURRENT, NONE, SECTION_CTRL, block, section, values, wrapped
 from ...world.checks import GOOD, PENDING, Check
 from .parts import (DRIVE, DRIVE_ARRIVED, DRIVE_YAW_ARRIVED, GRIPPER, HAND, INSERT, MARK, MOVE, PARK, REFUSED,
-                    RETREAT, SERVO, GuidePart, floor_pose)
+                    RETREAT, SERVO, WIGGLE, GuidePart, floor_pose)
 
 if TYPE_CHECKING:
     from ...plugin_api.context import PluginContext
@@ -156,18 +156,44 @@ class DriveKind(Kind):
             "To fix by hand: Plan › Base › Load: Step › Plan › Commit, or drive in Control › the robot › Base; "
             "then Done.")
     look_for = ("The path on the floor is clear of people and of what the scene does not know.", E_STOP)
+    #: A drive with the bar on the arms, when no path is found: another loading pose, the bar taken out first.
+    carried_todo = ("No path with the bar (Plan › Collisions shows where it hits): Loading pose › Class › Plan carry "
+                    "again; then loosen both gripper screws and take the bar out, show the travel to load › Redo "
+                    "from here › Prepare twice (it asks whether both tools are empty).",)
+
+    #: The drive to the loading station: its goal, and how to pick a station of the action's own.
+    station_goal = "Bring the robot to the loading station, where the bar is mounted on it."
+    station_todo = ("To load this bar at another station: pick its name in the Station row above (Auto: the guide "
+                    "chooses the nearest with room to wiggle); then Prepare drives there.",
+                    "To load it at a spot that is no station: drive the robot there (Control › the robot › Base, or "
+                    "Plan › Base), show this part, then Save base twice: that pose is this action's own loading "
+                    "station, kept by the run.")
+
+    def goal_of(self, part: GuidePart) -> str:
+        """The loading station for the drive there, else the action's start."""
+        return self.station_goal if self.guide.at_station(part) else self.goal
+
+    def todo_of(self, part: GuidePart) -> tuple[str, ...]:
+        """With the bar on the arms, also what to do when no path is found; to the station, how to pick one."""
+        if self.guide.at_station(part):
+            return (*self.todo[:-1], *self.station_todo, self.todo[-1])
+        return (*self.todo, *self.carried_todo) if part.carrying else self.todo
 
     def build(self, ctx: PluginContext, gui: viser.GuiApi) -> None:
         """The target."""
         self._where = gui.add_html("")
 
     def show(self, ctx: PluginContext, part: GuidePart) -> None:
-        """Where the base goes: Rhino's base, or moved by the action's base offset (Save base)."""
+        """Where the base goes: Rhino's base, or moved by the action's base offset (Save base); or which station."""
         x, y, yaw = self.guide.drive_base(part)
         offset = self.guide.process.base_offsets.get(part.action)
+        pick = self.guide.station_pick(ctx, part.action) if self.guide.at_station(part) else None
+        if pick is not None:
+            which = f"station {pick.name or f'of {part.action}'} · {pick.by}"
+        else:
+            which = offset_text(offset) if offset is not None else "Rhino's base"
         self._where.content = block(values(escape(f"target  x {x:+.3f} m  y {y:+.3f} m  "
-                                                  f"yaw {math.degrees(yaw):+.1f}°"),
-                                           escape(offset_text(offset) if offset is not None else "Rhino's base")))
+                                                  f"yaw {math.degrees(yaw):+.1f}°"), escape(which)))
 
     def live(self, ctx: PluginContext, part: GuidePart) -> list[Check]:
         """How far the base still is from the target."""
@@ -212,6 +238,38 @@ class ParkKind(DriveKind):
         stowed = self.guide.stowed(ctx, part)
         return [Check("stowed", GOOD, "Every arm is at its stow joints") if stowed else
                 Check("not stowed", PENDING, "The arms are away from their stow joints"), *super().live(ctx, part)]
+
+
+class WiggleKind(Kind):
+    """The wiggle at the loading station: a turn on the spot in the loading posture, through `base_wiggle`."""
+
+    name = WIGGLE
+    goal = "Measure the turning centre in the loading posture, for the drive with the bar."
+    todo = ("Prepare: checks the turn where the robot stands, then asks.",
+            "Go: the robot turns ±45° on the spot and back, arms still (about 14 s); the drive with the bar plans "
+            "with what it measures.",
+            "Done: next part. Every drive with a bar gets a fresh wiggle, even while an earlier one holds.",
+            "To fix by hand: the Base wiggle panel › Start twice; then Done.")
+    look_for = ("Nothing within reach of the turning robot and its arms.", E_STOP)
+
+    def build(self, ctx: PluginContext, gui: viser.GuiApi) -> None:
+        """The last wiggle's measure."""
+        self._measured = gui.add_html("")
+
+    def show(self, ctx: PluginContext, part: GuidePart) -> None:
+        """What the robot's last wiggle measured."""
+        holding = self.guide.wiggle_holding(ctx, part)
+        estimate = holding.wiggle.estimate if holding is not None and holding.wiggle is not None else None
+        self._measured.content = block(values(escape(f"last wiggle  {estimate.text if estimate else '—'}")))
+
+    def live(self, ctx: PluginContext, part: GuidePart) -> list[Check]:
+        """Whether a wiggle holds for the arms as they are."""
+        holding = self.guide.wiggle_holding(ctx, part)
+        if holding is None:
+            return []
+        if holding.holds:
+            return [Check("wiggled", GOOD, "A wiggle in this arm pose holds: the drive with the bar uses it")]
+        return [Check("no wiggle", PENDING, f"No wiggle holds: {holding.problem}")]
 
 
 class MoveKind(Kind):
@@ -631,5 +689,5 @@ class RefusedKind(Kind):
 
 
 #: Every kind, in the order their folders are built.
-KINDS = (DriveKind, ParkKind, MoveKind, HandKind, ServoKind, InsertKind, RetreatKind, GripperKind, MarkKind,
-         RefusedKind)
+KINDS = (DriveKind, ParkKind, WiggleKind, MoveKind, HandKind, ServoKind, InsertKind, RetreatKind, GripperKind,
+         MarkKind, RefusedKind)

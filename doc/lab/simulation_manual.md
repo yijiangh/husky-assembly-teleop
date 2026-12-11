@@ -92,7 +92,35 @@ freezes one robot as if its WiFi dropped. The step-by-step test of the assembly 
 
 - `FAKE_LAB_DOMAIN` (the router's port is 7400 + the domain), `FAKE_LAB_PORT` (the monitor's) and `FAKE_LAB_HOME` (the
   scratch data) run a second fake lab beside yours.
+- `FAKE_LAB_REMOTE=<port>` starts the monitor's remote panel:
+  [the monitor run by a script](#the-monitor-run-by-a-script).
 - `FAKE_LAB_WS` and `FAKE_LAB_OVERLAY` run a checkout its workspace does not install, e.g. a worktree (`env.sh`).
+
+## The monitor run by a script
+
+For a simulated run nobody clicks through: the monitor's **remote panel** lists every control of the page and presses
+or sets any of them, without a browser. `scripts/sim_remote.py` is its client (plain Python: no venv, no ROS).
+
+```bash
+FAKE_LAB_REMOTE=8098 scripts/fake_lab/tmux.sh           # or: monitor.launch.py ... remote_port:=8098
+python3 scripts/sim_remote.py list                      # the controls shown: path, kind, value, greyed out or not
+python3 scripts/sim_remote.py list --all guide          # also the hidden ones, with ids; only paths with "guide"
+python3 scripts/sim_remote.py text "Assembly guide"     # the texts under a tab or folder
+python3 scripts/sim_remote.py press "Assembly guide / Go"
+python3 scripts/sim_remote.py press "Assembly guide / Mode" God    # one button of a row
+python3 scripts/sim_remote.py set "Assembly guide / Settings / Park idle robots" false   # JSON, else text
+```
+
+- Off unless the monitor is started with `remote_port`; the monitor then logs `REMOTE PANEL ON` as a warning. The
+  real lab's scripts never pass it.
+- ! A press or a set is refused unless every robot's base, arms and tools and the mocap relay are simulated (the
+  Assembly guide's God gate), each time. Listing and reading always answer.
+- It listens on this PC only (127.0.0.1). The client's port: `--port`, else `FAKE_LAB_REMOTE`, else 8098.
+- A control is named by its path: the labels of its tabs and folders, then its own, joined by ` / `, as `list`
+  prints it. Two with one path: `--id`, from `list --all`.
+- A press counts as the operator's: it is logged (`operator: ...`), and a second press within the time confirms
+  what asks twice. A hidden or greyed-out control is refused, as on the page; no tab has to be opened first.
+- A refusal prints why and exits with 1; no monitor on the port exits with 2.
 
 ## Realistic mocap
 

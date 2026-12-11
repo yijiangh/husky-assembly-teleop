@@ -8,7 +8,7 @@ import pytest
 from planning_fixtures import ALICE, BELLE, CINDY, purged_process, robot_config
 
 from husky_assembly_teleop.plugins.assembly_guide.parts import (DRIVE, GRIPPER, HAND, INSERT, MARK, MOVE, PARK,
-                                                                RETREAT, SERVO, action_parts, arm_arrived,
+                                                                RETREAT, SERVO, WIGGLE, action_parts, arm_arrived,
                                                                 base_arrived)
 from scaffolding_assembly_core.geometry import Pose
 
@@ -30,6 +30,36 @@ def test_a_ground_bar_drives_moves_waits_for_hands_servos_inserts_and_marks(load
         (DRIVE, "drive to B20_J's start"), (MOVE, "B20_J_transfer: transfer, empty tools"),
         (HAND, "B20_J_place_bar: by hand"), (SERVO, "B20_J_transfer: servo"),
         (INSERT, "B20_J_insert: insert"), (SERVO, "B20_J_insert: servo"), (MARK, "mark B20_J done")]
+
+
+def test_a_carried_bar_is_loaded_at_the_station_and_driven_in(loaded):
+    """A carried bar with a station: the station drive, the load, a wiggle, the bar by hand, the drive in, the transfer.
+
+    The drive to the action's start is shown at the transfer, where the bar is on the robot. Without a station,
+    or with the workaround on, the parts are the ones without it: one drive, to the start.
+    """
+    robots = tuple(robot_config(serial) for serial in (ALICE, BELLE, CINDY))
+    station = (3.0, 0.5, math.radians(270.0))
+    carried = action_parts(loaded, "B20_J", robots, False, stations={f"a200-{CINDY}": station})
+    assert [(part.kind, part.label) for part in carried] == [
+        (DRIVE, "drive to the loading station for B20_J"), (MOVE, "B20_J_load: travel to load"),
+        (WIGGLE, "B20_J_load: wiggle"), (HAND, "B20_J_place_bar: by hand"), (HAND, "B20_J_grasp: by hand"),
+        (DRIVE, "drive to B20_J's start with the bar"), (MOVE, "B20_J_transfer: transfer with the bar"),
+        (SERVO, "B20_J_transfer: servo"), (INSERT, "B20_J_insert: insert"), (SERVO, "B20_J_insert: servo"),
+        (MARK, "mark B20_J done")]
+    assert carried[0].base == station and carried[0].movement == "B20_J_load"
+    assert carried[2].movement == "B20_J_load" and carried[2].step is None and not carried[2].plans
+    x, y, yaw = carried[5].base
+    assert (round(x, 3), round(y, 3), round(math.degrees(yaw), 1)) == (0.527, -3.067, 89.6)
+    assert carried[5].movement == "B20_J_transfer" and carried[5].step is None
+    without = action_parts(loaded, "B20_J", robots, False)
+    assert [part.label for part in without if part.kind == DRIVE] == ["drive to B20_J's start"]
+    assert without[0].kind == DRIVE and without[1].label == "B20_J_load: travel to load"
+    assert action_parts(loaded, "B20_J", robots, True, stations={f"a200-{CINDY}": station}) == parts(loaded, "B20_J")
+    # * A release holds its bar and a support robot has no station: neither drives to one.
+    for other in ("B20_R", "B21_H"):
+        assert action_parts(loaded, other, robots, False, stations={f"a200-{CINDY}": station}) == \
+            action_parts(loaded, other, robots, False)
 
 
 def test_a_hold_and_a_release(loaded):

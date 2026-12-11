@@ -89,6 +89,20 @@ def test_an_older_run_json_without_the_insert_settings_reads_their_defaults(proc
     assert (settings.plan_max_time, settings.plan_tries, settings.plan_swept_check) == (120.0, 3, True)
 
 
+def test_the_cdfm_planner_settings_read_back_and_an_older_run_json_reads_their_defaults(process, robots):
+    """The CDFM planner and the roadmap root round-trip; a run.json from before them reads prm and an empty root."""
+    asked = RunSettings(plan_cdfm_planner="prm", plan_roadmap_root="/x")
+    run = new_run(process, robots, asked, now=NOW, transfer_as_free=True)
+    assert read_run(run.folder).info.settings == asked
+    path = run.folder / "run.json"
+    info = json.loads(path.read_text())
+    older = {name: value for name, value in info["settings"].items()
+             if name not in ("plan_cdfm_planner", "plan_roadmap_root")}
+    path.write_text(json.dumps({**info, "settings": older}))
+    settings = read_run(run.folder).info.settings
+    assert settings == RunSettings() and (settings.plan_cdfm_planner, settings.plan_roadmap_root) == ("prm", "")
+
+
 def test_continue_run_picks_the_newest_matching(process, robots):
     """Of the runs on these files the newest is continued; a run on other files is not, another schema is a problem."""
     older = new_run(process, robots, RunSettings(), now=NOW, transfer_as_free=True)
@@ -328,6 +342,22 @@ def test_offsets_of_actions_changed_since_are_dropped(process):
     assert kept.grasp_offsets == () and kept.base_offsets == (("B1_J_joint", 1.0, 2.0, 3.0),)
     assert dropped == ["B1_H_hold's grasp offset", "B2_J_joint's base offset"]
     assert runs.settings_for(settings, hashes, hashes, process) == (settings, [])
+
+
+def test_a_loading_station_goes_with_its_actions_change_and_reads_back(process, robots):
+    """A station of an action changed since is dropped, as its base offset; the run file holds the others."""
+    hashes = file_hashes(process)[1]
+    stations = (("B1_J_joint", 2.45, -3.4, 2.88, "S8", "operator"),
+                ("B2_J_joint", -1.3, -1.9, 3.14, "S5", "guide: nearest with room"))
+    settings = RunSettings(stations=stations)
+    assert RunSettings(stations=[["B1_J_joint", 2.45, -3.4, 2.88]]).stations == (
+        ("B1_J_joint", 2.45, -3.4, 2.88, "", "operator, saved here"),), "a pose alone: a spot the operator saved"
+    kept, dropped = runs.settings_for(settings, {**hashes, "B2_J_joint": "older"}, hashes, process)
+    assert kept.stations == stations[:1] and dropped == ["B2_J_joint's loading station"]
+    assert kept.station_map == {"B1_J_joint": (2.45, -3.4, 2.88, "S8", "operator")}
+    run = new_run(process, robots, settings, now=NOW, transfer_as_free=True)
+    info = read_run(run.folder).info
+    assert info.settings.stations == stations and "stations" in info.settings_given
 
 
 def test_a_run_says_whether_it_was_simulated(process, robots):

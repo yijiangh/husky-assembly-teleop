@@ -1,0 +1,12 @@
+#!/bin/bash
+# Workaround retest: skip the rest of a J action from the shown part: arms to the AUTHORED insert end, Done on every
+# part up to the mark, God on.  Usage: skiprestA B54
+cd "$(dirname "$0")"; source env.sh
+python3 simctl.py arms-to ${1}_J_insert --authored | tail -1
+for i in $(seq 1 10); do
+  head=$(./sr text "Assembly guide" | sed -n 2,4p | tr '\n' ' ')
+  case "$head" in *"mark "*) break ;; *"${1}_J"*) ;; *) break ;; esac
+  ./done2 >/dev/null 2>&1; timeout 1.2 tail -f /dev/null
+done
+echo "now at: $(./sr text "Assembly guide" | sed -n 2,4p | tr '\n' ' ')"
+./sr press "Assembly guide / Mode" God

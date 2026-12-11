@@ -12,11 +12,12 @@ import math
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Collection, ContextManager
+from typing import TYPE_CHECKING, Collection, ContextManager, Mapping, Sequence
 
 import numpy as np
 
 from scaffolding_assembly_core.ids import robot_id
+from scaffolding_assembly_core.process.types import GROUND_PREFIX
 from ...config import short_serial
 from ...drive import environment, started_at
 from ...plugin_api import signals
@@ -28,6 +29,7 @@ from ...robot_interface.soft_stop import MotionRefused
 from ...ui.pose_input import yaw_from_xyzw
 from ...world.base_collision import BaseCollisionWorld
 from ...world.clearance import BASE_DRIVE, Clearance, ClearanceRefused, clearance_problem
+from ...world.lab import is_floor
 from ...world.stand_ins import with_stand_ins
 from ..assembly_planning.joints import arm_joint_names
 from ..planner.planner_service import PlannerService
@@ -149,28 +151,62 @@ def sweep_problem(snapshot: Scene, serial: str, settings: WiggleSettings) -> str
 
     The whole robot counts, arms and what it holds included; its arms must be measured, other robots not measured
     count as their stand-ins. The margin is the clearance's stop plus how far the tracked point may wander about a
-    turning centre MAX_CENTRE off it. ! Blocking, a PyBullet mirror of its own: run it on a worker
-    (`ctx.run_in_thread`).
+    turning centre MAX_CENTRE off it; the floor and the process's ground keep the stop alone, a turn on the spot
+    changes no height.
+    ! Blocking, a PyBullet mirror of its own: run it on a worker (`ctx.run_in_thread`).
     """
+    return sweep_problems(snapshot, serial, settings)[0]
+
+
+def sweep_problems(snapshot: Scene, serial: str, settings: WiggleSettings,
+                   stands: Sequence[tuple[float, float, float]] | None = None,
+                   joints: Mapping[str, float] | None = None) -> list[str]:
+    """`sweep_problem` for the robot standing at each of some floor poses, one answer each; one mirror for all.
+
+    For asking whether a wiggle has room where the robot is not yet: everything else counts where it is now.
+    ! Blocking, as `sweep_problem`.
+
+    Args:
+        snapshot: The scene.
+        serial: The robot.
+        settings: The wiggle's.
+        stands: (x, y, yaw) of the base, metres and radians; None: only where it stands.
+        joints: Joint name -> radians the robot has while it turns, over its own; None: as it is.
+    """
+    count = 1 if stands is None else len(stands)
     if settings.problem:
-        return settings.problem
+        return [settings.problem] * count
     own = robot_id(serial)
     if problem := clearance_problem(snapshot.robots.get(own)):
-        return f"robot {short_serial(serial)} cannot be checked: {problem}"
+        return [f"robot {short_serial(serial)} cannot be checked: {problem}"] * count
     scene = with_stand_ins(snapshot, {own}).scene
     robot = scene.robots[own]
+    if joints:
+        robot = replace(robot, joints={**robot.joints, **joints})
+        scene = replace(scene, robots={**scene.robots, own: robot})
     checked = replace(settings, angle=checked_angle(settings))
     margin = BASE_DRIVE.stop + 2 * MAX_CENTRE * math.sin(checked.angle / 2)
-    anchor = (robot.base.position[0], robot.base.position[1], yaw_from_xyzw(robot.base.orientation))
-    _, poses = ideal_poses(checked, anchor)
-    poses = poses[np.unique(poses[:, 2].round(4), return_index=True)[1]]
+    if stands is None:
+        stands = [(robot.base.position[0], robot.base.position[1], yaw_from_xyzw(robot.base.orientation))]
+    turns = []
+    for anchor in stands:
+        _, poses = ideal_poses(checked, anchor)
+        turns.append(poses[np.unique(poses[:, 2].round(4), return_index=True)[1]])
+    problems = [""] * len(turns)
     world = BaseCollisionWorld()
     try:
-        world.sync(scene)
-        hit = world.path_hit(own, poses, margin)
+        # * Everything but the floor and the process's ground at the full margin, then those too at the stop.
+        standing = {body_id: body for body_id, body in scene.bodies.items()
+                    if not (is_floor(body_id) or body.label.startswith(GROUND_PREFIX))}
+        for checked_scene, kept in ((replace(scene, bodies=standing), margin), (scene, BASE_DRIVE.stop)):
+            world.sync(checked_scene)
+            for index, poses in enumerate(turns):
+                hit = world.path_hit(own, poses, kept) if not problems[index] else None
+                if hit is not None:
+                    problems[index] = f"the turn comes within {kept * 100:.0f} cm of {hit.name(hit.pairs[0][1])}"
     finally:
         world.close()
-    return "" if hit is None else f"the turn comes within {margin * 100:.0f} cm of {hit.name(hit.pairs[0][1])}"
+    return problems
 
 
 def checked_angle(settings: WiggleSettings) -> float:

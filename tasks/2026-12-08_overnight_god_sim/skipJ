@@ -1,0 +1,21 @@
+#!/bin/bash
+# Skip the rest of a J action whose bar has no carry: Cindy's arms to the insert's end, base to the action's base,
+# every part up to the mark skipped with Done, then God on (it marks the action and goes on with R).
+# Usage: skipJ B172
+cd "$(dirname "$0")"; source env.sh
+bar=$1
+info=$(python3 simctl.py end ${bar}_J_insert)
+read x y yaw < <(python3 -c "import json,sys; b=json.loads(sys.argv[1])['base_placed_xy_yawdeg']; print(*b)" "$info")
+python3 simctl.py arms-to ${bar}_J_insert 4.0 | tail -1
+python3 simctl.py base 0806 $x $y $yaw | tail -1
+for i in $(seq 1 14); do
+  head=$(./sr text "Assembly guide" | sed -n 2,4p | tr '\n' ' ')
+  case "$head" in
+    *"${bar}_J"*"mark "*|*"mark ${bar}_J"*) break ;;
+    *"${bar}_J"*) ;;
+    *) echo "left the action: $head"; break ;;
+  esac
+  ./done2 >/dev/null; timeout 1.2 tail -f /dev/null
+done
+echo "now at: $(./sr text "Assembly guide" | sed -n 2,4p | tr '\n' ' ')"
+./sr press "Assembly guide / Mode" God

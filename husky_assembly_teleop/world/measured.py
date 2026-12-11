@@ -78,3 +78,26 @@ class WorldState:
         if serial in self.robots:
             raise ValueError(f"robot {serial} is already registered")
         self.robots[serial] = robot
+
+    def simulation_problem(self) -> str:
+        """Why not everything is simulated; "" when all is.
+
+        A robot's base, arm or tool is real, or no relay runs, or it reads Motive: the first of these, by name. Each
+        part counts as simulated only while its announcements keep coming (`simulated_parts`). What only a full
+        simulation may do asks this: the Assembly guide's God mode, the remote panel (`ui/remote.py`).
+        """
+        relay = self.mocap_relay
+        if relay is None:
+            return "no mocap relay runs"
+        if not relay.state.simulated:
+            return "the mocap relay reads Motive, not a simulation"
+        for serial, robot in self.robots.items():
+            if robot.base.simulation is None:
+                return f"{serial}'s base is real"
+            for name, arm in robot.arms.items():
+                if arm.simulation is None:
+                    return f"{serial} {name} is real"
+                tool = arm.config.end_effector_namespace
+                if tool and robot.simulated.get(tool) is None:
+                    return f"{serial} {name}'s tool is real"
+        return ""

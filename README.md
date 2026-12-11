@@ -108,8 +108,9 @@ To see which versions you use and from where:
 </details>
 
 **6. Experiment data** (optional; the relay and the monitor start without it). Point `HUSKY_DRIVE_ROOT` at your synced
-copy of the project's Google Drive folder, in `~/.bashrc`: processes are loaded from there, and experiments and
-calibrations are saved there. Details: [doc/setup/experiment_data.md](doc/setup/experiment_data.md).
+copy of the project's Google Drive folder, in `~/.bashrc`: processes are loaded from there, experiments and
+calibrations are saved there, and the prm planner reads its roadmaps from `data_experiment/cdfm_planner_benchmark/prm/`.
+Details: [doc/setup/experiment_data.md](doc/setup/experiment_data.md).
 
 ```bash
 export HUSKY_DRIVE_ROOT="$HOME/Insync/<account>/Google Drive - Shared with me/2025-03 Husky Assembly"
@@ -260,6 +261,7 @@ are always quoted, also for one item, and their items separated by spaces (comma
 | `lab` | `main` | The lab file `obstacles` loads: a name in `data/lab/`, or a path to a .json file. |
 | `viser_port` | `8080` | Port of the desktop page. Fixed: the monitor refuses to start if it is taken. |
 | `phone_port` | `viser_port + 1` | Port of the phone page. Fixed too. |
+| `remote_port` | `0` (none) | Port of the remote panel, on this PC only: a script presses the monitor's buttons, in a full simulation only ([doc/lab/simulation_manual.md](doc/lab/simulation_manual.md#the-monitor-run-by-a-script)). |
 
 # Plugins
 
@@ -337,6 +339,7 @@ floor: **Floor calibration** in `mocap_probe` ([floor_calibration_manual.md](doc
 | Plugin | Where | Also loads | In short |
 |---|---|---|---|
 | `base_exp` | **Base exp** | `obstacles`, `collisions` | Base controller experiments: test paths, recordings, analysis. Experimental. |
+| `insertion_demo` | **Insertion demo**; **Force plots** window | `process`, `motion_planner`, `collisions` | One bar in and out on demand, Cindy standing still, no mocap: the demo-hall plugin. Experimental. |
 
 ## Development
 
