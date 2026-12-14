@@ -422,9 +422,13 @@ class PlannerPanel(HuskyPlugin):
         return chip(*_PLAN_CHIPS[plan.state if plan is not None else None])
 
     def _message_html(self) -> str:
-        """The last message, one line, in its colour, the text on hover (`hover`); while planning, the progress line."""
-        if self._api.progress.running:
-            return self._api.progress.html(indent=False)
+        """The last message, one line, in its colour, the text on hover (`hover`).
+
+        While the search runs and nothing was said since it began, the search's progress line instead.
+        """
+        plan, progress = self._api.plan, self._api.progress
+        if progress.running and plan is not None and plan.state == "planning" and self._message == plan.message:
+            return progress.html(indent=False)
         return (f'<div title="{escape(hover(self._message), quote=True)}" '
                 f'style="font-size:11px;color:{self._message_color};'
                 f'white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'

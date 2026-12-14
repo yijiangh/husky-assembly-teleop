@@ -718,8 +718,13 @@ def test_a_search_shows_its_progress_until_it_ends_and_a_replaced_one_leaves_the
 def test_the_panels_message_line_is_the_progress_line_while_a_search_runs():
     """One line either way: the last message, or the running search's progress."""
     panel = Panel()
-    panel._api = Planner()
-    assert "progress-line" not in panel._message_html()
-    panel._api.progress.begin("plan alice", "searching", 20.0)
+    planner = panel._api = Planner()
+    planner._plan = Plan(1, Request("alice"), "planning", message="planning…")
+    planner.progress.begin("plan alice", "searching", 20.0)
+    assert "progress-line" not in panel._message_html(), "the plan's message has not been taken yet"
+    panel._say("planning…")
     assert "progress-line" in panel._message_html() and "searching · planner: plan alice" in panel._message_html()
     assert panel._message_html().count("<div") == 1
+    # * Something said meanwhile (a refused Commit) shows until the plan's next news.
+    panel._say("not sent: still planning", FAIL)
+    assert "progress-line" not in panel._message_html() and "still planning" in panel._message_html()
