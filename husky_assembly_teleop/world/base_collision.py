@@ -8,6 +8,8 @@ BaseCollisionWorld: what a robot base at a floor pose comes near, in a private P
   and what it holds against the rest of it.
 * A clearance's `pair_margins` give single pairs their own, smaller margin (`pair_margin`): a planner's ids name them,
   a robot id standing for all its links and mounted tools (`covers`).
+* Floor maps: how high everything else reaches above each floor cell (`floor_heights`), and a robot's own shape from
+  above (`robot_heights`).
 ! Worker thread only: construct it anywhere, but sync, check and close on one worker. A mirror belongs to one thread.
 ! Use raw `p` calls with `physicsClientId`: `pp.CLIENT` is one global shared by the whole process.
 """
@@ -30,6 +32,16 @@ from scaffolding_assembly_core.robot import RobotModel
 from scaffolding_assembly_core.scene import Attachment, Scene
 
 from .collision_hit import CollisionHit, Contact
+
+#: Things lower than this, metres, are floor: the floor maps leave them out.
+FLOOR_BOTTOM = 0.05
+#: Rays per floor cell along x and y in `floor_heights`, spread evenly over it: FLOOR_SAMPLES rays across a 5 cm cell
+#: leave gaps narrower than the 2 cm bars, so no bar falls between them.
+FLOOR_SAMPLES = 3
+#: Rays per PyBullet call, below its batch limit.
+RAY_BATCH = 8192
+#: Where the planned robot is moved out of the way, metres along x and y.
+PARK = -1000.0
 
 
 def held_bodies(snapshot: Scene, robot: str) -> list[str]:
@@ -459,6 +471,85 @@ class BaseCollisionWorld:
                 return placement.link
             held = placement.parent
         return None
+
+    def floor_heights(self, own: str, low, cell: float, shape: tuple[int, int], bottom: float) -> np.ndarray:
+        """How high the other robots and bodies reach above each floor cell, from `bottom` up.
+
+        FLOOR_SAMPLES by FLOOR_SAMPLES rays per cell, from above everything down, and the cell takes the highest hit:
+        anything over part of a cell counts for all of it. Only the topmost surface counts: something above the robot
+        hides what is under it. Bodies `own` may touch or holds are left out, and `own` is moved out of the way.
+
+        Args:
+            own: The robot being planned for, by id.
+            low: (x, y) of the centre of cell (0, 0), metres.
+            cell: Cell size, metres.
+            shape: Cells along x and along y.
+            bottom: Lowest height that counts, metres.
+
+        Returns:
+            np.ndarray: Heights, metres, of `shape`; -inf where nothing is.
+        """
+        self._park(own)
+        parts = self._parts(own)
+        others = {other for object_id in self._footprints if object_id not in parts
+                  and not self.mirror.allowed(own, object_id) for other in self.mirror.body_ids(object_id)}
+        # * Start above every body: a ray that starts inside one does not see it.
+        client = self.mirror.client_id
+        top = max((p.getAABB(body, link, physicsClientId=client)[1][2] for body in others
+                   for link in range(-1, p.getNumJoints(body, physicsClientId=client))), default=bottom) + 0.1
+        x, y = np.meshgrid(low[0] + cell * np.arange(shape[0]), low[1] + cell * np.arange(shape[1]), indexing="ij")
+        offsets = cell * ((np.arange(FLOOR_SAMPLES) + 0.5) / FLOOR_SAMPLES - 0.5)
+        heights = np.full(shape, -np.inf)
+        for dx in offsets:
+            for dy in offsets:
+                hit = self._rays(np.column_stack([x.ravel() + dx, y.ravel() + dy]), top, bottom, others)
+                heights = np.fmax(heights, np.where(np.isnan(hit), -np.inf, hit).reshape(shape))
+        return heights
+
+    def robot_heights(self, own: str, cell: float, bottom: float) -> tuple[np.ndarray, np.ndarray]:
+        """How high and how low robot `own` and what it holds reach above each cell around its base, at yaw 0.
+
+        Args:
+            own: The robot, by id, its arms as they stand; moved out of the way of everything else.
+            cell: Cell size, metres.
+            bottom: Lowest height that counts, metres.
+
+        Returns:
+            tuple[np.ndarray, np.ndarray]: Its highest and lowest surface per cell, metres (-inf and inf where it is
+            not), on a square grid of odd size whose centre cell is base_footprint, x along the first axis.
+        """
+        top = self._park(own)
+        body = self.mirror.robot(own)
+        x, y = p.getBasePositionAndOrientation(body, physicsClientId=self.mirror.client_id)[0][:2]
+        n = int(math.ceil(self._reach.get(own, 0.0) / cell)) + 1
+        dx, dy = np.meshgrid(cell * np.arange(-n, n + 1), cell * np.arange(-n, n + 1), indexing="ij")
+        xy = np.column_stack([x + dx.ravel(), y + dy.ravel()])
+        bodies = {body for part in self._parts(own) for body in self.mirror.body_ids(part)}
+        highest, lowest = self._rays(xy, top, bottom, bodies), self._rays(xy, bottom, top, bodies)
+        return (np.where(np.isnan(highest), -np.inf, highest).reshape(dx.shape),
+                np.where(np.isnan(lowest), np.inf, lowest).reshape(dx.shape))
+
+    def _park(self, own: str) -> float:
+        """Move robot `own` and what it holds far from everything, at yaw 0; the height of their top, metres."""
+        client = self.mirror.client_id
+        self._place(own, (PARK, PARK, 0.0))
+        return max(p.getAABB(body, link, physicsClientId=client)[1][2]
+                   for part in self._parts(own) for body in self.mirror.body_ids(part)
+                   for link in range(-1, p.getNumJoints(body, physicsClientId=client)))
+
+    def _rays(self, xy: np.ndarray, start: float, end: float, bodies: set[int]) -> np.ndarray:
+        """Cast a vertical ray at each (x, y) from height `start` to `end`, and return the heights where they hit.
+
+        A ray's height is nan where it hits nothing, or something not in `bodies` first.
+        """
+        heights = []
+        for i in range(0, len(xy), RAY_BATCH):
+            chunk = xy[i:i + RAY_BATCH]
+            hits = p.rayTestBatch(np.column_stack([chunk, np.full(len(chunk), start)]),
+                                  np.column_stack([chunk, np.full(len(chunk), end)]),
+                                  physicsClientId=self.mirror.client_id)
+            heights += [hit[3][2] if hit[0] in bodies else math.nan for hit in hits]
+        return np.array(heights, dtype=float)
 
     def close(self) -> None:
         """Disconnect the world. On the worker, once no search is running."""

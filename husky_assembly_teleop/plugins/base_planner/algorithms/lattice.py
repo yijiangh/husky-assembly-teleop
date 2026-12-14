@@ -36,11 +36,12 @@ from scipy.sparse.csgraph import dijkstra
 
 from ....config import robot_name, short_serial
 from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
+from ....world.base_collision import FLOOR_BOTTOM
 from ....world.collision_hit import CollisionHit
 from ..follow import XICR_SPREAD, followed, thinned, true_xicr, xicr_range
 from ..path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer,
                     timed_path)
-from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, FLOOR_BOTTOM, PlanningWorld
+from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, PlanningWorld
 from .base import (LEAD, POSITION_STEP, XICR_STEP, Algorithm, Debug, add_follower_settings, follower_model,
                    planned_model, yaw_step)
 
@@ -132,7 +133,7 @@ ROUGH = (np.arange(-36.0, 36.1, 3.0), np.linspace(-0.09, 0.09, 10))
 FINE = (np.arange(-2.0, 2.1, 0.5), np.linspace(-0.04, 0.04, 17))
 PORTAL_ROOM = 0.10            # m
 PORTAL_STEP = 0.05            # m, along the line
-#: Things at least FLOOR_BOTTOM high count (`world`). Ones lower than BAND only hit parts of the robot that reach
+#: Things at least FLOOR_BOTTOM high count. Ones lower than BAND only hit parts of the robot that reach
 #: below BAND (chassis, wheels), so an arm passes over them; higher ones hit every part.
 BAND = 0.30  # m
 #: Give shortening the path at most this long, seconds; it joins poses about ANCHOR_SPACING metres apart.

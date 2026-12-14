@@ -23,13 +23,14 @@ import numpy as np
 
 from ...shared.planner.planner_search import PlanResult
 from ...shared.recordings.runs import load_description, run_folder, write_description
+from ...world.base_collision import FLOOR_BOTTOM
 from .path import densify
-from .world import FLOOR_BOTTOM, PlanningWorld
+from .world import PlanningWorld
 
 #: Recorded attempts, under the Drive root (`drive.py`); ! create it in Drive, it is never created here.
 RECORDING_FOLDER = Path("data_experiment/base_planner")
 #: The floor map saved with a plan: the box around start, target and path grown by FLOOR_PADDING metres, in cells of
-#: FLOOR_CELL metres, of things from FLOOR_BOTTOM metres up (`world`).
+#: FLOOR_CELL metres, of things from FLOOR_BOTTOM metres up (`world/base_collision.py`).
 FLOOR_PADDING = 1.5
 FLOOR_CELL = 0.05
 #: The path's clearance is measured at poses this far apart, metres and radians.
