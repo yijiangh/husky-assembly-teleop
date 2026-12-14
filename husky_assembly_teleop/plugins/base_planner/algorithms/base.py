@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Callable
 
 import numpy as np
 from ament_index_python.packages import get_package_share_directory
@@ -62,9 +62,14 @@ class Debug:
     - ! Filled on the worker during one search; read it on the main thread only after the search returned.
     """
 
-    def __init__(self, on: bool = False):
-        """Start empty; record only if `on`."""
-        self.on = on
+    def __init__(self, on: bool = False, heard: Callable[[str], None] | None = None):
+        """Start empty; record only if `on`.
+
+        Args:
+            on: Whether drawings are recorded.
+            heard: Gets every note as it is added, on the worker: the search's progress.
+        """
+        self.on, self._heard = on, heard
         #: Layers by name, in the order declared or first drawn to.
         self.layers: dict[str, Layer] = {}
         self.notes: list[str] = []
@@ -95,6 +100,8 @@ class Debug:
     def note(self, text: str) -> None:
         """Add a line of text, e.g. how long a phase took; kept even when off, for recorded plans."""
         self.notes.append(text)
+        if self._heard is not None:
+            self._heard(text)
 
     def _layer(self, name: str, color: tuple[int, int, int]) -> Layer:
         """Layer `name`, made in `color` on first use."""

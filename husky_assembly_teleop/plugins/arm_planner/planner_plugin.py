@@ -88,6 +88,7 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
     name = "arm_planner"
     experimental = True
     worker_name = "arm-plan"
+    progress_name = "arm planner"
     kind = ARM_MOVE
 
     def __init__(self):
@@ -149,8 +150,13 @@ class ArmPlannerPlugin(PlannerService[ArmPlanRequest]):
                 return PlanResult(None, f"{short_serial(serial)} can't be planned for: {'; '.join(problems)}", 0.0)
             stand_ins = with_stand_ins(snapshot, {robot_id(serial)})
             others[:] = stand_ins.warnings
-            result = plan_arms(self._world.sync(stand_ins.scene, serial), stand_ins.scene, arms, goal, abort,
-                               limit)
+            # * The progress line: loading the models gives no sign of life, so that step is never called stuck.
+            if loading and not abort.is_set():
+                self.progress.step("loading the robot's models", LOAD_ALLOWANCE, LOAD_ALLOWANCE)
+            mirror = self._world.sync(stand_ins.scene, serial)
+            if not abort.is_set():
+                self.progress.step("searching", limit)
+            result = plan_arms(mirror, stand_ins.scene, arms, goal, abort, limit)
             if result.path is None and result.detail:
                 failed.append(result.detail)
                 try:

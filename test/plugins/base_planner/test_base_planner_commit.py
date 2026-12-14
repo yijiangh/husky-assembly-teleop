@@ -355,6 +355,37 @@ def test_a_failed_search_logs_its_detail_and_keeps_its_reason_short():
     assert f"no path for {short_serial(lab.configs[2].serial)}: the whole story" in warnings
 
 
+def test_the_searchs_notes_are_its_progress_line():
+    """Each direction the lattice searches is a step with the search's time limit; a search again is its note."""
+    lab, planner, seen = RobotLab(), BasePlannerPlugin(), []
+    default = planner._algorithms[0]
+
+    def plan(*args):
+        for note in ("search back from the target", "cost map: 120 x 80 cells, 3 portals (0.31 s)",
+                     "search back from the target again, with a drive in of 0.3 m: refused as followed",
+                     "search from the start"):
+            args[6].note(note)
+            seen.append(planner.progress.text)
+        return PlanResult(None, "not planned", 0.0)
+
+    default.plan = plan
+    lab.ctx.kinematics = SimpleNamespace(base_pose=lambda _serial: SimpleNamespace(
+        position=np.array([3.0, 1.0, 0.0]), orientation=np.array([0.0, 0.0, 0.0, 1.0])))
+    lab.cindy.base.simulation, lab.ctx.plugins["process"] = None, SimpleNamespace(selection=None)
+    abort = threading.Event()
+    search = planner.make_search(lab.ctx, BasePlanRequest(lab.configs[2].serial, (4.0, 1.0, 0.0)), abort)
+    search.work()
+    assert [text.split(" · ", 1)[1] for text in seen] == [
+        "search back from the target · base planner", "search back from the target · base planner",
+        "search back from the target · again, with a drive in of 0.3 m · base planner",
+        "search from the start · base planner"]
+    assert all(text.split(" · ")[0].endswith(" of 20 s") for text in seen)
+    # * A search told to stop says nothing more: the line is the next search's by then.
+    abort.set()
+    search.work()
+    assert planner.progress.text == seen[-1]
+
+
 #: A recorded request of experiment "trial".
 REQUEST = BasePlanRequest(SERIAL, (1.0, 1.0, 0.0), record=True, experiment="trial")
 

@@ -137,6 +137,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
     name = "base_planner"
     experimental = True
     worker_name = "base-plan"
+    progress_name = "base planner"
     # * The follower takes a new path at any time: a new commit to a driving robot replaces its path.
     replaces_running = True
     kind = BASE_DRIVE
@@ -191,7 +192,20 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                           accepted=lambda _result: ("", False))
         # * Settings off their defaults go in the plan's line: a changed panel setting is never silent.
         changed = _changed_note(settings, self._defaults(algorithm))
-        debug = Debug(on=request.debug or self.debug_view)
+
+        def heard(note: str) -> None:
+            """The search's notes as its progress: a direction is a step of TIME_LIMIT, the others a sign of life."""
+            if abort.is_set():
+                return
+            direction, _, again = note.partition(" again, ")
+            if not note.startswith("search "):
+                self.progress.alive()
+            elif again:
+                self.progress.note(f"again, {again.split(':')[0]}")
+            else:
+                self.progress.step(direction, TIME_LIMIT)
+
+        debug = Debug(on=request.debug or self.debug_view, heard=heard)
         # * Take the snapshot here, on the main thread; the worker syncs from it.
         # * The robot is planned as it is: its arms, and what it holds.
         snapshot, guessed = with_guesses(ctx.scene.snapshot, robot_id(serial))
