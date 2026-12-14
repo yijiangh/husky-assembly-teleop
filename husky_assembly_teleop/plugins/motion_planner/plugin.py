@@ -413,7 +413,7 @@ class MotionPlannerPlugin(HuskyPlugin):
         chips += chip(f"worlds: {escape(', '.join(self._worlds)) or 'none'}", OK if self._worlds else NONE,
                       "robots whose planning world is loaded; the first request for a robot loads its models")
         self._status.content = chip_line(chips)
-        self._plan_line.content = self._plan_progress.html()
+        self._plan_line.content = self._plan_progress.html(two_lines=True)
         # * One line, cut: an answer can list every collision pair; the whole answer is logged.
         self._details.content = note_line(hover(self._last) if self._last else "no answer yet",
                                           FAIL if self._last_failed else NONE)

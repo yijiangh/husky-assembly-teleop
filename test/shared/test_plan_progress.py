@@ -53,7 +53,8 @@ def test_a_held_transfers_log_lines_become_its_try_and_steps():
     for seconds, (line, note) in enumerate(notes.items(), start=1):
         clock.now = 6.0 + 12.0 * seconds
         hear_planner_line(progress, TAMP + line)
-        assert progress.text == f"{12 * seconds} of 120 s · try 2 of 3 · {note} · motion planner: plan B43_J_transfer"
+        assert progress.text == (f"{12 * seconds} of 120 s · try 2 of 3 · {note} · "
+                                 "motion planner: plan B43_J_transfer")
         assert progress.fraction == pytest.approx(seconds / 10.0)
     # * The try's own last line is a note, cut before its details; the next try starts the clock again.
     hear_planner_line(progress, "B43_J_transfer: tamp.plan_constrained_dual_arm try 2/3: no path in 142 s (tamp: "
@@ -148,6 +149,22 @@ def test_the_line_of_the_plan_that_runs_or_an_empty_one_as_high():
     idle, busy = PlanProgress("arm planner", 15.0), running()[0]
     empty = running_html([idle])
     assert "no plan running" in empty and "width:0%" in empty
-    assert running_html([idle, busy]) == busy.html() != empty
-    assert busy.html().count("<div") == empty.count("<div")
+    assert running_html([idle, busy]) == busy.html(two_lines=True) != empty
+    assert busy.html(two_lines=True).count("<div") == empty.count("<div") == busy.html().count("<div") + 1
     assert busy.html(indent=False) in busy.html() and "title=" not in busy.html()
+
+
+def test_two_lines_keep_the_progress_apart_from_what_the_plan_last_reported():
+    """First line: time, step and what is planned. Second: the last report, after the stuck notice."""
+    progress, clock = running()
+    hear_planner_line(progress, "B43_J_transfer: tamp.plan_constrained_dual_arm try 2/3: max_time 120 s, seed 9973")
+    hear_planner_line(progress, TAMP + "held plan: smoothing 423 rows")
+    clock.now += 48.0
+    progress.alive()
+    assert progress.progress_text == "48 of 120 s · try 2 of 3 · motion planner: plan B43_J_transfer"
+    assert progress.status_text == "smoothing 423 rows"
+    clock.now += 41.0
+    assert progress.status_text == "no sign of life for 41 s · smoothing 423 rows"
+    assert "smoothing 423 rows" not in progress.html(two_lines=True).split("progress-status")[0]
+    progress.end()
+    assert progress.progress_text == progress.status_text == ""

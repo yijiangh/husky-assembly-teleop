@@ -167,20 +167,48 @@ class PlanProgress:
         name = f"{self.planner}: {self._what}" if self._what else self.planner
         return " · ".join(part for part in (took, silent, step.text, note, name) if part)
 
-    def html(self, indent: bool = True) -> str:
-        """The line for a panel, one line high whether a plan runs or not (`ui.style.progress_line`).
+    @property
+    def progress_text(self) -> str:
+        """str: The first of two lines, the time, the step and what is planned; "" when nothing runs.
+
+        Example: "48 of 120 s · try 2 of 3 · motion planner: plan B56_J_transfer".
+        """
+        step = self._step
+        if step is None:
+            return ""
+        seconds = f"{self._clock() - step.started:.0f}"
+        took = f"{seconds} of {step.budget:.0f} s" if step.budget else f"{seconds} s"
+        name = f"{self.planner}: {self._what}" if self._what else self.planner
+        return " · ".join(part for part in (took, step.text, name) if part)
+
+    @property
+    def status_text(self) -> str:
+        """str: The second of two lines, what the plan last reported; "" when nothing runs or nothing was reported.
+
+        Example: "final check of 387 rows", after "no sign of life for 40 s" once stuck.
+        """
+        if self._step is None:
+            return ""
+        silent = f"no sign of life for {self.silent_for:.0f} s" if self.stuck else ""
+        return " · ".join(part for part in (silent, self._note) if part)
+
+    def html(self, indent: bool = True, two_lines: bool = False) -> str:
+        """The line for a panel, as high whether a plan runs or not (`ui.style.progress_line`).
 
         Args:
             indent: Line it up with the panel's rows; False inside a `block`.
+            two_lines: Progress on the first line and the last report on a second (`progress_text`, `status_text`);
+                False: all in one (`text`), where only one line's room is reserved.
         """
-        line = progress_line(self.text, self.fraction, self.stuck)
+        line = (progress_line(self.progress_text, self.fraction, self.stuck, self.status_text) if two_lines
+                else progress_line(self.text, self.fraction, self.stuck))
         return block(line) if indent else line
 
 
 def running_html(progresses: Iterable[PlanProgress]) -> str:
-    """The line of the first of `progresses` whose plan runs; the empty line, as high, when none does."""
+    """The two lines of the first of `progresses` whose plan runs; empty ones, as high, when none does."""
     running = next((progress for progress in progresses if progress.running), None)
-    return running.html() if running is not None else block(progress_line(""))
+    return running.html(two_lines=True) if running is not None else block(progress_line("", status=""))
 
 
 def hear_planner_line(progress: PlanProgress, line: str) -> None:

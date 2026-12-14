@@ -139,7 +139,9 @@ def test_a_requests_lines_and_looks_at_its_stop_flag_feed_its_progress_line(monk
     time, rest = text.split(" · ", 1)
     assert time.endswith(" of 120 s")
     assert rest == "try 2 of 3 · smoothing 423 rows · motion planner: plan B43_J_transfer"
-    assert rest in shown and seen == [True] and not running
+    # * The panel shows it on two lines: the progress, then what the plan last reported.
+    assert "try 2 of 3 · motion planner: plan B43_J_transfer" in shown and ">smoothing 423 rows<" in shown
+    assert seen == [True] and not running
 
 
 class Collisions:

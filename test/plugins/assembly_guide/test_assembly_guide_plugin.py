@@ -2512,12 +2512,16 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         await lab.ticks(1)
         line = ("120 of 600 s · vertical: the drive in takes 2 of 4 loading pose(s) asked · carry planner: "
                 "B20&#x27;s carry")
-        assert line in lab.guide._carry_line.content and line in lab.guide._plan_line.content
+        assert line in lab.guide._carry_line.content
+        # * The guide's plan line is two lines high: the progress, and under it what the planner last reported.
+        assert "120 of 600 s · carry planner: B20&#x27;s carry" in lab.guide._plan_line.content
+        assert "vertical: the drive in takes 2 of 4 loading pose(s) asked" in lab.guide._plan_line.content
         assert "width:20%" in lab.guide._plan_line.content and "⚠" not in lab.guide._plan_line.content
         # * No line for over two minutes: it says so, with a warning sign, on the same one line.
         job.now = 221.0
         await lab.ticks(1)
-        assert "221 of 600 s · no sign of life for 121 s · vertical" in lab.guide._plan_line.content
+        assert "221 of 600 s · carry planner" in lab.guide._plan_line.content
+        assert "no sign of life for 121 s · vertical" in lab.guide._plan_line.content
         assert "⚠" in lab.guide._plan_line.content and "⚠" in lab.guide._carry_line.content
         assert lab.guide._plan_line.content.count("<div") == idle.count("<div"), "as high as the empty line"
         # * While it plans, another press is refused.
