@@ -110,7 +110,7 @@ the **Station** row on this part (`Auto | S4 | S5 | S6 | S8`), then [Prepare]: t
 choice back to the guide. For a spot that is no station: drive Cindy there (Control › `0806` › Base, or Plan › Base),
 show this part, and press [Save base: station] twice; the row then shows `custom`. None of the three works once the
 bar may be in the tools. A saved carry checked from another station shows `carry from another station`: [Plan carry
-again] (6.1) plans it from the station in force.
+again] (6.1) plans it from the station in force (amber at a named station, only a note at the guide's free spot).
 
 ### 4.2 Part 4: the travel to load
 

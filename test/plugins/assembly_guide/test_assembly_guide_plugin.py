@@ -2771,6 +2771,14 @@ def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is
         lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5)}
         await lab.ticks()
         assert "carry from another station" in lab.guide._carry_line.content
+        warned = lab.guide._carry_line.content
+        # * At the guide's own free spot the same chip is only a note, in another colour.
+        lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5, "", "guide: nearest free spot")}
+        await lab.ticks()
+        assert "carry from another station" in lab.guide._carry_line.content
+        assert lab.guide._carry_line.content.count("#e67700") < warned.count("#e67700")
+        lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5)}
+        await lab.ticks()
         assert lab.guide.station(lab.ctx, "B20_J") == (1.0, -2.0, 0.5)
         other = next(action for action in lab.guide._station_parts if action != "B20_J")
         assert lab.guide.station(lab.ctx, other) == (3.0, 0.5, 0.0) and lab.guide.station(lab.ctx, "B20_R") is None

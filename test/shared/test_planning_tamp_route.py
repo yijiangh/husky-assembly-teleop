@@ -556,10 +556,13 @@ def test_the_travel_to_load_ends_on_the_saved_carrys_first_row(purged, configs, 
     action, homing = movement(purged, "B20_R_home")
     home = homing.target.robots[action.robot].joints
     row, _end = _saved_carry(purged, tmp_path, [home, home])
-    route = plan_movement(_cindys(mirrors), purged, load, snapshot, configs, search=search, log=lambda _line: None)
+    said = []
+    route = plan_movement(_cindys(mirrors), purged, load, snapshot, configs, search=search, log=said.append)
     assert route.ok and route.routine is Routine.FREE_TO_LOAD
     assert [route.goal_joints[name] for name in route.result.trajectory.joint_names] == pytest.approx(row)
-    assert any("m from the station (3.00, 0.50)" in warning for warning in route.warnings)
+    # * Said in the log, not a warning: the base planner checks the drive in from where the robot loads.
+    assert any("m from the station (3.00, 0.50)" in line for line in said)
+    assert not any("from the station" in warning for warning in route.warnings)
 
 
 def test_the_saved_carrys_station_is_compared_where_the_build_stands():

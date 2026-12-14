@@ -2626,8 +2626,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
     def _station_chips(self, ctx: PluginContext, action: str, carry: SavedCarry | str) -> str:
         """The Loading pose folder's station line: the station in force for an action, its pose and who chose.
 
-        With a chip while the guide checks the stations' room, and a warning when the saved carry's drive in was
-        checked from another station.
+        With a chip while the guide checks the stations' room, and one when the saved carry's drive in was checked
+        from another station: a warning, but at the guide's own free spot only a note.
         """
         pick = self.station_pick(ctx, action)
         if pick is None:
@@ -2650,7 +2650,9 @@ class AssemblyGuidePlugin(HuskyPlugin):
         checked = station_in(self._process(ctx).placement, carry.station) \
             if isinstance(carry, SavedCarry) and carry.station is not None else None
         if checked is not None and math.hypot(checked[0] - station[0], checked[1] - station[1]) > STATION_NEAR:
-            chips += check_chip(Check("carry from another station", WARN,
+            # * At the guide's own free spot this is the usual case, so only said: the base planner checks the drive.
+            spot = pick.by_guide and not pick.name
+            chips += check_chip(Check("carry from another station", INFO if spot else WARN,
                                       f"The saved carry's drive in was checked from {station_text(checked)}: "
                                       f"{PLAN_CARRY} plans it from this station"))
         return chips
