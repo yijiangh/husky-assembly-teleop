@@ -34,7 +34,8 @@ from ...world.checks import BAD, PENDING, Check
 from ...world.base_collision import names_part
 from ...world.clearance import ARM_MOVE, Clearance, ClosePart, MoveKind
 from .plan import Plan, R
-from .planner_search import PlanningWorld, Search
+from .plan_progress import PlanProgress, Pulse
+from .planner_search import WAIT_MARGIN, PlanningWorld, Search
 
 #: Seconds a commit's clearance may take for its first check; nothing is sent before it.
 FIRST_CHECK_TIMEOUT = 3.0
@@ -49,6 +50,10 @@ class PlannerService(HuskyPlugin, Generic[R]):
     replaces_running = False
     #: What its moves keep: the plans' usual margin and the clearance below it.
     kind: MoveKind = ARM_MOVE
+    #: Its name on the progress line, and the seconds without a sign of life after which a search counts as stuck:
+    #: the searches look at their stop flag at every collision check, many times a second.
+    progress_name = "planner"
+    progress_quiet = 15.0
 
     def __init__(self):
         """No plan yet; the worker thread starts with the first search."""
@@ -69,6 +74,8 @@ class PlannerService(HuskyPlugin, Generic[R]):
         self._unknown: dict[int, frozenset[str]] = {}
         self._clearance: dict[int, bool] = {}
         self._replaced: set[asyncio.Task] = set()
+        #: The running search's progress line (`PlannerContract.progress`); `work` may say its steps with `step`.
+        self.progress = PlanProgress(self.progress_name, self.progress_quiet)
 
     # --- --- --- --- --- FOR THE SUBCLASS TO SUPPLY --- --- --- --- ---
 
@@ -78,7 +85,7 @@ class PlannerService(HuskyPlugin, Generic[R]):
         Args:
             ctx: This plugin's context. Take `ctx.scene.snapshot` here, not in `work`.
             request: What to plan.
-            abort: The flag `work` must watch.
+            abort: The flag `work` must watch; each look at it is the search's sign of life (`Pulse`).
         """
         raise NotImplementedError
 
@@ -281,11 +288,12 @@ class PlannerService(HuskyPlugin, Generic[R]):
         """Start a search for `request`, ending the one in progress. Main thread, as an intent."""
         self.cancel()
         # A fresh flag per search, so an old search's abort cannot end this one.
-        self._abort = abort = threading.Event()
+        self._abort = abort = Pulse(self.progress.alive)
         search = self.make_search(self._ctx, request, abort)
         if self._plan is not None:
             self.forget(self._plan)
         plan = self._plan = Plan(next(self._ids), request, "planning", message=search.message)
+        self.progress.begin(search.label, "searching", search.time_limit - WAIT_MARGIN)
         self._task = self._ctx.spawn(search.label, self._run(plan, search, abort, future))
 
     async def _run(self, plan: Plan[R], search: Search, abort: threading.Event,
@@ -308,6 +316,9 @@ class PlannerService(HuskyPlugin, Generic[R]):
         finally:
             # ! Threads cannot be interrupted: always tell the worker to stop.
             abort.set()
+            # * Only its own search's line ends: a newer request has begun the line again already.
+            if self._abort is abort:
+                self.progress.end()
         search.finished()
         if result.path is None:
             where = "; Collisions lists it" if result.hit is not None else ""

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import threading
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -16,7 +17,8 @@ from husky_assembly_teleop.shared.planner.planner_panel import CommitConfirm, Pl
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.planner.planner_search import PlanResult
 from husky_assembly_teleop.shared.planner.plan import Plan, PlannerContract
-from husky_assembly_teleop.shared.planner.planner_search import Search
+from husky_assembly_teleop.shared.planner.plan_progress import Pulse
+from husky_assembly_teleop.shared.planner.planner_search import WAIT_MARGIN, Search
 from husky_assembly_teleop.robot_interface.robot_lease import Lease, LeaseSlot, leased
 from husky_assembly_teleop.robot_interface.soft_stop import STOP_ALL_REASON, RobotStopped, SoftStopLatch
 from husky_assembly_teleop.shared.planner.planner_service import PlannerService
@@ -679,3 +681,45 @@ def test_a_plan_arriving_counts_as_use_once_a_re_timed_one_does_not():
     api.plan = Plan(2, Request("alice", 2.0), "ready", PATH, message="found for another plugin")
     panel.update(ctx)
     assert touches == [True, True] and panel.goal == 2.0
+
+
+def test_a_search_shows_its_progress_until_it_ends_and_a_replaced_one_leaves_the_new_line():
+    """The line runs from the request to the search's end, with the search's own time; its flag gives signs of life."""
+    started, go, seen = threading.Event(), threading.Event(), []
+
+    def work(abort):
+        seen.append(isinstance(abort, Pulse))
+        started.set()
+        go.wait(5.0)
+        return PlanResult(None) if abort.is_set() else PlanResult(PATH)
+
+    async def scenario(planner, ctx):
+        first = planner.request_plan(Request("alice"))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
+        progress = planner.progress
+        seen.append((progress.running, progress.text.split(" · ", 1)))
+        # * A new request begins the line again; the first search ending does not end it.
+        second = planner.request_plan(Request("belle"))
+        await first
+        seen.append((progress.running, progress.text.split(" · ", 1)[1]))
+        go.set()
+        await second
+        await asyncio.sleep(0)
+        return progress.running
+
+    planner = Planner(work, time_limit=20.0 + WAIT_MARGIN)
+    assert run(planner, scenario) is False
+    assert seen[0] is True, "the search's stop flag tells the progress each time it is looked at"
+    running, (time, rest) = seen[1]
+    assert running and time.endswith(" of 20 s") and rest == "searching · planner: plan alice"
+    assert seen[2] == (True, "searching · planner: plan belle")
+
+
+def test_the_panels_message_line_is_the_progress_line_while_a_search_runs():
+    """One line either way: the last message, or the running search's progress."""
+    panel = Panel()
+    panel._api = Planner()
+    assert "progress-line" not in panel._message_html()
+    panel._api.progress.begin("plan alice", "searching", 20.0)
+    assert "progress-line" in panel._message_html() and "searching · planner: plan alice" in panel._message_html()
+    assert panel._message_html().count("<div") == 1
