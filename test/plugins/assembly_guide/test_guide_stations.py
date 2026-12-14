@@ -171,6 +171,18 @@ def test_a_robots_radii_are_read_off_its_shape_from_above():
     assert turning == pytest.approx((math.hypot(6, 5) + 1) * CELL) and half_width == pytest.approx(6 * CELL)
 
 
+def test_the_spot_is_the_roomiest_place_a_little_further_along_the_way(monkeypatch):
+    """The first place with room to turn is tight against the wall; the spot is the roomiest up to SPOT_FURTHER on."""
+    clearance = clearance_map(_corridor(), CELL)
+    monkeypatch.setattr(stations_module, "SPOT_FURTHER", 0.0)
+    tight = nearest_spots(clearance, LOW, TARGET, PASSING, TURNING, CELL)[0]
+    monkeypatch.setattr(stations_module, "SPOT_FURTHER", 1.0)
+    roomy = nearest_spots(clearance, LOW, TARGET, PASSING, TURNING, CELL)[0]
+    assert clearance[_cell(*tight[:2])] == pytest.approx(TURNING, abs=CELL), "just enough room"
+    assert clearance[_cell(*roomy[:2])] > clearance[_cell(*tight[:2])] + 0.2
+    assert math.hypot(roomy[0] - tight[0], roomy[1] - tight[1]) <= 1.0 + CELL
+
+
 def test_free_spots_are_read_off_the_scene_for_the_robot_in_its_loading_posture(monkeypatch):
     """Cindy's spots by a wall: with her arms out she needs more room to turn, so her spots lie further from it.
 
@@ -179,6 +191,7 @@ def test_free_spots_are_read_off_the_scene_for_the_robot_in_its_loading_posture(
     # * A smaller map, for the test's speed; and spots allowed near the target, so the room to turn decides.
     monkeypatch.setattr(stations_module, "SPOT_REACH", 2.5)
     monkeypatch.setattr(stations_module, "SPOT_MIN_DISTANCE", 0.2)
+    monkeypatch.setattr(stations_module, "SPOT_FURTHER", 0.0)
     cindy = robot_config_from_serial("0806", DATA)
     stowed = stow_joints(cindy, cindy.model.movable_joints)
     out = {name: 0.0 for name in stowed}

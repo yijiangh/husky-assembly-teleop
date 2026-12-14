@@ -48,8 +48,12 @@ NO_SPOT = "no free spot"
 SPOT_CELL = 0.05
 SPOT_REACH = 4.0
 #: A spot is at least this far from the target along the way there, metres: room for the base planner's long drive in
-#: onto the target (1 m, its LONG_LEAD), and for people to mount the bar away from the structure.
-SPOT_MIN_DISTANCE = 1.0
+#: onto the target (1 m, its LONG_LEAD) and for people to mount the bar away from the structure, and a drive long
+#: enough to be seen in a time-lapse.
+SPOT_MIN_DISTANCE = 1.5
+#: The spot is the roomiest place up to this much further along the way than the first with room to turn, metres: that
+#: first one is always tight against something.
+SPOT_FURTHER = 1.0
 #: The wiggle's own check looks at up to SPOT_TRIES spots, each SPOT_APART metres or more from the ones before: the map
 #: is rougher than that check, so the first spot may fail it.
 SPOT_TRIES, SPOT_APART = 5, 0.5
@@ -257,8 +261,9 @@ def nearest_spots(clearance: np.ndarray, low: tuple[float, float], target: tuple
                   passing: float, turning: float, cell: float) -> list[Station]:
     """The free spots nearest to `target` along a way the robot fits through (`flood`), the nearest first.
 
-    A spot has `turning` clearance and lies SPOT_MIN_DISTANCE or more from the target along that way; it faces back
-    along the way. Up to SPOT_TRIES, each SPOT_APART or more from the ones before. A target in an occupied cell
+    A spot has `turning` clearance and lies SPOT_MIN_DISTANCE or more from the target along that way: the roomiest
+    place up to SPOT_FURTHER further than the first such one. It faces back along the way.
+    Up to SPOT_TRIES, each SPOT_APART or more from the ones before. A target in an occupied cell
     counts as the nearest free cell.
 
     Args:
@@ -280,7 +285,9 @@ def nearest_spots(clearance: np.ndarray, low: tuple[float, float], target: tuple
     order = np.flatnonzero(fits)[np.argsort(distance[fits], kind="stable")]
     found: list[Station] = []
     while order.size and len(found) < SPOT_TRIES:
-        at = np.unravel_index(order[0], clearance.shape)
+        # * Not the first place with room, which is tight: the roomiest up to SPOT_FURTHER further along the way.
+        near = order[distance.ravel()[order] <= distance.ravel()[order[0]] + SPOT_FURTHER]
+        at = np.unravel_index(near[np.argmax(clearance.ravel()[near])], clearance.shape)
         # * Back along the way to the target, SPOT_FACES metres: where the spot faces.
         ahead = at
         while before[ahead] >= 0 and distance[at] - distance[ahead] < SPOT_FACES:
