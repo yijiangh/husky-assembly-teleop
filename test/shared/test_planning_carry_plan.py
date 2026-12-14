@@ -239,7 +239,7 @@ def test_the_birrt_plans_a_carry_without_a_roadmap_and_adopt_keeps_it_where_the_
     job = CarryReplan(str(root), purged.process, "B20_J", STATION, "back", work_root=work, script=script,
                       planner="birrt")
     folder = f"{purged.process.folder.name}__B20"
-    assert (f"--bar B20 --cdfm-backend birrt --starts-file {root / STARTS_FILE} --max-time 180 --seed 1 --carry-dir "
+    assert (f"--bar B20 --cdfm-backend birrt --starts-file {root / STARTS_FILE} --max-time 600 --seed 1 --carry-dir "
             f"{work / 'prm' / folder} --goal frames --cdfm-home-anchor back --station -1.3000 -1.9000 180.00 "
             "--save-carry") in " ".join(job.command) and "--prm-root" not in job.command
     job.start()

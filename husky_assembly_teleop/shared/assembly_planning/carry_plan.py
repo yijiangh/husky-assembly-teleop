@@ -37,8 +37,8 @@ CARRY_FILE = "carry.json"
 CARRY_FORMAT = "husky_carry/1"
 #: Where the BiRRT's loading poses are, under the roadmap root: the starts file of tamp's `prm_carry_search.py`.
 STARTS_FILE = Path("prm/carry/carry_v1/starts.json")
-#: The BiRRT's time for its searches, seconds, and its random seed (the saved carries were planned with these).
-BIRRT_MAX_TIME = 180.0
+#: The BiRRT's time for its searches, seconds (B56 of 261208_fixed_height needed 323 s), and its random seed.
+BIRRT_MAX_TIME = 600.0
 BIRRT_SEED = 1
 #: The base planner's settings a drive in is checked with (`BasePlannerContract.drive_settings`), and tamp's flag each.
 DRIVE_FLAGS = {"x_icr": "--drive-xicr", "x_icr_spread": "--drive-xicr-spread", "lead": "--drive-lead",

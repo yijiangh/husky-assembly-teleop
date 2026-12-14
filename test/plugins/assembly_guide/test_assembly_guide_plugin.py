@@ -2475,7 +2475,7 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert not Replan.made[-1].running and lab.guide._replan is None, "the first press only asks"
         assert lab.guide._carry_plan.label == "Plan carry again?"
         assert "replaces carry.json" in lab.guide.refusal(lab.ctx.t).detail
-        assert "with the BiRRT: up to 3 min" in lab.guide.refusal(lab.ctx.t).detail
+        assert "with the BiRRT: up to 10 min" in lab.guide.refusal(lab.ctx.t).detail
         lab.ctx.t += 0.5
         lab.guide.plan_carry(lab.ctx)
         await lab.ticks()
