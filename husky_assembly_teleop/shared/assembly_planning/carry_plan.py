@@ -29,6 +29,7 @@ from scaffolding_assembly_core.geometry import Pose, compose
 from scaffolding_assembly_core.process import Process
 from scaffolding_assembly_core.process.solutions import solved_against
 
+from ..planner.plan_progress import PlanProgress, hear_planner_line
 from .route_search import Refused
 
 #: Whole turns either way a saved carry's joint is tried on (`SavedCarry.near`): no UR joint has more room.
@@ -40,6 +41,9 @@ STARTS_FILE = Path("prm/carry/carry_v1/starts.json")
 #: The BiRRT's time for its searches, seconds (B56 of 261208_fixed_height needed 323 s), and its random seed.
 BIRRT_MAX_TIME = 600.0
 BIRRT_SEED = 1
+#: Seconds without a line from the script after which planning a carry again counts as stuck: twice the longest
+#: quiet stretch of the B56 runs (under a minute, between two searches' lines).
+REPLAN_QUIET = 120.0
 #: The base planner's settings a drive in is checked with (`BasePlannerContract.drive_settings`), and tamp's flag each.
 DRIVE_FLAGS = {"x_icr": "--drive-xicr", "x_icr_spread": "--drive-xicr-spread", "lead": "--drive-lead",
                "margin": "--drive-margin", "narrow_margin": "--drive-narrow-margin", "y_icr": "--drive-yicr",
@@ -256,6 +260,8 @@ class CarryReplan:
         log_file: Everything the script printed.
         command: The script's command line.
         last: Its last progress line.
+        progress: Its progress line for the panel: the script's last tagged line as the step, the time of the BiRRT's
+            limit, and whether it still prints.
     """
 
     def __init__(self, roadmap_root: str, process: Process, action_id: str, station: tuple[float, float, float],
@@ -316,6 +322,7 @@ class CarryReplan:
             "--save-dir", str(self._root / "plans" / self._source.name), "--save-tag", tag)
         self._cwd = script.parent.parent
         self.last = ""
+        self.progress = PlanProgress("carry planner", REPLAN_QUIET)
         self._reason = ""
         self._child: subprocess.Popen | None = None
         self._started = self._ended = 0.0
@@ -345,21 +352,24 @@ class CarryReplan:
         except OSError as error:
             raise Refused(f"the carry of {self.bar} could not be planned again: {error}") from error
         self._started = time.monotonic()
+        self.progress.begin(f"{self.bar}'s carry", budget=BIRRT_MAX_TIME if self.planner == "birrt" else None)
         threading.Thread(target=self._read, name="carry-replan", daemon=True).start()
 
     def _read(self) -> None:
-        """Keep the script's output in the log file, and its last progress line and failure label."""
+        """Keep the script's output in the log file, its last progress line and failure label; feed `progress`."""
         with open(self.log_file, "w") as log:
             log.write(" ".join(self.command) + "\n")
             for text in self._child.stdout:
                 log.write(text)
                 log.flush()
                 line = text.strip()
+                hear_planner_line(self.progress, line)
                 # * tamp tags its own lines, "[plan] ...", "[track] 4/8 chunks": the last one is the progress.
                 if line.startswith("[") and not line.startswith("[ssik"):
                     self.last = line
                 if found := _FAILED.search(line):
                     self._reason = found.group(1)
+        self.progress.end()
 
     def poll(self) -> int | None:
         """The script's exit code once it ended; None while it runs or before `start`."""

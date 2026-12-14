@@ -38,6 +38,7 @@ from husky_assembly_teleop.shared.movement_exec_contract import BY_HAND_PART, DE
 from husky_assembly_teleop.shared.assembly_planning.route_result import GoalCheck
 from husky_assembly_teleop.plugins.arm_planner.planner import ArmPath
 from husky_assembly_teleop.shared.planner.plan import Plan
+from husky_assembly_teleop.shared.planner.plan_progress import PlanProgress, hear_planner_line
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
 from husky_assembly_teleop.shared.process_contract import Carry, Selection, StationPick, offset_drive, offset_target
@@ -57,6 +58,11 @@ def answered(value):
     future = asyncio.get_running_loop().create_future()
     future.set_result(value)
     return future
+
+
+def idle_motion_planner(**offers) -> SimpleNamespace:
+    """A motion planner that plans nothing, with an idle progress line; `offers` are its request methods."""
+    return SimpleNamespace(plan_progress=PlanProgress("motion planner", 40.0), **offers)
 
 
 class Process:
@@ -236,6 +242,9 @@ class Executor:
 class BasePlanner:
     """Plans at once; its commit puts the base on the goal."""
 
+    #: No search of its own runs: the guide's progress line reads it.
+    progress = PlanProgress("fake planner", 15.0)
+
     #: What a drive without settings of its own is planned with (`drive_settings`).
     DRIVE = {"margin": 0.1, "narrow_margin": 0.05, "lead": 0.5, "x_icr_spread": 0.03, "x_icr": -0.017}
 
@@ -285,7 +294,8 @@ class Guide(RobotLab):
         self.executor = Executor(self.ctx)
         self.base_planner = BasePlanner(self.bases)
         self.ctx.plugins = {"process": self.process, "assembly_run": self.run, "movement_exec": self.executor,
-                            "base_planner": self.base_planner, "motion_planner": None}
+                            "base_planner": self.base_planner, "motion_planner": idle_motion_planner(),
+                            "arm_planner": SimpleNamespace(progress=PlanProgress("arm planner", 15.0))}
         self.ctx.config.ghost_timeout = 0.0
         self.ctx.world.mocap_relay = None
         self.ctx.kinematics = SimpleNamespace(base_pose=lambda serial: self.bases[serial], joints=lambda serial: {})
@@ -820,6 +830,9 @@ def test_every_part_of_an_action_the_run_marked_is_done(monkeypatch):
 
 class ArmPlanner:
     """The arm planner: solves any goal, and finds a two-row path to it, or none."""
+
+    #: No search of its own runs: the guide's progress line reads it.
+    progress = PlanProgress("fake planner", 15.0)
 
     def __init__(self, finds: bool, turned: dict[str, float] | None = None, refuses: int = 0, ends: str = "failed",
                  solutions: int = 8):
@@ -1364,6 +1377,9 @@ def test_a_plan_is_refused_when_the_live_scene_changes_meanwhile(monkeypatch):
 class StowPlanner:
     """Plans at once; its commit puts the arms on their goals."""
 
+    #: No search of its own runs: the guide's progress line reads it.
+    progress = PlanProgress("fake planner", 15.0)
+
     def __init__(self, robots):
         """No plan yet."""
         self.robots, self.plan, self.requests = robots, None, []
@@ -1551,7 +1567,7 @@ def test_no_goal_at_the_live_base_flags_the_drive_before_and_it_drives_again(mon
     """
     lab = Guide(monkeypatch)
     lab.guide.arm_planner_moves = False
-    lab.ctx.plugins["motion_planner"] = SimpleNamespace(request_ik=lambda request: answered(
+    lab.ctx.plugins["motion_planner"] = idle_motion_planner(request_ik=lambda request: answered(
         GoalCheck("B20_J_transfer", None, False, "left_ur_arm: ssik finds no solution")))
 
     async def walk():
@@ -2236,11 +2252,14 @@ class Replan:
         self.planner, self.drive = planner, drive
         self.target, self.log_file, self.last, self.seconds = Path("carry.json"), Path("replan.log"), "", 120.0
         self.running, self.code, self.result = False, None, None
+        # Its progress line on a clock the test sets (`now`, seconds).
+        self.now, self.progress = 0.0, PlanProgress("carry planner", 120.0, clock=lambda: self.now)
         Replan.made.append(self)
 
     def start(self):
         """It runs."""
         self.running = True
+        self.progress.begin(f"{self.bar}'s carry", budget=600.0)
 
     def poll(self):
         """Its exit code once the test ended it."""
@@ -2253,6 +2272,7 @@ class Replan:
     def end(self, code, result):
         """End it with the carry it found, or the refusal `adopt` raises."""
         self.running, self.code, self.result = False, code, result
+        self.progress.end()
 
     def adopt(self):
         """The carry found, or why there is none."""
@@ -2476,6 +2496,7 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert lab.guide._carry_plan.label == "Plan carry again?"
         assert "replaces carry.json" in lab.guide.refusal(lab.ctx.t).detail
         assert "with the BiRRT: up to 10 min" in lab.guide.refusal(lab.ctx.t).detail
+        idle = lab.guide._plan_line.content
         lab.ctx.t += 0.5
         lab.guide.plan_carry(lab.ctx)
         await lab.ticks()
@@ -2483,7 +2504,22 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         assert job.running and (job.action, job.loading_class, job.station) == ("B20_J", "back", (3.0, 0.5, 0.0))
         assert job.planner == "birrt" and job.drive == BasePlanner.DRIVE, "the base planner's settings go along"
         assert lab.guide._carry_plan.disabled and not lab.guide._carry_stop.disabled
-        assert "planning B20" in lab.guide._carry_line.content and "2:00" in lab.guide._carry_line.content
+        assert "planning B20" in lab.guide._carry_line.content
+        # * Its progress line, in the folder and on the guide's own line: the script's last line, the time of its limit.
+        job.now = 100.0
+        hear_planner_line(job.progress, "[carry] vertical: the drive in takes 2 of 4 loading pose(s) asked")
+        job.now = 120.0
+        await lab.ticks(1)
+        line = ("120 of 600 s · vertical: the drive in takes 2 of 4 loading pose(s) asked · carry planner: "
+                "B20&#x27;s carry")
+        assert line in lab.guide._carry_line.content and line in lab.guide._plan_line.content
+        assert "width:20%" in lab.guide._plan_line.content and "⚠" not in lab.guide._plan_line.content
+        # * No line for over two minutes: it says so, with a warning sign, on the same one line.
+        job.now = 221.0
+        await lab.ticks(1)
+        assert "221 of 600 s · no sign of life for 121 s · vertical" in lab.guide._plan_line.content
+        assert "⚠" in lab.guide._plan_line.content and "⚠" in lab.guide._carry_line.content
+        assert lab.guide._plan_line.content.count("<div") == idle.count("<div"), "as high as the empty line"
         # * While it plans, another press is refused.
         lab.guide.plan_carry(lab.ctx)
         assert "still being planned" in lab.guide.refusal(lab.ctx.t).detail and len(Replan.made) == 2
@@ -2491,6 +2527,7 @@ def test_plan_carry_again_asks_first_then_plans_for_the_class_picked_and_keeps_t
         job.end(0, SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), None, (0.0,) * 7, "back"))
         await lab.ticks()
         assert lab.guide._replan_end.label == "new carry" and "Redo from here" in lab.guide._replan_end.detail
+        assert lab.guide._plan_line.content == idle and "no plan running" in idle
         assert "class back" in lab.guide._carry_line.content and lab.guide._carry_stop.disabled
         assert [fields["data"]["event"] for _event, fields in lab.run.records][-2:] == [
             "carry_replan_started", "carry_replan_saved"]
