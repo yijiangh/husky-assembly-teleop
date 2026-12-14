@@ -91,6 +91,9 @@ def test_the_carry_scripts_tagged_lines_are_its_steps():
         "[carry] vertical: the drive in takes 2 of 4 loading pose(s) asked":
             "vertical: the drive in takes 2 of 4 loading pose(s) asked",
         "  [drive-in] a drive path exists": "drive in: a drive path exists",
+        "[carry] back, listed: 0 of 104 loading posture(s) keep the margins; closer for: 104x joints/J21":
+            "back, listed: 0 of 104 loading posture(s) keep the margins",
+        "[plan] B21_J (cindy joints B21) <- /home/user/drive/process": "B21_J (cindy joints B21)",
         "[carry] back: no search connected: 6 search(es) in 50 s": "back: no search connected: 6 search(es) in 50 s",
         TAMP + "birrt attempt 1/1: no path found (tree_a=67, tree_b=425).": "search 1 of 1 found no path",
         "[plan] M1 OK: 674 waypoint(s) in 322.9 s": "M1 OK: 674 waypoint(s) in 322.9 s",

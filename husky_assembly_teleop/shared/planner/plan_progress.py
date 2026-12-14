@@ -211,4 +211,6 @@ def hear_planner_line(progress: PlanProgress, line: str) -> None:
     elif found := _BIRRT.search(line):
         progress.note(f"search {found[1]} of {found[2]} found no path")
     elif (found := _TAGGED.match(line)) and not found[1].startswith("ssik"):
-        progress.note(f"drive in: {found[2]}" if found[1] == "drive-in" else found[2])
+        # * Cut at the first ";" or " <- ": what follows lists pairs or a folder, too long for one line.
+        text = re.split(r"; | <- ", found[2], maxsplit=1)[0]
+        progress.note(f"drive in: {text}" if found[1] == "drive-in" else text)
