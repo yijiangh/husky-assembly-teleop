@@ -102,9 +102,10 @@ In the **Assembly guide** tab (3, last step).
 
 **Which station.** Cindy has four named stations in the lab file (`S4`, `S5`, `S6`, `S8`, chosen on a top-down map
 for the structure placed 75 cm towards −x; with another placement they need choosing again). With none picked the
-guide chooses: the nearest to the drive with the bar's target that has room to wiggle, checked when this part is shown
-and again at [Prepare]; the Loading pose folder's station line says which and why, e.g. `station S8 (2.45, -3.40,
-165°) · guide: nearest with room`, and from [Go] on it is kept for this bar. To load at another one, press its name in
+guide chooses: the nearest free spot on the floor to the drive with the bar's target (no named station; with no such
+spot, the nearest named station that has room to wiggle), looked for when this part is shown and again at [Prepare];
+the Loading pose folder's station line says which and why, e.g. `station of B20_J (-0.45, -3.05, 0°) · guide: nearest
+free spot`, and from [Go] on it is kept for this bar. To load at another one, press its name in
 the **Station** row on this part (`Auto | S4 | S5 | S6 | S8`), then [Prepare]: the drive goes there; `Auto` gives the
 choice back to the guide. For a spot that is no station: drive Cindy there (Control › `0806` › Base, or Plan › Base),
 show this part, and press [Save base: station] twice; the row then shows `custom`. None of the three works once the
