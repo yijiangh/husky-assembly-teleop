@@ -89,6 +89,18 @@ def test_a_carry_planned_on_a_turn_outside_the_limits_comes_onto_one_within_them
     assert near.near({"lift": math.radians(-5.0), "far": 0.0}, *limits) == near, "turned once, it stays"
 
 
+def test_a_carry_keeps_its_turn_when_a_row_between_would_pass_a_limit_on_the_nearer_one():
+    """B56's right wrist_1 runs 0.96 to 3.92 rad between ends near 2.3: a turn down, the middle would be at -5.33.
+
+    The arms stand nearer the lower turn, and both ends fit there; the rows between do not, so the carry stays.
+    """
+    turn = 2 * math.pi
+    carry = SavedCarry(Path("carry.json"), ("wrist",), ((2.317,), (0.955,), (3.922,), (2.6,)), None, (0.0,) * 7)
+    assert carry.near({"wrist": -3.70}, (-4.1888,), (4.1888,)) == carry
+    low = SavedCarry(Path("carry.json"), ("wrist",), ((2.317,), (2.2,), (3.5,), (2.6,)), None, (0.0,) * 7)
+    assert low.near({"wrist": -3.70}, (-4.1888,), (4.1888,)).start["wrist"] == pytest.approx(2.317 - turn)
+
+
 def test_a_missing_carry_is_refused_with_the_command_that_plans_it(purged, tmp_path):
     """No file: the refusal names the file and the planning command for that bar; no root: says so."""
     command = "no saved carry for B20 at .*carry.json: plan it with .*--bar B20 .*--save-carry"

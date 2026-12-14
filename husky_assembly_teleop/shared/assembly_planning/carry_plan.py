@@ -130,11 +130,11 @@ class SavedCarry:
     def near(self, joints: Mapping[str, float], lower: Sequence[float], upper: Sequence[float]) -> SavedCarry:
         """The same carry, each joint turned by whole turns so it starts nearest `joints`: the same flange poses.
 
-        A joint takes the turn nearest `joints` among those that keep its start and end within `lower` to `upper`
-        (`joint_names`' order): the held transfer searches between them; a row between may pass a limit, a
-        roadmap's seed only. So a carry planned on a turn the monitor does not allow (tamp knows the URDF's
-        limits, not the shoulder lift's narrower range, `turn_limits`) comes onto one it does; a joint no turn
-        brings within the limits stays as planned, and the plan that reads it says which.
+        A joint takes the turn nearest `joints` among those that keep every row within `lower` to `upper`
+        (`joint_names`' order): the held transfer solves each row again, and one past a limit is lost. So a carry
+        planned on a turn the monitor does not allow (tamp knows the URDF's limits, not the shoulder lift's
+        narrower range, `turn_limits`) comes onto one it does; a joint no turn brings within the limits stays as
+        planned, and the plan that reads it says which.
         ! The travel to load and the held transfer both read the carry through this, so they agree on the turns: the
           travel turns it next to the robot's process home, the transfer next to the arms the travel left there.
         """
@@ -142,10 +142,11 @@ class SavedCarry:
         for column, name in enumerate(self.joint_names):
             if name not in joints:
                 continue
-            start, end = rows[0][column], rows[-1][column]
+            start = rows[0][column]
+            # * Every row, not only the ends: a wrist that passes its limit between them cannot be solved there.
+            least, most = min(row[column] for row in rows), max(row[column] for row in rows)
             turns = [2 * math.pi * count for count in range(-MOST_TURNS, MOST_TURNS + 1)]
-            within = [turn for turn in turns
-                      if lower[column] <= min(start, end) + turn and max(start, end) + turn <= upper[column]]
+            within = [turn for turn in turns if lower[column] <= least + turn and most + turn <= upper[column]]
             if not within:
                 continue
             turn = min(within, key=lambda turn: (abs(start + turn - float(joints[name])), abs(turn)))
