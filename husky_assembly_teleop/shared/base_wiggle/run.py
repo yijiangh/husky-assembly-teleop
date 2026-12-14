@@ -183,13 +183,10 @@ def sweep_problems(snapshot: Scene, serial: str, settings: WiggleSettings,
     own = robot_id(serial)
     if problem := clearance_problem(snapshot.robots.get(own)):
         return [f"robot {short_serial(serial)} cannot be checked: {problem}"] * count
-    scene = with_stand_ins(snapshot, {own}).scene
+    scene = turning_scene(snapshot, own, joints)
     robot = scene.robots[own]
-    if joints:
-        robot = replace(robot, joints={**robot.joints, **joints})
-        scene = replace(scene, robots={**scene.robots, own: robot})
     checked = replace(settings, angle=checked_angle(settings))
-    margin = BASE_DRIVE.stop + 2 * MAX_CENTRE * math.sin(checked.angle / 2)
+    margin = sweep_margin(settings)
     if stands is None:
         stands = [(robot.base.position[0], robot.base.position[1], yaw_from_xyzw(robot.base.orientation))]
     turns = []
@@ -211,6 +208,20 @@ def sweep_problems(snapshot: Scene, serial: str, settings: WiggleSettings,
     finally:
         world.close()
     return problems
+
+
+def turning_scene(snapshot: Scene, own: str, joints: Mapping[str, float] | None = None) -> Scene:
+    """The scene robot `own`'s turn is checked in: the other robots as their stand-ins, its own joints over `joints`."""
+    scene = with_stand_ins(snapshot, {own}).scene
+    if not joints:
+        return scene
+    robot = scene.robots[own]
+    return replace(scene, robots={**scene.robots, own: replace(robot, joints={**robot.joints, **joints})})
+
+
+def sweep_margin(settings: WiggleSettings) -> float:
+    """How far the checked turn keeps from everything standing, metres: the stop, and the tracked point's wander."""
+    return BASE_DRIVE.stop + 2 * MAX_CENTRE * math.sin(checked_angle(settings) / 2)
 
 
 def checked_angle(settings: WiggleSettings) -> float:

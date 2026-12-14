@@ -634,7 +634,7 @@ class ProcessPlugin(HuskyPlugin):
         if refusal:
             return f"not reset: {refusal}"
         self.stations = {each: station for each, station in self.stations.items() if each != action_id}
-        ctx.log_info(f"loading station of {action_id} reset: the guide chooses among the lab file's stations")
+        ctx.log_info(f"loading station of {action_id} reset: the guide chooses again")
         self._changed()
         return f"{action_id}: the guide chooses its loading station again"
 
