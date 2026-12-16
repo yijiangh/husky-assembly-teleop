@@ -147,6 +147,18 @@ def test_turning_centre_and_base_poses_convert_both_ways():
     assert _to_base(centre, AHEAD) == pytest.approx(pose)
 
 
+def test_a_turning_centre_to_the_left_converts_both_ways_and_is_one_turn_for_its_follower():
+    """A centre AHEAD and 0.1 m left converts there and back; a follower told the same yICR turns about it once."""
+    pose, left = (1.0, 2.0, math.pi / 2), 0.1
+    centre = _to_centre(pose, AHEAD, left)
+    assert centre == pytest.approx((1.0 - left, 2.0 + AHEAD, math.pi / 2))
+    assert _to_base(centre, AHEAD, left) == pytest.approx(pose)
+    planned = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, math.pi / 2), (1.0, 1.0, math.pi / 2)]
+    follower = PurePursuit(PurePursuitParams(x_icr=-AHEAD, y_icr=left))
+    kinds = [type(piece).__name__ for piece in follower.make_path(*np.array(_sent(planned, AHEAD, left)).T).pieces]
+    assert kinds[:3] == ["DrivePiece", "TurnPiece", "DrivePiece"]
+
+
 def test_a_turn_about_the_centre_is_sent_as_one_turn_for_the_follower():
     """A quarter turn planned about the turning centre: base_footprint swings on a circle, the follower turns once."""
     planned = [(0.0, 0.0, 0.0), (1.0, 0.0, 0.0), (1.0, 0.0, math.pi / 2), (1.0, 1.0, math.pi / 2)]
@@ -613,3 +625,20 @@ def test_a_loaded_robots_path_turns_about_its_x_icr(world, robots, alice):  # no
         centres = points[:, :2] + lever * np.column_stack([np.cos(points[:, 2]), np.sin(points[:, 2])])
         moved = np.linalg.norm(np.diff(centres, axis=0), axis=1)[turning]
         assert (moved.max() < 1e-6) == still
+
+
+def test_a_path_planned_with_a_wiggles_left_offset_turns_about_that_centre(world, robots, alice):  # noqa: F811
+    """A wiggle's centre 3 cm ahead and 13 cm left (Cindy, 16 Dec 2026): the path's turns keep that point still.
+
+    Turning about the point on the middle line instead, the follower had to drive a tight arc for every turn.
+    """
+    world.sync(_snapshot(robots))
+    settings = Settings(follower_model="cindy_tiles", follower_wiggle=(-0.03, 0.87), true_y_icr=0.13, lead=0.0)
+    result = plan(world, alice, (0.0, 0.0, 0.0), (0.0, 0.0, 1.0), threading.Event(), settings)
+    assert result.path is not None
+    points = np.array(result.path.points)
+    turning = np.abs(np.diff(points[:, 2])) > 1e-3
+    assert turning.sum() >= 3
+    for left, still in ((0.13, True), (0.0, False)):
+        centres = np.array([_to_centre(pose, 0.03, left)[:2] for pose in points])
+        assert (np.linalg.norm(np.diff(centres, axis=0), axis=1)[turning].max() < 1e-6) == still

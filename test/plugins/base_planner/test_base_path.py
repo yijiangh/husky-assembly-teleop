@@ -135,6 +135,19 @@ def test_follower_with_the_right_model_ends_each_move_on_the_plan():
     np.testing.assert_allclose(np.array(driven(arc, -ICR, -ICR, 0.05, 0.05))[-1], arc[-1], atol=1e-9)
 
 
+def test_a_turn_about_a_centre_to_the_left_is_driven_as_planned_when_the_follower_knows_it():
+    """Base poses swinging about a centre ICR ahead and 0.1 m left: a follower told both offsets drives just those."""
+    left = 0.1
+    yaws = np.linspace(0.0, math.pi / 2, 9)
+    poses = [(-ICR * math.cos(yaw) + left * math.sin(yaw), -ICR * math.sin(yaw) - left * math.cos(yaw), yaw)
+             for yaw in yaws]
+    real = np.array(driven(poses, -ICR, -ICR, 0.05, 0.05, left))
+    np.testing.assert_allclose(real[-1], poses[-1], atol=1e-9)
+    centres = real[:, :2] + ICR * np.column_stack([np.cos(real[:, 2]), np.sin(real[:, 2])]) \
+        + left * np.column_stack([-np.sin(real[:, 2]), np.cos(real[:, 2])])
+    np.testing.assert_allclose(centres, np.zeros_like(centres), atol=1e-9)
+
+
 def test_follower_with_a_model_turns_far_past_a_small_turn():
     """A follower with a model swings about 90 degrees out to reposition after a 10 degree turn; plans see that.
 

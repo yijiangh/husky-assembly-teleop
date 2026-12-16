@@ -151,8 +151,8 @@ def densify(poses, position_step: float, yaw_step: float) -> list[tuple[float, f
     return points
 
 
-def driven(poses, x_icr: float, x_model: float, position_step: float,
-           yaw_step: float) -> list[tuple[float, float, float]]:
+def driven(poses, x_icr: float, x_model: float, position_step: float, yaw_step: float,
+           y_model: float = 0.0) -> list[tuple[float, float, float]]:
     """Where the base really goes when the follower, assuming xICR `x_model`, drives `poses` and the true one is `x_icr`.
 
     xICR as in crl_husky's base models: how far base_footprint lies ahead of the turning centre (negative: behind).
@@ -168,13 +168,16 @@ def driven(poses, x_icr: float, x_model: float, position_step: float,
         x_model: The xICR the follower assumes (its model), metres; 0 for "ideal".
         position_step: Largest step while driving, metres.
         yaw_step: Largest step while turning, radians.
+        y_model: The yICR the follower assumes, metres: its turning centre to the left of base_footprint. The true
+            one is taken to be the same.
 
     Returns:
         list[tuple[float, float, float]]: Where base_footprint really is, in small steps after the first pose.
     """
     tracked_ahead, d = -x_model, x_model - x_icr
     tracked = list(zip(*turning_centre_poses(*np.array(poses, dtype=float).T, tracked_ahead,
-                                             PurePursuitParams().settle_tolerance))) if tracked_ahead else poses
+                                             PurePursuitParams().settle_tolerance, left=y_model))
+                   ) if tracked_ahead or y_model else poses
     out = []
     offset = np.zeros(2)  # how far the tracked point is off its path
     turn = None           # yaw and offset where the current turn on the spot began
@@ -196,7 +199,7 @@ def driven(poses, x_icr: float, x_model: float, position_step: float,
             # Signed: backwards the base drives against its heading.
             along = ds if math.cos(math.atan2(dy, dx) - pose[2]) >= 0.0 else -ds
             yaw = pose[2] + math.atan(d * (pose[2] - last[2]) / along)
-        x, y = np.array(pose[:2]) + offset - tracked_ahead * _heading(yaw)
+        x, y = np.array(pose[:2]) + offset - tracked_ahead * _heading(yaw) - y_model * _heading(yaw + math.pi / 2)
         out.append((float(x), float(y), yaw))
         last = pose
     return out
