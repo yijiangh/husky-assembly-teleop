@@ -147,20 +147,20 @@ def test_a_wiggles_values_never_come_with_the_request(takes_model, monkeypatch):
 
 @pytest.mark.safety
 def test_a_follower_that_takes_a_model_is_planned_and_sent_with_the_wiggles(monkeypatch):
-    """Cindy's own model with the wiggle's xICR and steering efficiency: planned, simulated as the follower's, sent."""
+    """Cindy's own model with the wiggle's xICR, yICR and steering efficiency: planned, simulated so, and sent."""
     lab = RobotLab()
     lab.cindy.base.takes_model = True
     found = search_for_cindy(lab, HOLDS, monkeypatch)
     own = load_model(found.config.base_model)
     assert found.settings.follower_wiggle == (pytest.approx(X_ICR), EFFICIENCY) and found.settings.true_x_icr is None
-    # * The follower has no term for the left offset: the path as followed is checked with it, as the base's yICR.
+    # * The left offset is the base's yICR in the path as followed, and the follower's too: it goes out in the model.
     assert found.settings.true_y_icr == found.y_icrs[0] == LEFT
     assert found.measured == [(pytest.approx(X_ICR), None)]
     planned = found.models[0]
-    assert planned["steering_efficiency"] == EFFICIENCY
+    assert (planned["steering_efficiency"], planned["yICR"]) == (EFFICIENCY, LEFT)
     assert (planned["speed_efficiency"], planned["cmd_delay_sec"]) == (own["speed_efficiency"], own["cmd_delay_sec"])
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(HOLDS.wiggle.time))
-    sent = {"name": f"{found.config.base_model}, wiggle {when}", "x_icr": pytest.approx(X_ICR),
+    sent = {"name": f"{found.config.base_model}, wiggle {when}", "x_icr": pytest.approx(X_ICR), "y_icr": LEFT,
             "speed_efficiency": own["speed_efficiency"], "steering_efficiency": EFFICIENCY,
             "cmd_delay_sec": own["cmd_delay_sec"]}
     assert found.plan.path.follower_model == sent

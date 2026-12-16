@@ -207,7 +207,7 @@ def test_commit_sends_a_geometric_path_capped_at_the_planning_speeds():
 
 
 #: A wiggle's model for Cindy, as the planner sends it.
-MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "speed_efficiency": 0.97,
+MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "y_icr": 0.07, "speed_efficiency": 0.97,
          "steering_efficiency": 1.1, "cmd_delay_sec": 0.1}
 
 

@@ -171,10 +171,11 @@ def planned_model(settings) -> dict:
     """The follower's robot model a search plans with: `follower_model` loaded, the wiggle's values in it if set.
 
     Args:
-        settings: An algorithm's settings: `follower_model`, and `follower_wiggle` if it has one.
+        settings: An algorithm's settings: `follower_model`, and `follower_wiggle` and `true_y_icr` if it has them.
 
     Returns:
-        dict: As crl_husky `load_model`; with `follower_wiggle`, its xICR and steering efficiency replaced.
+        dict: As crl_husky `load_model`; with `follower_wiggle`, its xICR and steering efficiency replaced, and its
+        yICR by `true_y_icr` if set.
 
     Raises:
         FileNotFoundError: If there is no such model.
@@ -182,7 +183,11 @@ def planned_model(settings) -> dict:
     """
     model = load_model(settings.follower_model or FOLLOWER_MODEL)
     wiggle = getattr(settings, "follower_wiggle", None)
-    return model if wiggle is None else {**model, "xICR": float(wiggle[0]), "steering_efficiency": float(wiggle[1])}
+    if wiggle is None:
+        return model
+    y_icr = getattr(settings, "true_y_icr", None)
+    return {**model, "xICR": float(wiggle[0]), "steering_efficiency": float(wiggle[1]),
+            **({} if y_icr is None else {"yICR": float(y_icr)})}
 
 
 def follower_model(widget_value: str) -> str:

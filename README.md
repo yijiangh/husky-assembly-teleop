@@ -19,13 +19,13 @@ Once per PC, on Ubuntu 22.04 with ROS 2 Humble. All commands run in the workspac
 `venv/` and `install/`.
 
 **1. Clone** this repo with its submodules into `src/`, and next to it
-[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/ros2` at 6bd818c or later (xICR
-and yICR as where the base turns about; ETH GitLab: ask the lab for access). crl-husky provides the robot configs, the
+[crl-husky](https://gitlab.inf.ethz.ch/crl/robot-control/crl-husky) on branch `jg/ros2` at cf2714a or later (xICR
+and yICR as where the base turns about, yICR sent with a path's model; ETH GitLab: ask the lab for access). crl-husky provides the robot configs, the
 onboard launch files with the safety sync, and `crl_husky_msgs`. The Cartesian controllers are needed only to
 simulate the arms; the robots carry their own.
 
 ! The robots load crl-husky's base model files: no robot drives a path this monitor planned with a crl-husky older
-than 6bd818c on board (`scripts/real_lab/check_robots.sh` says when a robot's copy differs from this PC's).
+than cf2714a on board (`scripts/real_lab/check_robots.sh` says when a robot's copy differs from this PC's).
 
 ```bash
 sudo apt install git-lfs && git lfs install   # once per machine: the lab's obstacle meshes are in Git LFS

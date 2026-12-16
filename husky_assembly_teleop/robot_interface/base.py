@@ -54,8 +54,8 @@ FOLLOWER_SILENT_AFTER = 1.0
 try:
     from crl_husky.pure_pursuit import MODEL_RANGES
 except ImportError:  # ? crl_husky before path models: a copy of its pure_pursuit.MODEL_RANGES
-    MODEL_RANGES = {"x_icr": (-0.5, 0.5), "speed_efficiency": (0.2, 2.0), "steering_efficiency": (0.2, 2.0),
-                    "cmd_delay_sec": (0.0, 1.0)}
+    MODEL_RANGES = {"x_icr": (-0.5, 0.5), "y_icr": (-0.5, 0.5), "speed_efficiency": (0.2, 2.0),
+                    "steering_efficiency": (0.2, 2.0), "cmd_delay_sec": (0.0, 1.0)}
 
 
 @dataclass

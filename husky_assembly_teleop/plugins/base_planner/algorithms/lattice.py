@@ -189,8 +189,8 @@ class Settings:
             the follower model's centre.
         follower_wiggle: (xICR m, steering efficiency) a wiggle measured, put into the follower model: the follower
             drives with them (the path goes out with that model); None for the model as it is.
-        true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the
-            model's. The follower knows none: the path as followed is checked with it.
+        true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the model's. The path as
+            followed is checked with it; with `follower_wiggle` the follower drives with it too.
     """
 
     x_icr_spread: float = XICR_SPREAD
