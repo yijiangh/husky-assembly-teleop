@@ -11,7 +11,8 @@ The assembly guide: the process part by part, Prepare → Check → Go, each par
   Prepare drives even when the base stands within the arrival tolerance.
 - Prepare and Go are for parts that move a robot. A part by hand is confirmed by ticking its boxes and Done (the
   executor records it); Mark done is Done too. Prepare and Go stay grey there, but Prepare on placing the bar zeroes
-  the force sensors (an operator's press only: Auto and God never zero; a second zero for an action asks first).
+  the force sensors (Auto and God zero once when they reach the part, unless the action was zeroed already or the
+  bar looks clamped; a second zero for an action is the operator's and asks first).
 - What is set for a part (motion time, Ignore built bars) ends with it (`_take`).
 - A part is done by its result: the executor's finished movements (`MovementExecContract.finished`, whoever sent
   them), the run's mark, a drive ended at its goal. A part fixed by hand one layer down (Plan › Base, Plan › Arm,
@@ -288,6 +289,10 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._names: dict[str, str] = {}
         #: The part Auto last started, and the last part the guide ran to its end (Auto stops if it shows no result).
         self._auto_at: GuidePart | None = None
+        #: Actions Auto or God asked a zero for, so each is asked once; and whether such a zero still runs: it holds
+        #: the robot, which Auto must wait out instead of taking for someone else's work.
+        self._auto_zeroed: set[str] = set()
+        self._auto_zeroing = False
         self._auto_from = 0
         self._ran: GuidePart | None = None
         #: The part the last plan was for, the joints it ends at (joint name -> value), and the base it was planned at,
@@ -1313,7 +1318,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
 
         Not for a part by Done, but placing the bar: there Prepare zeroes the force sensors, meant before the bar is in
         the tools; once the sensors were zeroed for the action, a box is ticked or the part is done, it asks a second
-        press. Auto and God never press it.
+        press. Auto and God zero by themselves when they reach the part (`_auto_zero`).
         """
         button = "Rehearse" if rehearse else "Prepare"
         if why := self._cannot(ctx, "Prepare"):
@@ -2426,7 +2431,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
                           if not self._robot_live(ctx, self.parts[index]) or self.at_end(ctx, self.parts[index])}
         if self.mode == GOD and (problem := simulation_problem(ctx)):
             self._end_auto(ctx, f"not a full simulation any more: {problem}")
-        if self.mode == OFF or self.procedure.running:
+        if self.mode == OFF or self.procedure.running or self._auto_zeroing:
             return
         target = self.next_to_do(ctx, self._auto_from)
         if target is None:
@@ -2453,6 +2458,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         if self.index != target:
             return
         if part.kind == HAND:
+            self._auto_zero(ctx, part)
             # * Auto waits for the operator's boxes and Done; God ticks them.
             if self.mode == GOD:
                 self._hand.show(ctx, part)  # * its own boxes first: the folder still holds the last part's
@@ -2469,6 +2475,21 @@ class AssemblyGuidePlugin(HuskyPlugin):
                 self._start(ctx, part)
         else:
             self.prepare(ctx)
+
+    def _auto_zero(self, ctx: PluginContext, part: GuidePart) -> None:
+        """Zero the force sensors once on reaching the part placing the bar, as the operator's first Prepare would.
+
+        ! Never where Prepare would ask first: the action zeroed already, a box ticked or the part done (the bar may
+          be in the tools). Tried again each tick while the robot may not be zeroed yet (an arm still moving).
+        """
+        if not self._zeroes(part) or part.action in self._auto_zeroed:
+            return
+        if self._hand.zero_blocked(ctx) or self._hand.zero_asks(ctx, part):
+            return
+        self._auto_zeroed.add(part.action)
+        self._auto_zeroing = True
+        self._hand.zero(ctx, f"guide {self.mode}", "Prepare").add_done_callback(
+            lambda _done: setattr(self, "_auto_zeroing", False))
 
     def _scrub(self, value: float) -> None:
         """The operator moved Preview."""

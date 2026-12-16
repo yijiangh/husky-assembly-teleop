@@ -424,18 +424,22 @@ class HandKind(Kind):
             return f"{short_serial(serial)} is not connected" if serial is not None else "the part has no robot"
         return zero_refusal(serial, robot, ctx.now())
 
-    def zero(self, ctx: PluginContext, by: str, button: str) -> None:
+    def zero(self, ctx: PluginContext, by: str, button: str):
         """Have the executor zero every arm of the shown part's robot and record it; `by` names the press there.
 
         ! Ask first (`zero_blocked`, and a second press once `looks_held`): this zeroes whatever the tools hold.
+
+        Returns:
+            Future: Done once the executor zeroed, or could not.
         """
         part, serial = self.guide.part, self.guide.serial
         held = self.looks_held(ctx, part)
         if held:
             ctx.log_warn(f"{short_serial(serial)}: force sensors zeroed though the bar looks clamped in the tools")
         executor: MovementExecContract = ctx.require("movement_exec")
-        executor.request_zero_force(serial, by, part.action, part.movement, held).add_done_callback(
-            lambda done: self._zeroed(ctx, done.result(), button))
+        zeroing = executor.request_zero_force(serial, by, part.action, part.movement, held)
+        zeroing.add_done_callback(lambda done: self._zeroed(ctx, done.result(), button))
+        return zeroing
 
     def _zeroed(self, ctx: PluginContext, why: str, button: str) -> None:
         """Say why the executor's zero did not go through; nothing once it did."""
