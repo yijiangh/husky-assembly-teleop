@@ -8,8 +8,9 @@ build, obstacles included; the floor stays, robot bases stay on it). Others may 
 load and transfer with its bar's saved carry (`request_saved_carry`).
 An action's base offset (Save base; the run keeps it, `RunSettings.base_offsets`) moves a drive to its start from
 Rhino's base (`drive_target`). An action's own loading station (a `StationPick`: one of its robot's named stations
-the operator or the guide picked, or where the robot stood at Save base on the guide's drive to the loading station;
-the run keeps it, `RunSettings.stations`) is where its bar is loaded; without one the guide chooses.
+the operator or the guide picked, a free spot the guide chose, or where the robot stood at Save base on the guide's
+drive to the loading station; the run keeps it, `RunSettings.stations`) is where its bar is loaded; without one the
+guide chooses.
 
 Users type `ctx.require("process")` with it: `process: ProcessContract = ctx.require("process")`. The process, its
 actions and movements are the core's types (`scaffolding_assembly_core.process`).
@@ -320,7 +321,7 @@ class ProcessContract(Protocol):
     def stations(self) -> Mapping[str, StationPick]:
         """dict: Action -> its own loading station in the lab frame, and who picked it: where its bar is loaded.
 
-        For an action without one the guide chooses among its robot's stations from the lab file. The build's
+        For an action without one the guide chooses: a free spot, else one of its robot's stations. The build's
         placement does not move a station. The run keeps them (`RunSettings.stations`); the guide's Station row and
         Save base on its drive to the loading station set one, as the guide does with its own choice once that drive
         is sent; the panel's Reset station removes it.
@@ -368,7 +369,7 @@ class ProcessContract(Protocol):
         """Say which station the guide would choose for an action now; None: no longer. ! Main thread only."""
 
     def request_reset_station(self, action_id: str) -> str:
-        """Drop an action's own loading station: the guide chooses among its robot's from the lab file again.
+        """Drop an action's own loading station: the guide chooses again.
 
         ! Main thread only. Refused while a step runs and for an action without one.
 

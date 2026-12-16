@@ -173,7 +173,13 @@ def plan_movement(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, sn
                    ik_skip=ik_skip)
     if carry is not None:
         log(f"the loading posture is the first row of {carry.file} (class: {carry.loading_class or 'not recorded'})")
-        route.warnings.extend(_off_station(carry, route.robot.base, route.search.placement))
+        # * Loading away from the carry's station is only said: the base planner checks the drive in as it is driven.
+        off = _off_station(carry, route.robot.base, route.search.placement)
+        if carry.station is None:
+            route.warnings.extend(off)
+        else:
+            for line in off:
+                log(line)
     return replace(route.planned(route.run), seconds=time.monotonic() - started)
 
 
@@ -253,7 +259,7 @@ def _route(mirror: CompasFabMirror, loaded: LoadedProcess, step: Step, snapshot:
 
 
 def _off_station(carry: SavedCarry, base: Pose | None, placement: Pose = Pose()) -> list[str]:
-    """A warning when the robot loads away from the station its saved carry's drive in was checked from.
+    """What to say when the robot loads away from the station its saved carry's drive in was checked from.
 
     Args:
         carry: The saved carry; its station is in the process's frame as authored.

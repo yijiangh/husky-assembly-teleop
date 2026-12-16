@@ -2269,7 +2269,7 @@ def carried(monkeypatch, stations=None) -> tuple[Guide, dict]:
     """The guide on B20_J with the transfer workaround off and loading stations: Cindy carries the bar in.
 
     The wiggle has room at every station but those in `lab.rooms` (name -> why not), and `lab.room_checks` counts
-    the checks; they answer within the tick.
+    the checks; they answer within the tick. The floor has no free spot but those in `lab.spots` (name -> pose).
 
     Args:
         monkeypatch: The test's.
@@ -2285,7 +2285,7 @@ def carried(monkeypatch, stations=None) -> tuple[Guide, dict]:
             raise Refused(f"no saved carry for {action}")
         return SavedCarry(Path("carry.json"), ("joint",), ((0.0,),), None, (0.0,) * 7, saved[action])
 
-    rooms, checks = {}, []
+    rooms, checks, spots = {}, [], {}
 
     def room(_snapshot, _serial, named, joints):
         checks.append(joints)
@@ -2293,11 +2293,12 @@ def carried(monkeypatch, stations=None) -> tuple[Guide, dict]:
 
     monkeypatch.setattr(guide_module, "stations_of", lambda *_args: dict(stations or ONE_STATION))
     monkeypatch.setattr(guide_module, "room_problems", room)
+    monkeypatch.setattr(guide_module, "free_spots", lambda _snapshot, _serial, _target, _joints: dict(spots))
     monkeypatch.setattr(guide_module, "read_carry", read)
     monkeypatch.setattr(guide_module, "CarryReplan", Replan)
     Replan.made = []
     lab = Guide(monkeypatch)
-    lab.rooms, lab.room_checks = rooms, checks
+    lab.rooms, lab.room_checks, lab.spots = rooms, checks, spots
     monkeypatch.setattr(lab.ctx, "run_in_thread", at_once)
     lab.process.transfer_as_free = False
     lab.process.shown = as_run(lab.process.authored, False)
@@ -2770,6 +2771,14 @@ def test_plan_carry_again_plans_from_the_actions_own_station_and_says_a_carry_is
         lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5)}
         await lab.ticks()
         assert "carry from another station" in lab.guide._carry_line.content
+        warned = lab.guide._carry_line.content
+        # * At the guide's own free spot the same chip is only a note, in another colour.
+        lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5, "", "guide: nearest free spot")}
+        await lab.ticks()
+        assert "carry from another station" in lab.guide._carry_line.content
+        assert lab.guide._carry_line.content.count("#e67700") < warned.count("#e67700")
+        lab.process.stations = {"B20_J": StationPick(1.0, -2.0, 0.5)}
+        await lab.ticks()
         assert lab.guide.station(lab.ctx, "B20_J") == (1.0, -2.0, 0.5)
         other = next(action for action in lab.guide._station_parts if action != "B20_J")
         assert lab.guide.station(lab.ctx, other) == (3.0, 0.5, 0.0) and lab.guide.station(lab.ctx, "B20_R") is None
@@ -2842,6 +2851,56 @@ def test_the_guide_chooses_the_nearest_station_with_room_when_the_station_drive_
         guide.prepare(lab.ctx)
         await lab.ticks()
         assert lab.base_planner.requests[-1].goal == FOUR["S8"] and guide.procedure.waiting
+
+    asyncio.run(walk())
+
+
+def test_the_guide_chooses_a_free_spot_before_any_named_station_and_the_operators_pick_still_wins(monkeypatch):
+    """Auto is the nearest free spot the wiggle has room at, kept like a station once its drive is sent.
+
+    A spot without room is passed over; with none left the named stations are chosen from as before. A station the
+    operator picks by name stays the action's own, and Auto looks for a spot again.
+    """
+    lab, _saved = carried(monkeypatch, FOUR)
+    spot, second = (1.0, -2.0, 0.5), (1.5, -1.5, 1.0)
+    lab.spots.update({"free spot 1": spot, "free spot 2": second})
+
+    async def walk():
+        await lab.ticks()
+        guide = lab.guide
+        assert "station S8 (2.45, -3.40, 165°) · guide: nearest, not checked yet" in guide._carry_line.content, \
+            "no map is made up front: the nearest named station until its turn"
+        _show_station_drive(lab)
+        await lab.ticks(6)
+        assert "station of B20_J (1.00, -2.00, 29°) · guide: nearest free spot" in guide._carry_line.content
+        assert guide.part.base == spot and guide._station_row._labels[0] == "Auto: spot"
+        assert guide._station_row.options == ("Auto", "S4", "S5", "S6", "S8") and guide._station_row.value == "Auto"
+        assert lab.process.stations == {} and lab.process.open_stations["B20_J"].pose == spot, "still open"
+        assert any("loads at a free spot (1.00, -2.00, 29°)" in line for line in lab.ctx.lines("info"))
+        # * The first spot has no room now: the next one, and what was passed over on hover.
+        lab.rooms["free spot 1"] = NO_ROOM_AT_S8
+        guide.prepare(lab.ctx)
+        await lab.ticks()
+        assert lab.base_planner.requests[-1].goal == second and guide.procedure.waiting
+        assert f"free spot 1: {NO_ROOM_AT_S8}" in guide._carry_line.content
+        guide.press_go(lab.ctx)
+        await lab.ticks(5)
+        kept = StationPick(*second, "", "guide: nearest free spot")
+        assert lab.process.stations == {"B20_J": kept} and guide.at_end(lab.ctx, guide.part)
+        chosen = next(event for event in guide_events(lab) if event["event"] == "station chosen")
+        assert (chosen["station"], chosen["base"], chosen["why"]) == ("", list(second), "nearest free spot")
+        assert guide._station_row.value == "Auto" and guide._station_row._labels[0] == "Auto: spot"
+        # * The operator's pick by name, as ever; then Auto again, no spot with room left: the named stations.
+        guide.pick_station(lab.ctx, "S6")
+        await lab.ticks()
+        assert lab.process.stations == {"B20_J": StationPick(*FOUR["S6"], "S6", "operator")}
+        assert guide._station_row.value == "S6" and guide._station_row._labels[0] == "Auto"
+        lab.rooms["free spot 2"] = NO_ROOM_AT_S8
+        guide.pick_station(lab.ctx, "Auto")
+        await lab.ticks()
+        assert "station S8 (2.45, -3.40, 165°) · guide: nearest with room" in guide._carry_line.content
+        assert "no free spot has room (free spot 1: " in guide._carry_line.content
+        assert guide.part.base == FOUR["S8"] and guide._station_row._labels[0] == "Auto: S8"
 
     asyncio.run(walk())
 
