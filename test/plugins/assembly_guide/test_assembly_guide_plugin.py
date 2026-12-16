@@ -593,6 +593,26 @@ def test_zero_force_on_placing_the_bar_asks_first_then_zeroes_every_arm(monkeypa
     asyncio.run(walk())
 
 
+def test_auto_zeroes_once_on_reaching_the_bar_by_hand_and_never_with_a_box_ticked(monkeypatch):
+    """Auto reaching the part placing the bar zeroes each arm once and waits for Done; a ticked box: no zero."""
+    for ticked in (False, True):
+        lab = Guide(monkeypatch)
+
+        async def walk():
+            await to_the_bar_by_hand(lab)
+            guide, hand = lab.guide, lab.guide.kinds[HAND]
+            arms = list(lab.ctx.world.robots[CINDY].arms.values())
+            hand.boxes[0].value = ticked
+            await lab.ticks()
+            guide.mode, guide._auto_from = AUTO, guide.index
+            await lab.ticks(20)
+            assert all(len(arm._zero_ft.calls) == (0 if ticked else 1) for arm in arms)
+            assert [by for _serial, by, *_rest in lab.executor.zeroes] == ([] if ticked else ["guide Auto"])
+            assert guide.mode == AUTO and guide.owner is None, "it waits for the boxes and Done"
+
+        asyncio.run(walk())
+
+
 def test_prepare_on_placing_the_bar_zeroes_at_once_and_asks_again_once_a_box_is_ticked(monkeypatch):
     """Tools empty: one Prepare zeroes each arm; with a box ticked the first only asks (Prepare?), the second zeroes."""
     lab = Guide(monkeypatch)
