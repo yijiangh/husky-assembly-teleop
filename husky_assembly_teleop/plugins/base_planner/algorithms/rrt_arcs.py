@@ -20,7 +20,7 @@ from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....shared.planner.rrt_connect import connect
 from ..follow import XICR_SPREAD, true_xicr, xicr_range
 from ..path import (ARC_STEP, BasePath, densify, driven, move_margins, round_corners, steer, steer_cost, steer_points,
-                    timed_path)
+                    timed_path, turn_cap)
 from ..world import COLLISION_MARGIN, PlanningWorld
 from .base import (LEAD, POSITION_STEP, XICR_STEP, Algorithm, Debug, add_follower_settings, follower_model,
                    planned_model, yaw_step)
@@ -68,6 +68,7 @@ class Settings:
     true_x_icr: float | None = None
     follower_wiggle: tuple[float, float] | None = None
     true_y_icr: float | None = None  # the robot's true yICR, metres; checked in the path as followed (`search`)
+    turn_speed: float | None = None  # turn rate cap, rad/s, from a wiggle done slower than usual; None: the usual
 
 
 class RrtArcs(Algorithm):
@@ -168,8 +169,8 @@ def plan(world: PlanningWorld, own: str, start, goal, abort: threading.Event, se
         lap(f"found: {len(poses)} waypoints, checked for {len(icrs)} xICR values, {low_icr:+.3f} to {high_icr:+.3f} m, "
             f"follower model {settings.follower_model} (xICR {x_model:+.3f} m)")
         # `densify` gives the poses after the first: put the start back, or the plan starts past it.
-        return PlanResult(timed_path([poses[0]] + densify(poses, ARC_STEP, math.inf)), seconds=time.time() - started,
-                          direct=direct)
+        return PlanResult(timed_path([poses[0]] + densify(poses, ARC_STEP, math.inf), angular_speed=turn_cap(settings)),
+                          seconds=time.time() - started, direct=direct)
 
     # * The straight move, if it is clear.
     direct = [start] + steer(start, goal)

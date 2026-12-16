@@ -206,6 +206,23 @@ def test_commit_sends_a_geometric_path_capped_at_the_planning_speeds():
     assert planner._runs[SERIAL].path_id == 7 and base.models == [None]
 
 
+@pytest.mark.safety
+def test_commit_sends_a_path_planned_with_a_slower_turn_rate_capped_at_it():
+    """A path timed for a slow wiggle's turn rate goes out with that rate as its angular cap."""
+    base, planner = FakeBase(), BasePlannerPlugin()
+    ctx = CommitCtx(base)
+    planner._path_check = lambda *_args: SimpleNamespace(level=WARN, label="following", detail="")
+    planner.setup(ctx)
+    path = timed_path([(0.0, 0.0, 0.0)] + steer((0.0, 0.0, 0.0), (1.0, 1.0, 0.0)), angular_speed=0.1)
+    planner._plan = Plan(1, BasePlanRequest(SERIAL, tuple(path.goal)), "ready", path)
+
+    async def main():
+        return await planner.commit(1, (), True)
+
+    sent, _message = asyncio.run(main())
+    assert sent and base.sent[0][4:6] == (MAX_LINEAR_SPEED, 0.1)
+
+
 #: A wiggle's model for Cindy, as the planner sends it.
 MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "y_icr": 0.07, "speed_efficiency": 0.97,
          "steering_efficiency": 1.1, "cmd_delay_sec": 0.1}

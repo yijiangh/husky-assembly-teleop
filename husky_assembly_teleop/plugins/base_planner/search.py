@@ -24,7 +24,7 @@ from ...world.stand_ins import with_stand_ins
 from .algorithms import Algorithm, Debug
 from .algorithms.base import planned_model
 from .follow import followed, thinned, true_xicr, xicr_range
-from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
+from .path import MAX_LINEAR_SPEED, BasePath, densify, slowed, speed_scales
 from .world import CLEARANCE_STEP, PlanningWorld
 
 #: Narrow passages: clearance along the path, as planned and as followed, is measured every NARROW_STEP metres (and
@@ -242,7 +242,7 @@ def narrowed(world: PlanningWorld, own: str, path: BasePath, margin: float, kept
             note(poses)
     x_true = true_xicr(model["xICR"], true_x_icr)
     for icr in sorted({*xicr_range(x_true, spread), x_true}):
-        trace, why = followed(points, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, true_y_icr)
+        trace, why = followed(points, icr, model, MAX_LINEAR_SPEED, path.turn_speed, true_y_icr)
         if why:
             return None, f"the path as followed (xICR {icr:+.3f} m) does not finish ({why})"
         poses = thinned(trace, NARROW_STEP, NARROW_STEP)

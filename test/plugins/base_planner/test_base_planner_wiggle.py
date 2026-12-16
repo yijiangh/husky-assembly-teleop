@@ -19,7 +19,7 @@ from husky_assembly_teleop.plugins.base_planner.algorithms.base import planned_m
 from husky_assembly_teleop.plugins.base_planner.algorithms.lattice import Lattice, Settings
 from husky_assembly_teleop.plugins.base_planner.algorithms.rrt_arcs import RrtArcs
 from husky_assembly_teleop.plugins.base_planner.panel_plugin import BasePlannerPanel
-from husky_assembly_teleop.plugins.base_planner.path import steer, timed_path
+from husky_assembly_teleop.plugins.base_planner.path import MAX_ANGULAR_SPEED, steer, timed_path, turn_cap
 from husky_assembly_teleop.plugins.base_planner.planner_plugin import OWN_MODEL, WIGGLE_MODEL, BasePlannerPlugin
 from husky_assembly_teleop.plugins.base_planner.search import narrowed, search_base
 from husky_assembly_teleop.shared.base_planner_contract import BasePlanRequest
@@ -131,7 +131,7 @@ def test_arms_out_and_a_wiggle_that_holds_check_around_its_xicr_with_the_followe
         "started": "2026-12-07T15:39:49+0100", "folder": None, "turning_centre": CENTRE,
         "steering_efficiency": EFFICIENCY, "arms_moved_deg": pytest.approx(0.4),
         "mode": OWN_MODEL, "model_sent": None, "x_icr_used": pytest.approx(true_x_icr), "left_offset": LEFT,
-        "y_icr_used": pytest.approx(LEFT)}
+        "y_icr_used": pytest.approx(LEFT), "turn_speed": None}
 
 
 @pytest.mark.safety
@@ -143,6 +143,29 @@ def test_a_wiggles_values_never_come_with_the_request(takes_model, monkeypatch):
     found = search_for_cindy(lab, None, monkeypatch, (("true_x_icr", -0.3), ("follower_wiggle", (-0.3, 1.5))))
     assert found.settings.true_x_icr is None and found.settings.follower_wiggle is None
     assert found.plan.path.follower_model is None and found.measured[0][1] is None
+
+
+@pytest.mark.safety
+@pytest.mark.parametrize("takes_model", [False, True])
+def test_a_wiggle_turned_slower_than_usual_caps_the_paths_turn_rate_at_its_own(takes_model, monkeypatch):
+    """Wiggled at 5°/s: the search plans, and the plan's line and record say, turns of at most 5°/s."""
+    lab, rate = RobotLab(), math.radians(5.0)
+    lab.cindy.base.takes_model = takes_model
+    slow = Holding(replace(wiggle(), settings=WiggleSettings(rate=rate)), "", math.radians(0.4))
+    found = search_for_cindy(lab, slow, monkeypatch)
+    assert found.settings.turn_speed == rate and turn_cap(found.settings) == rate
+    assert "turns at most 5°/s as the wiggle did" in found.message
+    recorded = found.planner._plan_record["setup"]["conditions"]
+    assert recorded["wiggle"]["turn_speed"] == rate and recorded["speed_caps"]["angular"] == rate
+
+
+@pytest.mark.safety
+def test_a_wiggle_at_the_usual_rate_or_none_leaves_the_usual_turn_rate(monkeypatch):
+    """The default wiggle keeps the planning cap, and a turn rate never comes with the request."""
+    for holding, settings in ((HOLDS, ()), (None, (("turn_speed", 0.05),))):
+        found = search_for_cindy(RobotLab(), holding, monkeypatch, settings)
+        assert found.settings.turn_speed is None and turn_cap(found.settings) == MAX_ANGULAR_SPEED
+        assert "turns at most" not in found.message
 
 
 @pytest.mark.safety

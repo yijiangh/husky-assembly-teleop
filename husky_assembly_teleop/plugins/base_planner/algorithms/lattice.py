@@ -39,8 +39,8 @@ from ....shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ....world.base_collision import FLOOR_BOTTOM
 from ....world.collision_hit import CollisionHit
 from ..follow import XICR_SPREAD, followed, thinned, true_xicr, xicr_range
-from ..path import (MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer,
-                    timed_path)
+from ..path import (MAX_LINEAR_SPEED, SETTLE_DISTANCE, BasePath, densify, driven, steer, timed_path,
+                    turn_cap)
 from ..world import CLEARANCE_LIMIT, CLEARANCE_STEP, COLLISION_MARGIN, PlanningWorld
 from .base import (LEAD, POSITION_STEP, XICR_STEP, Algorithm, Debug, add_follower_settings, follower_model,
                    planned_model, yaw_step)
@@ -191,6 +191,8 @@ class Settings:
             drives with them (the path goes out with that model); None for the model as it is.
         true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the model's. The path as
             followed is checked with it; with `follower_wiggle` the follower drives with it too.
+        turn_speed: Turn rate cap of the path, rad/s: the rate of a wiggle done slower than usual, which the planner
+            plugin fills in; None for the usual cap.
     """
 
     x_icr_spread: float = XICR_SPREAD
@@ -203,6 +205,7 @@ class Settings:
     true_x_icr: float | None = None
     follower_wiggle: tuple[float, float] | None = None
     true_y_icr: float | None = None
+    turn_speed: float | None = None
 
 
 class Lattice(Algorithm):
@@ -417,7 +420,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         traces.clear()
         failed_at = None
         for icr in simulated:
-            trace, why = followed(poses, icr, model, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, settings.true_y_icr)
+            trace, why = followed(poses, icr, model, MAX_LINEAR_SPEED, turn_cap(settings), settings.true_y_icr)
             traces.append((icr, trace))
             if failed_at is not None:
                 continue
@@ -468,7 +471,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
             f" (xICR {x_model:+.3f} m"
             f"{'' if settings.true_x_icr is None else f', true {x_true:+.3f} m from a wiggle'}); "
             f"{len(done)} poses checked in all")
-        return PlanResult(timed_path(poses), seconds=time.time() - started, direct=direct)
+        return PlanResult(timed_path(poses, angular_speed=turn_cap(settings)), seconds=time.time() - started,
+                          direct=direct)
 
     def room_along(back) -> tuple[float | None, str]:
         """How far along `back` from the target the robot first has PORTAL_ROOM beyond the margin, or None and why.

@@ -203,6 +203,15 @@ def test_slowed_path_takes_longer_where_it_is_slow():
     assert follower.pieces[0].scale_at(0.5) == 0.5
 
 
+def test_a_path_timed_with_a_slower_turn_rate_keeps_it_when_slowed():
+    """A turn timed at a third of the usual rate takes three times as long, and slowing it starts from that."""
+    poses = [(0.0, 0.0, 0.0), (0.0, 0.0, math.radians(30.0))]
+    usual, slow = timed_path(poses), timed_path(poses, angular_speed=MAX_ANGULAR_SPEED / 3.0)
+    assert (usual.turn_speed, slow.turn_speed) == (MAX_ANGULAR_SPEED, MAX_ANGULAR_SPEED / 3.0)
+    assert slow.duration == pytest.approx(3.0 * usual.duration)
+    assert slowed(slow, np.full(len(slow.points), 0.5)).duration == pytest.approx(6.0 * usual.duration)
+
+
 @pytest.mark.parametrize("model_name", ["ideal", "cindy_tiles", "alice_tiles_2"])
 @pytest.mark.parametrize("corners", [
     [(0.0, 0.0, 0.0), (0.6, 0.0, 0.0), (0.6, 0.0, math.pi), (-0.6, 0.0, math.pi)],

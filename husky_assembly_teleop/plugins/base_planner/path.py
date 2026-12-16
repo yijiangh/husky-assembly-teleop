@@ -53,12 +53,14 @@ class BasePath(TimedPath):
         speed_scale: Speed scale per waypoint for the follower (`speed_scales`), None for full speed all along.
         follower_model: The robot model the follower drives it with, as `BaseInterface.send_path` takes it (a wiggle's,
             `BasePlannerPlugin.make_search`); None for the follower's own.
+        turn_speed: The turn rate cap it is timed with and sent with, rad/s (`turn_cap`).
     """
 
     margin: float | None = None
     close: tuple[tuple[str, str, float], ...] = ()
     speed_scale: np.ndarray | None = None
     follower_model: dict | None = None
+    turn_speed: float = MAX_ANGULAR_SPEED
 
     @property
     def length(self) -> float:
@@ -307,7 +309,12 @@ def timed_path(poses, linear_speed: float = MAX_LINEAR_SPEED, angular_speed: flo
     poses = np.array(poses, dtype=float)
     poses[:, 2] = np.unwrap(poses[:, 2])
     kept = poses[np.concatenate([[True], np.diff(timing(poses, linear_speed, angular_speed)) > 1e-6])]
-    return BasePath(times=timing(kept, linear_speed, angular_speed), points=kept)
+    return BasePath(times=timing(kept, linear_speed, angular_speed), points=kept, turn_speed=angular_speed)
+
+
+def turn_cap(settings) -> float:
+    """The turn rate cap a plan with `settings` drives at, rad/s: a slow wiggle's (`turn_speed`), else the usual."""
+    return getattr(settings, "turn_speed", None) or MAX_ANGULAR_SPEED
 
 
 def speed_scales(points: np.ndarray, clearances: np.ndarray, margin: float) -> np.ndarray | None:
@@ -338,7 +345,7 @@ def slowed(path: BasePath, scale: np.ndarray | None) -> BasePath:
     """`path` with speed scales, its times stretched to match: each leg at the smaller scale of its two ends."""
     if scale is None:
         return replace(path, speed_scale=None)
-    legs = np.diff(timing(path.points, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED)) / np.minimum(scale[:-1], scale[1:])
+    legs = np.diff(timing(path.points, MAX_LINEAR_SPEED, path.turn_speed)) / np.minimum(scale[:-1], scale[1:])
     return replace(path, times=np.concatenate([[0.0], np.cumsum(legs)]), speed_scale=np.asarray(scale, dtype=float))
 
 

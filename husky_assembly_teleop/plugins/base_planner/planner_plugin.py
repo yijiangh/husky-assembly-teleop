@@ -39,6 +39,7 @@ from ...robot_interface.base import BaseInterface
 from ...robot_interface.soft_stop import MotionRefused
 from ...shared.base_planner_contract import BasePlanRequest
 from ...shared.base_wiggle.store import Holding
+from ...shared.base_wiggle.wiggle import WiggleSettings
 from ...shared.planner.planner_search import PlanResult, TIME_LIMIT
 from ...shared.planner.plan import Plan
 from ...shared.planner.planner_search import Search, WAIT_MARGIN, unmeasured, with_guesses
@@ -51,7 +52,7 @@ from ...world.follower import path_check
 from ...world.freeze import take_basis
 from ...world.kinematics import STOW_TOLERANCE, from_stow
 from scaffolding_assembly_core.ids import robot_id
-from .path import MAX_ANGULAR_SPEED, MAX_LINEAR_SPEED, BasePath, slowed
+from .path import MAX_LINEAR_SPEED, BasePath, slowed, turn_cap
 from .algorithms import ALGORITHMS, Algorithm, Debug
 from .algorithms.base import planned_model
 from ...shared.recordings.runs import load_description, save_recording, write_description
@@ -107,7 +108,7 @@ def send_to_onboard_follower(base: BaseInterface, path: BasePath) -> int:
     """
     if path.follower_model is not None and not base.takes_model:
         raise ValueError("planned for a follower that takes the wiggle's model, but it takes none now: plan again")
-    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, MAX_ANGULAR_SPEED, path.speed_scale,
+    return base.send_path(*path.points.T, None, MAX_LINEAR_SPEED, path.turn_speed, path.speed_scale,
                           model=path.follower_model)
 
 
@@ -226,7 +227,7 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
                  "conditions": {"task_origin": list(TASK_ORIGIN), "process_step": self._process_index(ctx),
                                 "arm_from_stow": math.degrees(away),
                                 "wiggle": _wiggle_record(wiggle, follower_model, settings),
-                                "speed_caps": {"linear": MAX_LINEAR_SPEED, "angular": MAX_ANGULAR_SPEED}},
+                                "speed_caps": {"linear": MAX_LINEAR_SPEED, "angular": turn_cap(settings)}},
                  "algorithm": algorithm.label, "settings": asdict(settings), "start": list(start),
                  "goal": list(goal), "guessed": guessed}
         folder = None
@@ -284,7 +285,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             path, how = result.path, algorithm.label + (" (straight)" if result.direct else "")
             stand_ins = f" ({unmeasured(others)})" if others else ""
             shift = f"; {moved[0]}" if moved else ""
-            wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}"
+            slow = ("" if settings.turn_speed is None else
+                    f", turns at most {math.degrees(settings.turn_speed):.0f}°/s as the wiggle did")
+            wiggled = (f"; xICR {_wiggle_x_icr(settings) * 100:+.1f} cm from the wiggle, {wiggle_mode(path)}{slow}"
                        if wiggle is not None and wiggle.holds else "")
             found_with = f"; {result.detail}" if result.detail else ""
             return (f"{how}: {path.length:.2f} m, {path.duration:.1f} s, found in {result.seconds:.1f} s{guess}"
@@ -535,10 +538,11 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
           model with a path drives with the wiggle's turning centre, left offset and steering efficiency, and is
           simulated so; else it keeps its own model and the path as followed is checked around the wiggle's turning
           centre and left offset.
+        - A wiggle turned slower than the default rate caps the path's turn rate at its own (`turn_speed`).
         - ! A wiggle's values come only from here, never with the request (e.g. replayed settings): what is sent must
           match what was planned.
         """
-        settings = replace(settings, true_x_icr=None, follower_wiggle=None, true_y_icr=None)
+        settings = replace(settings, true_x_icr=None, follower_wiggle=None, true_y_icr=None, turn_speed=None)
         wiggle = self.wiggle_holding(ctx, serial) if away > STOW_TOLERANCE else None
         if wiggle is None or not wiggle.holds:
             return settings, wiggle
@@ -549,6 +553,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
             settings = replace(settings, true_x_icr=found.turning_centre)
         if math.isfinite(found.left_offset):
             settings = replace(settings, true_y_icr=found.left_offset)
+        # * A wiggle turned slower than usual measured the base at that rate only: the path turns no faster.
+        if wiggle.wiggle.settings.rate < WiggleSettings().rate:
+            settings = replace(settings, turn_speed=wiggle.wiggle.settings.rate)
         return settings, wiggle
 
     def _algorithm(self, request: BasePlanRequest) -> tuple[Algorithm, Any]:
@@ -656,7 +663,8 @@ def _wiggle_record(wiggle: Holding | None, follower_model: dict | None, settings
             "turning_centre": found.turning_centre, "steering_efficiency": found.steering_efficiency,
             "arms_moved_deg": math.degrees(wiggle.moved),
             "mode": OWN_MODEL if follower_model is None else WIGGLE_MODEL, "model_sent": follower_model,
-            "left_offset": found.left_offset, "x_icr_used": _wiggle_x_icr(settings), "y_icr_used": settings.true_y_icr}
+            "left_offset": found.left_offset, "x_icr_used": _wiggle_x_icr(settings), "y_icr_used": settings.true_y_icr,
+            "turn_speed": settings.turn_speed}
 
 
 def floor_pose(ctx: PluginContext, serial: str) -> tuple[float, float, float]:
