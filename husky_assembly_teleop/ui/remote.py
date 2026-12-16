@@ -185,13 +185,14 @@ class RemoteGui:
         for labels, shown, handle in self._walk():
             state = getattr(handle, "_impl", None)
             # * Inputs only: a folder or a group of tabs has a state too, without a value to set.
+            #   A progress bar is listed without a label: it has none.
             if state is None or inputs.get(state.uuid) is not handle or state.removed:
                 continue
             props = state.props
             options = getattr(props, "options", None)
             limits = tuple(getattr(props, name, None) for name in ("min", "max", "step"))
             found.append(Control(
-                path=SEPARATOR.join((*labels, props.label or "")), id=state.uuid, kind=_kind(handle),
+                path=SEPARATOR.join((*labels, getattr(props, "label", None) or "")), id=state.uuid, kind=_kind(handle),
                 value=None if state.is_button and options is None else state.value, shown=shown,
                 disabled=bool(getattr(props, "disabled", False)),
                 options=tuple(options) if options is not None else None,

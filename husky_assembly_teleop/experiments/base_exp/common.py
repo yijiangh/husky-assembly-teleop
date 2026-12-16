@@ -50,7 +50,10 @@ PROGRESS_BINS = 20
 #: Short labels of the sim model's parameters, with the factor to their unit.
 MODEL_LABELS = {"xICR": ("xICR", 1.0, "m"), "speed_efficiency": ("speed efficiency", 1.0, ""),
                 "steering_efficiency": ("steering efficiency", 1.0, ""),
-                "cmd_delay_sec": ("command delay", 1000.0, "ms"), "mocap_delay_sec": ("mocap delay", 1000.0, "ms"),
+                "cmd_delay_sec": ("command delay", 1000.0, "ms"),
+                "max_linear_accel": ("acceleration limit", 1.0, "m/s²"),
+                "max_angular_accel": ("turn acceleration limit", 1.0, "rad/s²"),
+                "max_wheel_speed": ("wheel speed limit", 1.0, "m/s"), "mocap_delay_sec": ("mocap delay", 1000.0, "ms"),
                 "mocap_noise_position_m": ("mocap noise", 1000.0, "mm"),
                 "mocap_noise_yaw_rad": ("mocap yaw noise", 180.0 / math.pi, "°")}
 #: Runs to leave out, in the experiment's folder: one run folder name per line, "# reason" after it.
