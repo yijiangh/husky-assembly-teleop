@@ -3159,61 +3159,22 @@ def _travel_to_load(lab: Guide, monkeypatch) -> list:
     return ran
 
 
-def test_the_travel_to_load_asks_whether_the_tools_are_empty_until_the_operator_says_so(monkeypatch):
-    """The first Prepare only asks; the second moves and is recorded. Asked again once the bar may be in the tools."""
+def test_the_travel_to_load_runs_on_the_first_prepare_and_auto_goes_on(monkeypatch):
+    """No question before a travel to load: one Prepare moves, and Auto does not end there."""
     lab, _saved = carried(monkeypatch)
 
     async def walk():
         await lab.ticks()
         ran = _travel_to_load(lab, monkeypatch)
-        guide, load = lab.guide, lab.guide.part
-        guide.prepare(lab.ctx)
+        load = lab.guide.part
+        lab.guide.prepare(lab.ctx)
         await lab.ticks()
-        assert ran == [] and "both tools empty" in guide.refusal(lab.ctx.t).detail
-        assert guide._prepare.label == "Prepare?"
-        lab.ctx.t += 0.5
-        guide.prepare(lab.ctx)
-        await lab.ticks()
-        assert ran == [load.label]
-        assert ("guide", "tools empty") in [(event, fields["data"]["event"]) for event, fields in lab.run.records
-                                            if event == "guide"]
-        lab.ctx.t += 10.0
-        guide.prepare(lab.ctx)
-        await lab.ticks()
-        assert ran == [load.label] * 2, "said once for the action: no question"
-        # * A box of the part placing the bar ticked: the bar may be in the tools again.
-        place = next(index for index, part in enumerate(guide.parts) if part.action == "B20_J" and guide._zeroes(part))
-        guide._show(lab.ctx, place, select=False)
-        await lab.ticks()
-        guide._hand.boxes[0].value = True
-        await lab.ticks()
-        guide._show(lab.ctx, guide.parts.index(load), select=False)
-        lab.ctx.t += 10.0
-        guide.prepare(lab.ctx)
-        await lab.ticks()
-        assert ran == [load.label] * 2 and "both tools empty" in guide.refusal(lab.ctx.t).detail
-
-    asyncio.run(walk())
-
-
-def test_auto_stops_at_a_travel_to_load_the_operator_did_not_confirm_empty_and_god_answers(monkeypatch):
-    """Auto never answers the question itself: it ends there, saying what to do. God, in a full simulation, does."""
-    lab, _saved = carried(monkeypatch)
-
-    async def walk():
-        await lab.ticks()
-        ran = _travel_to_load(lab, monkeypatch)
+        assert ran == [load.label] and lab.guide._prepare.label != "Prepare?"
         lab.guide.mode = AUTO
-        lab.guide.prepare(lab.ctx)
-        lab.ctx.t += 0.5
-        lab.guide.prepare(lab.ctx)
-        await lab.ticks()
-        assert ran == [] and lab.guide.mode == OFF
-        assert "both tools empty" in lab.guide._auto_end.detail and "Prepare twice" in lab.guide._auto_end.detail
-        lab.guide.mode = GOD
+        lab.ctx.t += 10.0
         lab.guide.prepare(lab.ctx)
         await lab.ticks()
-        assert ran == [lab.guide.part.label] and "B20_J" in lab.guide._tools_empty
+        assert ran == [load.label] * 2 and lab.guide.mode == AUTO
 
     asyncio.run(walk())
 
