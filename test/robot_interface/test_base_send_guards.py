@@ -213,8 +213,8 @@ def test_a_stop_also_goes_after_scaled_paths():
     assert len(plain.x) == 0 and len(scaled.path.x) == 0 and list(scaled.speed_scale) == []
 
 
-#: A robot model every check lets through: Cindy's with a wiggle's xICR and steering efficiency.
-MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "speed_efficiency": 0.97,
+#: A robot model every check lets through: Cindy's with a wiggle's xICR, yICR and steering efficiency.
+MODEL = {"name": "cindy, wiggle 2026-12-07 15:39", "x_icr": -0.141, "y_icr": 0.07, "speed_efficiency": 0.97,
          "steering_efficiency": 1.1, "cmd_delay_sec": 0.1}
 
 
@@ -224,7 +224,7 @@ class StandInModel:
     def __init__(self):
         """Empty, as a new message is."""
         self.path, self.speed_scale, self.model = None, [], ""
-        self.x_icr = self.speed_efficiency = self.steering_efficiency = self.cmd_delay_sec = 0.0
+        self.x_icr = self.y_icr = self.speed_efficiency = self.steering_efficiency = self.cmd_delay_sec = 0.0
 
 
 @pytest.fixture(name="modelled")
@@ -271,6 +271,7 @@ def test_a_model_never_goes_out_as_a_plain_path(follower):
 
 @pytest.mark.parametrize("change, why", [
     ({"x_icr": 0.6}, "x_icr 0.6 is outside -0.5 to 0.5"),
+    ({"y_icr": -0.6}, "y_icr -0.6 is outside -0.5 to 0.5"),
     ({"steering_efficiency": 2.5}, "steering_efficiency 2.5 is outside"),
     ({"speed_efficiency": 0.1}, "speed_efficiency 0.1 is outside"),
     ({"cmd_delay_sec": -0.1}, "cmd_delay_sec -0.1 is outside"),
@@ -309,5 +310,5 @@ def test_the_real_message_carries_the_model():
     base.send_path(*PATH, [1.0, 0.5], model=MODEL)
     sent, = base._model_path.sent
     assert type(sent) is module.BasePathModel and list(sent.speed_scale) == [1.0, 0.5]
-    assert (sent.model, sent.x_icr, sent.steering_efficiency) == (MODEL["name"], -0.141, 1.1)
+    assert (sent.model, sent.x_icr, sent.y_icr, sent.steering_efficiency) == (MODEL["name"], -0.141, 0.07, 1.1)
     assert list(sent.path.t) == [0.0, 2.0] and sent.path.header.frame_id == "mocap_world"

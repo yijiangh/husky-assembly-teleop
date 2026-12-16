@@ -6,10 +6,9 @@ Its panel is `panel.BasePlannerPanel`; other plugins use it as `BasePlannerContr
 - Commit sends the path to the robot's onboard path follower (crl_husky `pure_pursuit`), geometric, capped at the
   planning speeds, and follows the run until the follower is done.
 - A robot with its arms out of stow uses its newest wiggle, if that holds (`BaseWiggleContract`): a follower that
-  takes a model with a path drives with the wiggle's turning centre as xICR and its steering efficiency (planned so,
-  sent with the path); else it keeps its own model and the path is checked around the wiggle's turning centre.
-  Either way the path as followed is checked with the wiggle's left offset as yICR. Without base_wiggle loaded, the
-  model's.
+  takes a model with a path drives with the wiggle's turning centre as xICR, its left offset as yICR and its
+  steering efficiency (planned so, sent with the path); else it keeps its own model and the path as followed is
+  checked around the wiggle's turning centre and left offset. Without base_wiggle loaded, the model's.
 - With `record` in the request, every plan attempt is saved under the experiment's name, found or not, and a
   committed plan's run is added to it once the follower is done (`recording`,
   doc/experiments/base_planner_manual.md). An attempt counts for the request's task when it starts at the task's
@@ -533,9 +532,9 @@ class BasePlannerPlugin(PlannerService[BasePlanRequest]):
         """`settings` with the wiggle's values a search plans with, and the wiggle asked about (None if none was).
 
         - Arms out of stow (`away` radians, over STOW_TOLERANCE), the newest wiggle holding: a follower that takes a
-          model with a path drives with the wiggle's turning centre and steering efficiency, and is simulated so;
-          else it keeps its own model and the path is checked around the wiggle's turning centre. Either way the path
-          as followed is checked with the wiggle's left offset, for which the follower has no term.
+          model with a path drives with the wiggle's turning centre, left offset and steering efficiency, and is
+          simulated so; else it keeps its own model and the path as followed is checked around the wiggle's turning
+          centre and left offset.
         - ! A wiggle's values come only from here, never with the request (e.g. replayed settings): what is sent must
           match what was planned.
         """
@@ -640,7 +639,7 @@ def _sent_model(settings, wiggled: float) -> dict | None:
     except (FileNotFoundError, ValueError):
         return None
     when = time.strftime("%Y-%m-%d %H:%M", time.localtime(wiggled)) if math.isfinite(wiggled) else "of unknown time"
-    return {"name": f"{settings.follower_model}, wiggle {when}", "x_icr": model["xICR"],
+    return {"name": f"{settings.follower_model}, wiggle {when}", "x_icr": model["xICR"], "y_icr": model["yICR"],
             "speed_efficiency": model["speed_efficiency"], "steering_efficiency": model["steering_efficiency"],
             "cmd_delay_sec": model["cmd_delay_sec"]}
 
