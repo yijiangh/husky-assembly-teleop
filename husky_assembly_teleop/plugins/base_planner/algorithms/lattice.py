@@ -1,9 +1,10 @@
 """
 Hybrid A* over the base's floor pose (x, y, yaw) that drives curves where they fit, and lines up exactly where it must.
 
-- Plans the follower's turning centre (its model's xICR ahead of base_footprint), which moves like an ideal
-  differential drive: its moves are what constant commands do, so the follower drives them without repositioning, and
-  a turn on the spot turns about that centre. Checks, drawings and the path sent are in base_footprint poses.
+- Plans the follower's turning centre (its model's xICR ahead and yICR left of base_footprint), which moves like an
+  ideal differential drive: its moves are what constant commands do, so the follower drives them without
+  repositioning, and a turn on the spot turns about that centre. Checks, drawings and the path sent are in
+  base_footprint poses.
 - Moves: drive straight or along an arc, forwards or backwards, or turn on the spot. Through a narrow place (a portal)
   in one move: lined up exactly before it by a turn-drive-turn, then straight through. The target is reached driving
   straight, forwards or backwards, from where the robot has room: the search ends at whichever drive in it reaches.
@@ -190,7 +191,8 @@ class Settings:
         follower_wiggle: (xICR m, steering efficiency) a wiggle measured, put into the follower model: the follower
             drives with them (the path goes out with that model); None for the model as it is.
         true_y_icr: The robot's true yICR, metres (a wiggle's left offset); None for the model's. The path as
-            followed is checked with it; with `follower_wiggle` the follower drives with it too.
+            followed is checked with it; with `follower_wiggle` the follower drives with it too, and the path turns
+            about it.
         turn_speed: Turn rate cap of the path, rad/s: the rate of a wiggle done slower than usual, which the planner
             plugin fills in; None for the usual cap.
     """
@@ -348,9 +350,10 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
     except (FileNotFoundError, ValueError) as error:
         return failed(f"follower model: {error}")
     x_model = model["xICR"]
-    # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading. Check around
-    # * the true one, the model's unless a wiggle measured it.
-    ahead, x_true = -x_model, true_xicr(x_model, settings.true_x_icr)
+    # * Plan the follower's turning centre: `ahead` metres ahead of base_footprint along its heading and `left` metres
+    # * to its left, so a turn planned on the spot is one for the follower too. Check around the true xICR, the
+    # * model's unless a wiggle measured it.
+    ahead, left, x_true = -x_model, model.get("yICR", 0.0), true_xicr(x_model, settings.true_x_icr)
     low_icr, high_icr = xicr_range(x_true, settings.x_icr_spread)
     icrs = np.linspace(low_icr, high_icr, max(int(math.ceil((high_icr - low_icr) / XICR_STEP)), 1) + 1)
     # The search checks the ends of the range only; the path as followed is checked at the ends and the true one.
@@ -372,9 +375,9 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         drives the same whatever the xICR.
         """
         turns = any(abs(b[2] - a[2]) > 1e-9 for a, b in zip(poses[:-1], poses[1:]))
-        poses = [_to_base(pose, ahead) for pose in poses]
+        poses = [_to_base(pose, ahead, left) for pose in poses]
         for icr in xicrs if turns else xicrs[:1]:
-            points = driven(poses, icr, x_model, POSITION_STEP, turn_step)
+            points = driven(poses, icr, x_model, POSITION_STEP, turn_step, left)
             # * The end first: most moves into something end in it, and it costs one check.
             for pose in points[-1:] + points[:-1]:
                 if abort.is_set():
@@ -504,7 +507,7 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
             pose = (float(x), float(y), goal[2])
             other = hit_by(pose, margin)
             what = (f"hits {other}" if other is not None
-                    else hits([_to_centre(pose, ahead), _to_centre(goal, ahead)], icrs))
+                    else hits([_to_centre(pose, ahead, left), _to_centre(goal, ahead, left)], icrs))
             return (pose, "") if what is None else (None, f"{what} from {along:.2f} m out")
 
         along = distance
@@ -561,8 +564,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         + (f", start of the drive in {' or '.join(room(arrive) for arrive in arrives)}" if tail else ""))
 
     # * From here on in turning-centre poses.
-    start_c, tail_c = _to_centre(start, ahead), [_to_centre(pose, ahead) for pose in tail]
-    arrives_c = [_to_centre(arrive, ahead) for arrive in arrives]
+    start_c, tail_c = _to_centre(start, ahead, left), [_to_centre(pose, ahead, left) for pose in tail]
+    arrives_c = [_to_centre(arrive, ahead, left) for arrive in arrives]
 
     # * One move onto a lead's start, if it is clear; a short drive in after a big turn is fragile too.
     for arrive_c in arrives_c:
@@ -570,8 +573,8 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         poses = join and [start_c] + join + _continued(tail_c, arrive_c[2], join[-1][2])
         if poses and not _fragile(poses):
             if not roomy(poses, icrs, _track(poses, swing)):
-                if follows(_sent(poses, ahead)):
-                    return found(_sent(poses, ahead), direct=True)
+                if follows(_sent(poses, ahead, left)):
+                    return found(_sent(poses, ahead, left), direct=True)
                 tried("one move: as followed,")
     if abort.is_set():
         return failed("cancelled")
@@ -652,11 +655,11 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         #   is checked for fragile turns in driving order too; the check as followed below decides.
         corners, reason = _search([(arrive_c, tail_c) for arrive_c in arrives_c], [(start_c, [])], ahead, cost_map,
                                   centred, hits, failure, touched, ends, swing, settings, deadline, abort, debug,
-                                  aim="the start", roomy=narrowing, flip=True, stuck_at=stuck)
+                                  aim="the start", roomy=narrowing, flip=True, stuck_at=stuck, left=left)
     else:
         corners, reason = _search([(start_c, [])], [(arrive_c, tail_c) for arrive_c in arrives_c], ahead, cost_map,
                                   centred, hits, failure, touched, ends, swing, settings, deadline, abort, debug,
-                                  roomy=narrowing, stuck_at=stuck)
+                                  roomy=narrowing, stuck_at=stuck, left=left)
     if corners is None:
         detail = f"{reason}. Target: {target_room}, {lead_note}{passed}"
         if not stuck or abort.is_set():
@@ -668,16 +671,16 @@ def _plan_one(world: PlanningWorld, own: str, start, goal, abort: threading.Even
         return PlanResult(None, _headline(stuck[0]), time.time() - started, hit=hit, detail=detail,
                           closest=tuple(tuple(float(v) for v in pose) for pose in stuck[0].poses))
     corners = _merged(corners)
-    debug.path(SEARCHED[0], [_to_base(pose, ahead) for pose in corners], SEARCHED[1])
+    debug.path(SEARCHED[0], [_to_base(pose, ahead, left) for pose in corners], SEARCHED[1])
     lap(f"search: {reason}; {len(corners)} waypoints")
 
     shortened = _shortened(corners, bool(tail), roomy, ends, swing, settings, time.time() + SHORTEN_TIME)
-    debug.path(SHORTENED[0], [_to_base(pose, ahead) for pose in shortened], SHORTENED[1])
+    debug.path(SHORTENED[0], [_to_base(pose, ahead, left) for pose in shortened], SHORTENED[1])
     lap(f"shortened to {len(shortened)} waypoints")
 
     for candidate in (shortened, corners) if shortened != corners else (corners,):
-        if follows(_sent(candidate, ahead)):
-            return found(_sent(candidate, ahead))
+        if follows(_sent(candidate, ahead, left)):
+            return found(_sent(candidate, ahead, left))
         if abort.is_set():
             return failed("cancelled")
         tried("path as followed")
@@ -985,7 +988,8 @@ def _headline(stuck: _Stuck) -> str:
 
 def _search(starts, finishes, ahead: float, cost_map: _CostMap, centred, hits, failure: list, touched, ends,
             swing: float, settings: Settings, deadline: float, abort: threading.Event, debug: Debug,
-            aim: str | None = None, roomy=None, flip: bool = False, stuck_at: list | None = None):
+            aim: str | None = None, roomy=None, flip: bool = False, stuck_at: list | None = None,
+            left: float = 0.0):
     """Hybrid A* over turning-centre poses from any of `starts` to any of `finishes`; each move is checked once taken.
 
     Args:
@@ -1011,12 +1015,13 @@ def _search(starts, finishes, ahead: float, cost_map: _CostMap, centred, hits, f
         flip: The search runs back from the target: a move's poses are driven in the other order (`_backwards`); a
             finish whose path, driven with its start's `after`, is `_fragile` is refused.
         stuck_at: Given a list, a search that ends without a path appends where it got closest (`_Stuck`).
+        left: How far the turning centre lies to the left of base_footprint, metres.
 
     Returns:
         tuple[list | None, str]: The poses in driving order, drive in included, or None; and what happened.
     """
     def base(pose) -> tuple[float, float, float]:
-        return _to_base(pose, ahead)
+        return _to_base(pose, ahead, left)
 
     def to_go(pose) -> float:
         return cost_map(*base(pose))
@@ -1100,7 +1105,7 @@ def _search(starts, finishes, ahead: float, cost_map: _CostMap, centred, hits, f
                 began = time.time()
                 line = centred(cost_map.portals[k])
                 centring[0] += time.time() - began
-                through[k] = line and tuple(_to_centre(pose, ahead) for pose in line)
+                through[k] = line and tuple(_to_centre(pose, ahead, left) for pose in line)
                 crossings[k] = Counter()
             if through[k] is not None and _join(node.pose, through[k][0]):
                 out.append(("portal", k, 0.0))
@@ -1219,10 +1224,10 @@ def _search(starts, finishes, ahead: float, cost_map: _CostMap, centred, hits, f
                 if (next_key in closed or entries.get(next_key, 0) >= MAX_ENTRIES
                         or _cuts_short(node, [node.pose, *next_node.via], flip)):
                     continue
-                left = to_go(next_node.pose)
-                if math.isfinite(left):
+                remaining = to_go(next_node.pose)
+                if math.isfinite(remaining):
                     entries[next_key] = entries.get(next_key, 0) + 1
-                    heapq.heappush(heap, (next_node.cost + GREED * left, next_node.cost, next(ties), index, move,
+                    heapq.heappush(heap, (next_node.cost + GREED * remaining, next_node.cost, next(ties), index, move,
                                           cost_map.version, 0.0))
         return None, stuck("no path inside the planning area")
     finally:
@@ -1488,18 +1493,19 @@ def _within(poses, start, length: float) -> list:
     return out
 
 
-def _sent(poses, ahead: float) -> list[tuple[float, float, float]]:
+def _sent(poses, ahead: float, left: float = 0.0) -> list[tuple[float, float, float]]:
     """The base_footprint waypoints to send for turning-centre `poses`: at most SEND_STEP and SEND_TURN apart."""
     poses = [tuple(map(float, pose)) for pose in poses]
-    return [_to_base(pose, ahead) for pose in [poses[0]] + densify(poses, SEND_STEP, SEND_TURN)]
+    return [_to_base(pose, ahead, left) for pose in [poses[0]] + densify(poses, SEND_STEP, SEND_TURN)]
 
 
-def _to_centre(pose, ahead: float) -> tuple[float, float, float]:
-    """The turning-centre pose of a base_footprint pose: `ahead` metres along its heading."""
+def _to_centre(pose, ahead: float, left: float = 0.0) -> tuple[float, float, float]:
+    """The turning-centre pose of a base_footprint pose: `ahead` metres along its heading and `left` to its left."""
     x, y, yaw = (float(value) for value in pose)
-    return x + ahead * math.cos(yaw), y + ahead * math.sin(yaw), yaw
+    cos, sin = math.cos(yaw), math.sin(yaw)
+    return x + ahead * cos - left * sin, y + ahead * sin + left * cos, yaw
 
 
-def _to_base(pose, ahead: float) -> tuple[float, float, float]:
+def _to_base(pose, ahead: float, left: float = 0.0) -> tuple[float, float, float]:
     """The base_footprint pose of a turning-centre pose."""
-    return _to_centre(pose, -ahead)
+    return _to_centre(pose, -ahead, -left)
