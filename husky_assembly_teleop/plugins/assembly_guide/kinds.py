@@ -159,7 +159,7 @@ class DriveKind(Kind):
     #: A drive with the bar on the arms, when no path is found: another loading pose, the bar taken out first.
     carried_todo = ("No path with the bar (Plan › Collisions shows where it hits): Loading pose › Class › Plan carry "
                     "again; then loosen both gripper screws and take the bar out, show the travel to load › Redo "
-                    "from here › Prepare twice (it asks whether both tools are empty).",)
+                    "from here › Prepare.",)
 
     #: The drive to the loading station: its goal, and how to pick a station of the action's own.
     station_goal = "Bring the robot to the loading station, where the bar is mounted on it."

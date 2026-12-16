@@ -180,10 +180,6 @@ PREPARE_LABELS = {DRIVE: "Prepare: plan the drive", MOVE: "Prepare: plan the mov
                   GRIPPER: "Prepare: ask to run it"}
 #: What Prepare says on the part by hand placing the bar.
 PREPARE_ZERO = "Prepare: zero force"
-#: What Prepare asks before a travel to load, unless the tools were confirmed empty: it is a free move of both arms,
-#: planned without a bar, which pulls apart a bar still clamped in both tools.
-TOOLS_EMPTY_ASK = ("are both tools empty? The travel to load moves the arms freely: a bar still clamped from an "
-                   "earlier try is pulled apart. Loosen both gripper screws and take the bar out first")
 #: Seconds a refusal that no second press overrides stays on the panel (a second press's question stays as long as
 #: its window).
 REFUSAL_KEPT = 8.0
@@ -272,9 +268,6 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._asked: tuple[str, str, float] | None = None
         #: The part the process was last asked to draw at its start or target.
         self._show_asked_for: GuidePart | None = None
-        #: Actions whose travel to load the operator confirmed with both tools empty, in this monitor's life; one goes
-        #: once its bar may be in the tools again: its part placing the bar has a box ticked or is done (`update`).
-        self._tools_empty: set[str] = set()
         #: The run folder the guide's own judgements belong to, and each action's mark as last seen.
         self._run_folder = None
         self._marks: dict[str, str] = {}
@@ -869,7 +862,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._replan_end = Check("new carry", GOOD, f"{replan.bar}: saved after {took}, "
                                                     f"{self._class_text(carry.loading_class or ANY_CLASS)}. Take "
                                                     f"the bar out of both tools first, then show the travel to load, "
-                                                    f"{REDO} and Prepare twice")
+                                                    f"{REDO} and Prepare")
         ctx.log_info(f"guide: new carry of {replan.bar} after {took}: {carry.file}")
         self._record(ctx, "carry_replan_saved", drive, loading_class=carry.loading_class,
                      seconds=round(replan.seconds, 1), file=str(carry.file))
@@ -1320,8 +1313,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
 
         Not for a part by Done, but placing the bar: there Prepare zeroes the force sensors, meant before the bar is in
         the tools; once the sensors were zeroed for the action, a box is ticked or the part is done, it asks a second
-        press. Auto and God never press it. Before a travel to load it asks whether both tools are empty, unless the
-        operator said so for the action since its bar was last placed; Auto stops there, God answers it.
+        press. Auto and God never press it.
         """
         button = "Rehearse" if rehearse else "Prepare"
         if why := self._cannot(ctx, "Prepare"):
@@ -1331,20 +1323,6 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._refuse(ctx, button, "Rehearse only with Mode Off")
             return
         part = self.part
-        if not rehearse and part.routine is Routine.FREE_TO_LOAD and part.action not in self._tools_empty:
-            # ! Never skipped unless the operator said so (God, in a full simulation, answers): no sensor tells that the
-            #   tools are empty.
-            if self.mode == AUTO:
-                self._end_auto(ctx, f"{part.label}: {TOOLS_EMPTY_ASK}; then Prepare twice")
-                return
-            if self.mode == OFF and not self._again_press.press(ctx.now(), f"empty {self.index}"):
-                self._refuse(ctx, button, f"{TOOLS_EMPTY_ASK}; then press {button} again within "
-                                          f"{SECOND_PRESS_SECONDS:g} s", ask=True)
-                return
-            self._tools_empty.add(part.action)
-            ctx.log_warn(f"guide: {part.label}: {'God' if self.mode == GOD else 'the operator'} confirmed both tools "
-                         f"empty")
-            self._record(ctx, "tools empty", part)
         if self._zeroes(part):
             if why := self._hand.zero_blocked(ctx):
                 self._refuse(ctx, button, why)
@@ -2439,7 +2417,6 @@ class AssemblyGuidePlugin(HuskyPlugin):
             self._follow_stations(ctx)
         self._follow_choice(ctx)
         self._forget_redone(ctx)
-        self._tools_empty = {action for action in self._tools_empty if not self._bar_placed(ctx, action)}
         self._keep_outcome()
         if self.owner is None:
             # * The part shown may have been chosen while another ran.
@@ -2854,7 +2831,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
         self._draw_station_row(ctx)
         finished = part is not None and self.is_done(ctx, part, self.index)
         manual = part is not None and self.kinds[part.kind].manual
-        preparing = self._again_press.waiting(now) in (str(self.index), f"empty {self.index}")
+        preparing = self._again_press.waiting(now) == str(self.index)
         zeroes = self._zeroes(part)
         set_changed(self._prepare, disabled=part is None or manual and not zeroes,
                     label=again_label("Prepare") if preparing else PREPARE_ZERO if zeroes else
