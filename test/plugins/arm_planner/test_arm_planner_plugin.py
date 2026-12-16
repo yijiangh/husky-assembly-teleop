@@ -186,6 +186,31 @@ def test_a_plan_from_a_tracked_base_is_stale_once_mocap_loses_it(found_path):
     assert other.stale_reason(ctx, guessed) == ""
 
 
+def test_the_progress_line_names_the_model_loading_then_the_search_with_the_panels_time_limit(monkeypatch):
+    """A robot's first plan loads its models, which is never called stuck; the search has the time limit chosen."""
+    ctx = FakeCtx()
+    planner, seen = make_planner(ctx), []
+    planner.time_limit = 120.0
+    planner._world.sync = lambda snapshot, serial: seen.append((planner.progress.text, planner.progress._step.quiet))
+
+    def plan_arms(world, mirror, arms, goal, abort, limit):
+        seen.append(planner.progress.text)
+        return PlanResult(PATH, seconds=0.1)
+
+    monkeypatch.setattr(arm_plugin, "plan_arms", plan_arms)
+
+    async def scenario():
+        await planner.request_plan(REQUEST)
+        await planner.request_plan(REQUEST)
+
+    run(planner, ctx, scenario)
+    (loading, quiet), first, (again, _), second = seen
+    assert loading.split(" · ")[:2] == ["0 of 60 s", "loading the robot's models"] and quiet == 60.0
+    assert first.split(" · ")[:2] == ["0 of 120 s", "searching"] and "arm planner: plan" in first
+    assert again.split(" · ")[:2] == ["0 of 120 s", "searching"] == second.split(" · ")[:2], "loaded: no such step"
+    assert not planner.progress.running
+
+
 def test_the_start_base_belongs_to_the_plan_it_was_made_for(found_path):
     """A replaced or cleared plan leaves no base behind, so another plan is not judged by it."""
     ctx = FakeCtx()

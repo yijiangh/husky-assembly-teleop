@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from .assembly_planning.route_result import GoalCheck, RouteResult
     from .assembly_planning.route_search import FreeSearch
     from .assembly_planning.servo_route import ServoStep
+    from .planner.plan_progress import PlanProgress
 
 
 @dataclass(frozen=True)
@@ -126,6 +127,10 @@ class MotionPlannerContract(Protocol):
 
         Its try, birrt's run and iteration, the gap between its two trees (rad), and their nodes.
         """
+
+    @property
+    def plan_progress(self) -> PlanProgress:
+        """PlanProgress: The running request's try, step, time of its limit and sign of life; show its `html`."""
 
     def request_plan(self, request: MotionPlanRequest) -> asyncio.Future[RouteResult]:
         """Plan the movement from the snapshot's start (`plan_movement`)."""

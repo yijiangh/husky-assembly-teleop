@@ -28,6 +28,7 @@ from husky_assembly_teleop.shared.process_scene.scene_bodies import scene_bodies
 from husky_assembly_teleop.world.stand_ins import with_stand_ins
 from husky_assembly_teleop.shared.movement_exec_contract import serial_of
 from husky_assembly_teleop.shared.planner.plan import Plan
+from husky_assembly_teleop.shared.planner.plan_progress import PlanProgress
 from husky_assembly_teleop.shared.planner.timed_path import TimedPath
 from husky_assembly_teleop.shared.assembly_planning.steps import first_step
 from husky_assembly_teleop.shared.process_contract import Selection, offset_drive
@@ -123,6 +124,9 @@ class Process:
 
 class BasePlanner:
     """Plans at once; its commit puts the base on the goal."""
+
+    #: No search of its own runs: the guide's progress line reads it.
+    progress = PlanProgress("fake planner", 15.0)
 
     def __init__(self, bases):
         """No plan yet."""

@@ -6,7 +6,8 @@ Other plugins declare `requires = ("motion_planner",)` and type it as `MotionPla
 mirror per robot (`MirrorPool`, made on its first request: loading the models takes up to a minute). The panel shows
 what runs and the last answer, cancels everything, and opens PyBullet's own window on a robot's planning world; the
 collisions panel shows what the last failed answer collided with. What the planners print on the worker (tamp's `[ssik]`
-lines, PyBullet's) is logged under source "motion_planner/tamp". While a free search runs (tamp's dual-arm one or the
+lines, PyBullet's) is logged under source "motion_planner/tamp", and feeds the running request's progress line
+(`plan_progress`) with the planners' own lines. While a free search runs (tamp's dual-arm one or the
 one-arm one), its two trees are drawn as the arms' tool0 traces, with the gap between their closest nodes and, for
 tamp's, the configurations checked since the iteration began, every TREE_PERIOD s (`SearchTree`); a legend explains.
 
@@ -39,6 +40,7 @@ from ...shared.assembly_planning.search_tree import SearchTree, TreeView
 from ...shared.assembly_planning.servo_route import ServoStep
 from ...shared.assembly_planning.stdout_lines import captured_lines
 from ...shared.motion_planner_contract import CollisionReport, MotionPlanRequest
+from ...shared.planner.plan_progress import PlanProgress, Pulse, hear_planner_line
 from ...shared.planner.planner_panel import PLAN_TAB
 from ...shared.planner.planner_search import with_guesses
 from ...ui.pybullet_window import add_pybullet_window_toggle
@@ -51,6 +53,9 @@ if TYPE_CHECKING:
 
 #: The work a request runs on the worker: (pool, request, abort, log) -> its answer.
 Work = Callable[[MirrorPool, MotionPlanRequest, threading.Event, Callable[[str], None]], Any]
+#: Seconds without a sign of life after which a request counts as stuck: tamp looks at the stop flag before every
+#: collision check (about 0.1 s each), and the stretches without one (a robot's models loading) are far shorter.
+QUIET = 40.0
 #: Seconds between redraws of a free search's trees.
 TREE_PERIOD = 2.0
 #: Colours of the tree grown from the start, the one grown from the goal, and the gap between them, RGB 0-255.
@@ -220,6 +225,8 @@ class MotionPlannerPlugin(HuskyPlugin):
         self._tree_nodes: list = []
         self._check_nodes: list = []
         self._progress = ""
+        # The running request's progress line: fed by the worker's log lines and its looks at the stop flag.
+        self._plan_progress = PlanProgress("motion planner", QUIET)
 
     # --- --- --- --- --- WHAT OTHER PLUGINS CALL (MotionPlannerContract) --- --- --- --- ---
 
@@ -237,6 +244,11 @@ class MotionPlannerPlugin(HuskyPlugin):
     def progress(self) -> str:
         """str: The running free search's progress as of the last redraw of its trees; "" when none runs."""
         return self._progress if self._running else ""
+
+    @property
+    def plan_progress(self) -> PlanProgress:
+        """PlanProgress: The running request's step, time and sign of life, for a progress line."""
+        return self._plan_progress
 
     def request_plan(self, request: MotionPlanRequest) -> asyncio.Future[RouteResult]:
         """Plan the movement from the snapshot's start (`plan_movement`). Main thread."""
@@ -276,7 +288,8 @@ class MotionPlannerPlugin(HuskyPlugin):
             asyncio.Future: Its answer.
         """
         label = request.label or f"{what} {request.step.label}"
-        abort = threading.Event()
+        # * Each look of the planner at its stop flag is a sign of life for the progress line.
+        abort = Pulse(self._plan_progress.alive)
         job = self._executor.submit(self._work, work, request, abort, label)
         self._jobs.append((job, abort, label))
         answer = asyncio.wrap_future(job)
@@ -287,14 +300,26 @@ class MotionPlannerPlugin(HuskyPlugin):
         """Run one request on the worker, its label shown while it runs; what the planners print goes to `_log_tamp`.
 
         The whole request runs with stdout captured (`captured_lines`), the first request's model loading included.
-        A request stopped by its flag logs that the worker is free, or that it never started: a caller that gave up
-        gets no answer line.
+        Every line of it also goes to the progress line (`hear_planner_line`). A request stopped by its flag logs that
+        the worker is free, or that it never started: a caller that gave up gets no answer line.
         """
         self._running, started, queued = label, time.monotonic(), abort.is_set()
+        progress = self._plan_progress
+        progress.begin(label)
+
+        def log(line: str) -> None:
+            hear_planner_line(progress, line)
+            self._log(line)
+
+        def log_tamp(line: str) -> None:
+            hear_planner_line(progress, line)
+            self._log_tamp(line)
+
         try:
-            with captured_lines(self._log_tamp):
-                return work(self._pool, request, abort, self._log)
+            with captured_lines(log_tamp):
+                return work(self._pool, request, abort, log)
         finally:
+            progress.end()
             self._running = ""
             self._worlds = self._pool.serials
             if queued:
@@ -344,6 +369,7 @@ class MotionPlannerPlugin(HuskyPlugin):
                                                hint="While a free search runs, draw its two trees as the arms' tool0 "
                                                     "traces every 2 s; the legend below says what each mark means")
             # ! Keep changing content BELOW the buttons, so nothing moves under the cursor.
+            self._plan_line = gui.add_html("")
             self._details = gui.add_html("")
             self._search = gui.add_html("")
             # * Last, so opening it moves nothing.
@@ -387,6 +413,7 @@ class MotionPlannerPlugin(HuskyPlugin):
         chips += chip(f"worlds: {escape(', '.join(self._worlds)) or 'none'}", OK if self._worlds else NONE,
                       "robots whose planning world is loaded; the first request for a robot loads its models")
         self._status.content = chip_line(chips)
+        self._plan_line.content = self._plan_progress.html(two_lines=True)
         # * One line, cut: an answer can list every collision pair; the whole answer is logged.
         self._details.content = note_line(hover(self._last) if self._last else "no answer yet",
                                           FAIL if self._last_failed else NONE)

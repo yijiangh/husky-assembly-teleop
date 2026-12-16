@@ -105,6 +105,7 @@ from ...shared.guide.procedure import Procedure
 from ...shared.motion_planner_contract import MotionPlanRequest
 from ...shared.movement_exec_contract import (DEFAULT_TRAJ_TIME, DONE, DRY_RUN, HAND_KINDS, MOTION_KINDS, ExecRequest,
                                               serial_of)
+from ...shared.planner.plan_progress import PlanProgress, running_html
 from ...shared.planner.planner_panel import SLIDER_STEP
 from ...shared.runs.runs import DONE as MARKED
 from ...ui.choice_row import ChoiceRow
@@ -387,6 +388,8 @@ class AssemblyGuidePlugin(HuskyPlugin):
             # * The shown part's chips, a line each: what it needs, how it stands now, its result; then what runs.
             self._chips = gui.add_html("")
             self._guide_line = gui.add_html("")
+            # * The plan running now, a line that is always there: its step, the time of its limit, a sign of life.
+            self._plan_line = gui.add_html("")
             self._mode = ChoiceRow(ctx, gui, "Mode", (OFF, AUTO, GOD), OFF, height=None,
                                    hint="Off: you press Prepare, Go and Done. Auto: from the part shown on, "
                                         "prepares each part and goes on by itself; in simulation it sends them, on "
@@ -2532,6 +2535,7 @@ class AssemblyGuidePlugin(HuskyPlugin):
                                    + chip_row("live", "".join(map(check_chip, self._live(ctx, part))))
                                    + chip_row("result", "".join(map(check_chip, self._results(ctx, self.index)))))
             self._guide_line.content = chip_row("guide", self._guide_chips(ctx))
+        self._plan_line.content = running_html(self._plans(ctx))
         set_changed(self._ignore, value=self.ignore_built)
         self._draw_buttons(ctx, now)
         kind = part.kind if part is not None else None
@@ -2590,6 +2594,14 @@ class AssemblyGuidePlugin(HuskyPlugin):
             return {}
         return held_bodies(loaded, loaded.index_of(part.action, part.movement_index))
 
+    def _plans(self, ctx: PluginContext) -> list[PlanProgress]:
+        """The progress of every plan that may run, the planners' first, then the carry planned again."""
+        motion: MotionPlannerContract = ctx.require("motion_planner")
+        arm: ArmPlannerContract = ctx.require("arm_planner")
+        base: BasePlannerContract = ctx.require("base_planner")
+        return [motion.plan_progress, arm.progress, base.progress,
+                *([self._replan.progress] if self._replan is not None else [])]
+
     def _draw_carry(self, ctx: PluginContext, now: float) -> None:
         """The Loading pose folder: shown for an action that carries its bar; its saved carry, and the planning."""
         part, replan = self.part, self._replan
@@ -2612,16 +2624,14 @@ class AssemblyGuidePlugin(HuskyPlugin):
         chips, last = check_chip(saved), ""
         if running:
             # * The time goes in the line below: a chip whose text keeps changing loses its tooltip.
-            minutes, seconds = divmod(int(replan.seconds), 60)
             chips += check_chip(Check(f"planning {replan.bar}", PENDING,
                                       f"{self._class_text(replan.loading_class)}, {PLANNER_TEXTS[replan.planner]}; "
                                       f"log: {replan.log_file}"))
-            last = f"{minutes}:{seconds:02d}  {replan.last}"
         elif self._replan_end is not None:
             chips += check_chip(self._replan_end)
             last = self._replan_end.detail
         set_changed(self._carry_line, content=chip_row("station", self._station_chips(ctx, part.action, carry))
-                    + chip_row("carry", chips) + note(escape(last)))
+                    + chip_row("carry", chips) + (replan.progress.html() if running else note(escape(last))))
 
     def _station_chips(self, ctx: PluginContext, action: str, carry: SavedCarry | str) -> str:
         """The Loading pose folder's station line: the station in force for an action, its pose and who chose.

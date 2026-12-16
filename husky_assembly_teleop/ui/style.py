@@ -195,6 +195,41 @@ def note_line(text: str, color: str = NONE) -> str:
                  f'overflow:hidden;text-overflow:ellipsis">{escape(text) or "—"}</div>')
 
 
+#: The width of a progress line's bar, px.
+PROGRESS_BAR_WIDTH = 44
+
+
+def progress_line(text: str, fraction: float | None = None, stuck: bool = False, status: str | None = None) -> str:
+    """A running plan's line, always there and one line high: a small bar, then `text`, cut with "…".
+
+    With `status` a second line below it, as high and always there: what the plan last reported.
+
+    ! No hover text: `text` changes every second, and a changing handle drops its tooltip.
+    Not indented: wrap it in `block` unless it sits inside one.
+
+    Args:
+        text: What runs, the time first; "" shows "no plan running" in grey.
+        fraction: How full the bar is, 0 to 1; None: empty.
+        stuck: Amber bar and a warning sign, the text bold: the plan gave no sign of life for too long.
+        status: The second line's text, "" for an empty one; None: no second line.
+    """
+    color = BUSY if stuck else CURRENT
+    fill = f'<span style="display:block;height:100%;width:{100 * (fraction or 0.0):.0f}%;background:{color}"></span>'
+    bar = (f'<span style="flex:none;width:{PROGRESS_BAR_WIDTH}px;height:6px;border-radius:3px;overflow:hidden;'
+           f'background:rgba(128,128,128,0.3)">{fill}</span>')
+    sign = f'<span style="flex:none;color:{BUSY}">⚠</span>' if stuck else ""
+    words = (f'<span style="overflow:hidden;text-overflow:ellipsis;{"font-weight:600" if stuck else ""}">'
+             f'{escape(text)}</span>') if text else f'<span style="color:{NONE}">no plan running</span>'
+    line = (f'<div class="progress-line" style="display:flex;align-items:center;gap:6px;font-size:11px;'
+            f'line-height:17px;height:17px;white-space:nowrap">{bar}{sign}{words}</div>')
+    if status is None:
+        return line
+    # * Under the text, not the bar: indented by the bar's width and the gap.
+    return line + (f'<div class="progress-status" style="font-size:11px;line-height:17px;height:17px;'
+                   f'padding-left:{PROGRESS_BAR_WIDTH + 6}px;white-space:nowrap;overflow:hidden;'
+                   f'text-overflow:ellipsis;color:{BUSY if stuck else NONE}">{escape(status)}</div>')
+
+
 def note(text: str, color: str = NONE) -> str:
     """Small gray text, for placeholders; another `color` for a message (FAIL only for a failure)."""
     return block(f'<div style="font-size:11px;color:{color}">{text}</div>')

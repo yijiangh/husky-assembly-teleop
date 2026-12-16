@@ -53,7 +53,8 @@ COMMIT_STYLE = f"<style>{columns_css(viser.Icon.SEND, 2)}</style>"
 
 #: Chip text and colour of each state of the planner's latest plan, and of no plan.
 _PLAN_CHIPS = {None: ("no plan", NONE, "Set a target and press Plan."),
-               "planning": ("planning…", BUSY, "The planner searches; the line below the buttons says how it goes."),
+               "planning": ("planning…", BUSY, "The planner searches; the line below the buttons shows its step, the "
+                                               "time of its limit, and turns amber when it gives no sign of life."),
                "ready": ("plan ready", OK, "Play previews it; Commit sends it."),
                "stale": ("plan stale: replan", BUSY, "The plan no longer fits what is measured; the line below the "
                                                      "buttons says why. Plan again."),
@@ -421,7 +422,13 @@ class PlannerPanel(HuskyPlugin):
         return chip(*_PLAN_CHIPS[plan.state if plan is not None else None])
 
     def _message_html(self) -> str:
-        """The last message, one line, in its colour; the text on hover (`hover`)."""
+        """The last message, one line, in its colour, the text on hover (`hover`).
+
+        While the search runs and nothing was said since it began, the search's progress line instead.
+        """
+        plan, progress = self._api.plan, self._api.progress
+        if progress.running and plan is not None and plan.state == "planning" and self._message == plan.message:
+            return progress.html(indent=False)
         return (f'<div title="{escape(hover(self._message), quote=True)}" '
                 f'style="font-size:11px;color:{self._message_color};'
                 f'white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'

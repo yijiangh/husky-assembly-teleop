@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, Any, Collection, Generic, Protocol, TypeVar, r
 from .timed_path import TimedPath
 
 if TYPE_CHECKING:
+    from .plan_progress import PlanProgress
     from ...world.collision_hit import CollisionHit
 
 #: Every plan state.
@@ -63,6 +64,10 @@ class PlannerContract(Protocol[R]):
     @property
     def plan(self) -> Plan[R] | None:
         """Plan | None: The latest plan, replaced on every change; None before the first request or after `clear`."""
+
+    @property
+    def progress(self) -> PlanProgress:
+        """PlanProgress: The running search's step, time of its limit and sign of life; show its `html`."""
 
     def request_plan(self, request: R) -> asyncio.Future[Plan[R]]:
         """Plan for `request`, ending a search in progress; resolves once the plan is ready, failed or cancelled."""

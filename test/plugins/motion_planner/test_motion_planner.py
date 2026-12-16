@@ -29,6 +29,7 @@ from husky_assembly_teleop.shared.assembly_planning.servo_route import ServoStep
 from husky_assembly_teleop.plugins.process.loading import load_process
 from husky_assembly_teleop.shared.assembly_planning.process_steps import loaded_process
 from husky_assembly_teleop.shared.motion_planner_contract import MotionPlanRequest
+from husky_assembly_teleop.shared.planner.plan_progress import Pulse
 from husky_assembly_teleop.ui.style import FAIL, hover
 from scaffolding_assembly_core.geometry import Pose
 from scaffolding_assembly_core.ids import robot_id
@@ -102,6 +103,47 @@ def test_requests_run_in_order_one_at_a_time(monkeypatch):
     assert asyncio.run(scenario()) == [SOLVED] * 3 and order == ["plan 0", "plan 1", "plan 2"]
 
 
+def test_a_requests_lines_and_looks_at_its_stop_flag_feed_its_progress_line(monkeypatch):
+    """What the work logs is the line's try and step; the line is there from the request's start to its end."""
+    started, go, seen = threading.Event(), threading.Event(), []
+
+    def work(_pool, _request, abort, log):
+        log("B43_J_transfer: tamp.plan_constrained_dual_arm try 2/3: max_time 120 s, seed 9973")
+        log("held plan: smoothing 423 rows")
+        seen.append(isinstance(abort, Pulse))
+        started.set()
+        go.wait(5.0)
+        return SOLVED
+
+    monkeypatch.setattr(motion, "run_plan", work)
+
+    async def scenario():
+        plugin = planner()
+        progress = plugin.plan_progress
+        assert not progress.running
+        answer = plugin.request_plan(request("plan B43_J_transfer"))
+        await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
+        text = progress.text
+        plugin._status, plugin._details = SimpleNamespace(content=""), SimpleNamespace(content="")
+        plugin._plan_line = SimpleNamespace(content="")
+        plugin._search, plugin._show_tree = SimpleNamespace(content=""), SimpleNamespace(value=True)
+        plugin.draw(None)
+        shown = plugin._plan_line.content
+        go.set()
+        await answer
+        await idle(plugin)
+        plugin.teardown(None)
+        return text, shown, progress.running
+
+    text, shown, running = asyncio.run(scenario())
+    time, rest = text.split(" · ", 1)
+    assert time.endswith(" of 120 s")
+    assert rest == "try 2 of 3 · smoothing 423 rows · motion planner: plan B43_J_transfer"
+    # * The panel shows it on two lines: the progress, then what the plan last reported.
+    assert "try 2 of 3 · motion planner: plan B43_J_transfer" in shown and ">smoothing 423 rows<" in shown
+    assert seen == [True] and not running
+
+
 class Collisions:
     """The collisions panel, keeping what it is given."""
 
@@ -171,6 +213,7 @@ def test_cancel_answers_queued_requests_unrun(monkeypatch):
         await asyncio.get_running_loop().run_in_executor(None, started.wait, 5.0)
         assert plugin.running == "first"
         plugin._status, plugin._details = SimpleNamespace(content=""), SimpleNamespace(content="")
+        plugin._plan_line = SimpleNamespace(content="")
         plugin._search, plugin._show_tree = SimpleNamespace(content=""), SimpleNamespace(value=True)
         plugin.draw(None)
         assert plugin._status.content.count('class="chip-line"') == 1 and "2 queued" in plugin._status.content
@@ -191,6 +234,7 @@ def test_the_last_answer_is_one_line_with_a_short_hover():
     """An answer listing many collision pairs stays one line, red only if it failed, its hover cut (`hover`)."""
     plugin = planner()
     plugin._status, plugin._details = SimpleNamespace(content=""), SimpleNamespace(content="")
+    plugin._plan_line = SimpleNamespace(content="")
     plugin._search, plugin._show_tree = SimpleNamespace(content=""), SimpleNamespace(value=True)
     plugin._last = "B20_J_transfer: collides: " + ", ".join(f"link_{k} vs bar_{k}" for k in range(40))
     for failed in (True, False):
@@ -367,6 +411,7 @@ def test_a_free_searchs_trees_are_drawn_every_two_seconds_and_go_when_a_path_is_
     plugin, scene, now = planner(), FakeScene(), [100.0]
     monkeypatch.setattr(motion.time, "monotonic", lambda: now[0])
     plugin._status, plugin._details = SimpleNamespace(content=""), SimpleNamespace(content="")
+    plugin._plan_line = SimpleNamespace(content="")
     plugin._search, plugin._show_tree = SimpleNamespace(content=""), SimpleNamespace(value=True)
     ctx = SimpleNamespace(view=SimpleNamespace(scene=scene, scene_root="/plugin"))
 
